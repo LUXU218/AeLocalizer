@@ -141,6 +141,21 @@ class TestGates(unittest.TestCase):
         self.assertEqual(rep.glossary_fixed, 0)
         self.assertEqual(rep.entries[0].zh, "蒙版")
 
+    def test_pipe_menu_keeps_all_options_and_technical_labels(self):
+        raw = [
+            {"en": "Normal|Lighten|Multiply|Screen|Difference|Add",
+             "zh": "正常|变亮|相乘|滤色|差值|相加"},
+            {"en": "None|Luma|Alpha", "zh": "无|亮度|Alpha"},
+            {"en": "Off||On", "zh": "关||开"},
+            {"en": "Off||On", "zh": "关|开"},
+            {"en": "Off||On", "zh": "|关|开"},
+            {"en": "Normal|Screen|Add", "zh": "正常|滤色|Add"},
+            {"en": "Ease In", "zh": "Ease 入"},
+        ]
+        report = run_gates(raw, world=None)
+        self.assertEqual([e.used_zh for e in report.accepted], [i["zh"] for i in raw[:3]])
+        self.assertEqual(report.rejected, 4)
+
     def test_gates_from_text_parse_error(self):
         rep = gates_from_text("完全不是 JSON")
         self.assertTrue(rep.parse_error)
@@ -149,20 +164,34 @@ class TestGates(unittest.TestCase):
 
 class TestPrompt(unittest.TestCase):
     def test_has_fewshot(self):
-        msgs = build_messages(["Glow"])
-        self.assertEqual(msgs[0]["role"], "system")
-        self.assertTrue(any(m["role"] == "assistant" for m in msgs))
-        self.assertIn("Glow", msgs[1]["content"])
+        name = "S_MathOps"
+        context = {"kind": "effect", "plugin": "Sapphire", "gbk_bytes": 9}
+        msgs = build_messages([name], contexts={name: context})
+        self.assertEqual([m["role"] for m in msgs], ["system", "user", "assistant", "user"])
+        example = json.loads(msgs[1]["content"])["items"]
+        reply = json.loads(msgs[2]["content"])
+        self.assertEqual([i["en"] for i in reply], [i["en"] for i in example])
+        self.assertIn({"en": "S_Glow", "zh": "S_辉光"}, reply)
+        self.assertEqual(json.loads(msgs[-1]["content"])["items"], [{"en": name, **context}])
 
     def test_glossary_injected(self):
-        msgs = build_messages(["Matte"], glossary={"Matte": {"zh": "遮罩"}})
-        self.assertIn("遮罩", msgs[1]["content"])
+        msgs = build_messages(["Matte|Alpha", "BCC+Swish Glow"], glossary={
+            "Matte": {"zh": "遮罩", "strict": True},
+            "Alpha": {"zh": "Alpha"},
+            "BCC Swish Pan OBSOLETE": {"zh": "BCC 甩镜 OBSOLETE"},
+            "BCC Particles": {"zh": "BCC 粒子"},
+        })
+        glossary = json.loads(msgs[-1]["content"])["glossary"]
+        self.assertEqual(glossary["required"], {"Matte": "遮罩"})
+        self.assertEqual(glossary["exact"], {"Alpha": "Alpha"})
+        self.assertEqual(glossary["related"], {"BCC Swish Pan OBSOLETE": "BCC 甩镜 OBSOLETE"})
 
     def test_glossary_limited(self):
         gl = {"W%d" % i: {"zh": "词%d" % i} for i in range(200)}
         names = ["W%d" % i for i in range(200)]
         msgs = build_messages(names, glossary=gl)
-        self.assertLess(msgs[1]["content"].count("=>"), 60)
+        glossary = json.loads(msgs[-1]["content"])["glossary"]
+        self.assertEqual(sum(map(len, glossary.values())), 40)
 
     def test_prompt_version_exists(self):
         self.assertTrue(PROMPT_VERSION)
@@ -253,6 +282,21 @@ class TestTranslator(unittest.TestCase):
         self.assertEqual(client.calls, 2)          # 第一次 + 重试
         self.assertEqual(len(res.accepted_entries), 2)
 
+    def test_equal_length_with_duplicate_or_changed_keys_is_retried(self):
+        duplicate = _json([{"en": "Amount", "zh": "数量"}, {"en": "Amount", "zh": "半径"}])
+        renamed = _json([{"en": "Amount", "zh": "数量"}, {"en": "radius", "zh": "半径"}])
+        fixed = _json([{"en": "Radius", "zh": "半径"}, {"en": "Amount", "zh": "数量"}])
+        for first, second, expected in (
+            (duplicate, fixed, ["Amount", "Radius"]), (renamed, renamed, ["Amount"]),
+        ):
+            with self.subTest(expected=expected):
+                client = FakeClient([first, second])
+                t = Translator(self._config(), client=client, cache=Cache())
+                result = t.translate(["Amount", "Radius"])
+                self.assertEqual(client.calls, 2)
+                self.assertEqual([e.en for e in result.accepted_entries], expected)
+                self.assertEqual(bool(result.errors), len(expected) != 2)
+
     def test_short_name_rejected_by_length_gate(self):
         payload = _json([{"en": "Blur", "zh": "模糊"}])
         client = FakeClient([payload])
@@ -279,7 +323,7 @@ class TestTranslator(unittest.TestCase):
         payload = _json([{"en": "Opacity", "zh": "不透明度"}])
         client = FakeClient([payload])
         t = Translator(self._config(), client=client, cache=cache)
-        with patch("core.ai.pipeline.PROMPT_VERSION", "p4"):
+        with patch("core.ai.pipeline.PROMPT_VERSION", "p5"):
             old_key = Cache.key("Opacity", "", t._glossary_version(), t.config.model)
         cache.put(old_key, "不透明")
         result = t.translate(["Opacity"])
@@ -298,6 +342,20 @@ class TestTranslator(unittest.TestCase):
         res2 = t2.translate(["Amount"])
         self.assertEqual(client.calls, 1)          # 没再请求
         self.assertEqual(res2.cache_hits, 1)
+
+    def test_same_english_in_different_contexts_does_not_share_cache(self):
+        client = FakeClient([
+            _json([{"en": "Screen", "zh": "屏幕"}]),
+            _json([{"en": "Screen", "zh": "滤色"}]),
+        ])
+        t = Translator(self._config(), client=client, cache=Cache())
+        for kind, effect, expected in (
+            ("param", "Display", "屏幕"), ("enum", "Blend Mode", "滤色"),
+            ("enum", "Blend Mode", "滤色"),
+        ):
+            result = t.translate(["Screen"], effect=effect, contexts={"Screen": {"kind": kind}})
+            self.assertEqual(result.accepted_entries[0].zh, expected)
+        self.assertEqual(client.calls, 2)
 
     def test_budget_exceeded(self):
         payload = _json([{"en": "Amount", "zh": "数量"}])

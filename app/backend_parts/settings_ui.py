@@ -308,10 +308,6 @@ class SettingsUiMixin:
             return
         self._setMediaBackground(path, "image", "")
 
-    @Slot()
-    def clearBgImage(self):
-        self.clearWallpaperBackground()
-
     @Property(float, notify=bgChanged)  # ★ PySide 类型名是 float（写 real 会 NameError）
     def bgDim(self):
         return self._bgDim

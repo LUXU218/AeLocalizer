@@ -46,7 +46,7 @@ ColumnLayout {
 
         contentItem: Text {
             text: action.text
-            color: Theme.textPrimary
+            color: action.enabled ? Theme.textPrimary : Theme.textSecondary
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontBody
             verticalAlignment: Text.AlignVCenter
@@ -97,6 +97,96 @@ ColumnLayout {
         nameFilters: ["词典包 (*.aeloc)"]
         onAccepted: if (root.backend)
                         root.tip = root.backend.exportDict(selectedFile.toString().replace("file:///", ""))
+    }
+
+    Basic.Dialog {
+        id: clearDialog
+        objectName: "clearDictionaryDialog"
+        property int entries: 0
+        title: "清空词典"
+        modal: true
+        focus: true
+        parent: Basic.Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(508, parent ? parent.width - 24 : 508)
+        padding: Theme.spaceXl
+        header: null
+        footer: null
+        closePolicy: Basic.Popup.CloseOnEscape
+        onOpened: cancelClear.forceActiveFocus(Qt.TabFocusReason)
+
+        background: Rectangle {
+            radius: Theme.radiusDialog
+            color: Theme.popupFill
+            border.color: Theme.controlStroke
+        }
+        Basic.Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, Theme.dark ? 0.52 : 0.32) }
+
+        component DialogLabel: Text {
+            color: Theme.textPrimary
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontBody
+            textFormat: Text.PlainText
+            wrapMode: Text.Wrap
+        }
+
+        contentItem: ColumnLayout {
+            spacing: Theme.spaceLg
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Theme.spaceMd
+                Rectangle {
+                    implicitWidth: 42
+                    implicitHeight: 42
+                    radius: Theme.radiusCard
+                    color: Theme.selectionFill
+                    Text {
+                        anchors.centerIn: parent
+                        text: "\uE74D"
+                        color: Theme.danger
+                        font.family: Theme.iconFamily
+                        font.pixelSize: 19
+                        Accessible.ignored: true
+                    }
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceXs
+                    DialogLabel {
+                        Layout.fillWidth: true
+                        text: clearDialog.title
+                        font.pixelSize: Theme.fontHeading
+                        font.weight: Font.DemiBold
+                    }
+                    DialogLabel {
+                        Layout.fillWidth: true
+                        text: "%1 条生效译名".arg(clearDialog.entries)
+                        color: Theme.textSecondary
+                    }
+                }
+            }
+            DialogLabel {
+                Layout.fillWidth: true
+                text: "清空会停止引擎和自动补译，AE 中已汉化的文字会恢复原文，工程保持打开。可从「词典文件」撤销。"
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                spacing: Theme.spaceSm
+                Button {
+                    id: cancelClear
+                    text: "取消"
+                    onClicked: clearDialog.reject()
+                }
+                Button {
+                    objectName: "confirmClearDictionary"
+                    text: "清空词典"
+                    danger: true
+                    onClicked: clearDialog.accept()
+                }
+            }
+        }
+
+        onAccepted: if (root.backend) root.backend.clearDictionary()
     }
 
     Connections {
@@ -169,6 +259,22 @@ ColumnLayout {
                 FileAction {
                     text: "导出词典"
                     onTriggered: exportDialog.open()
+                }
+                FileAction {
+                    objectName: "openClearDictionary"
+                    text: "清空词典…"
+                    enabled: !!root.backend && !root.backend.busy
+                    onTriggered: {
+                        clearDialog.entries = root.backend.dictionaryClearCount()
+                        if (clearDialog.entries > 0) clearDialog.open()
+                        else if (clearDialog.entries === 0) root.tip = "词典已为空。"
+                    }
+                }
+                FileAction {
+                    objectName: "undoClearDictionary"
+                    text: "撤销上次清空"
+                    enabled: !!root.backend && !root.backend.busy && root.backend.dictionaryUndoAvailable
+                    onTriggered: root.backend.undoClearDictionary()
                 }
             }
         }

@@ -62,11 +62,11 @@ class ControlStateTest(unittest.TestCase):
     def test_language_progress_fields_synced_to_status(self):
         st, _h1, _h2 = self._state()
 
-        class L:
-            rows_pending = True
-            background_discovery_pending = True
+        class Language:
+            def diagnostics(self):
+                return {"rows_pending": True, "background_discovery_pending": True}
 
-        self.m._copy_language_progress(st, L())
+        self.m._sync_language_diag(st, Language())
         s = st.status(1, 1)
         self.assertTrue(s["rows_pending"])
         self.assertTrue(s["background_discovery_pending"])

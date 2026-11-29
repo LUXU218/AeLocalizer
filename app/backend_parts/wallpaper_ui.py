@@ -100,14 +100,6 @@ class WallpaperUiMixin:
         except Exception:
             self._weInstall = ""
 
-    def _loadBgVideo(self) -> None:
-        """启动时恢复视频背景路径；文件已不存在就丢弃（壁纸被卸载是常态）。"""
-        if not self._bgVideo:
-            return
-        if not os.path.isfile(self._bgVideo):
-            self._bgVideo = ""
-            self._bgWeId = ""
-
     def _restoreBgScene(self) -> None:
         """启动时把「现场景实时渲染」接回来（端口是随机的，不能靠存 URL）。"""
         if not self._bgSceneDir or not self.webEngineAvailable:

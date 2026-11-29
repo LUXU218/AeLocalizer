@@ -220,7 +220,7 @@ class ParameterCatalog:
         return names
 
     # ---- parade 根发现(全内存只读扫描) ----
-    def scan_parades(self, progress=None):
+    def scan_parades(self, progress=None, *, cancelled=None):
         p = self.p
         pattern = struct.pack("<Q", self.flt + self.profile.root_vtable)
         parades = set()
@@ -245,6 +245,8 @@ class ParameterCatalog:
             if m.State != 0x1000 or m.Type != 0x20000 or (m.Protect & 0x100) or (m.Protect & 0xFF) not in (4, 8):
                 continue
             for at in range(base, end, BLOCK):
+                if cancelled and cancelled():
+                    raise RuntimeError("读取已取消")
                 p.ensure_alive()
                 size = min(BLOCK + 7, end - at)
                 try:
@@ -281,10 +283,11 @@ class ParameterCatalog:
         p.ensure_alive()
         return parades
 
-    def roots(self, progress=None):
+    def roots(self, progress=None, *, parades=None):
         p = self.p
         vt = self.flt + self.profile.root_vtable
-        parades = self.scan_parades(progress)
+        if parades is None:
+            parades = self.scan_parades(progress)
         roots = []
         invalid = 0
         for parade in parades:
@@ -431,12 +434,14 @@ class ParameterCatalog:
                     break   # 该流的枚举串已找到(多偏移是同一串的候选位)
         return out
 
-    def rows(self, progress=None, *, popup_ownership=False) -> list:
+    def rows(self, progress=None, *, popup_ownership=False, roots=None) -> list:
         """全部参数行:{effectMatchName, matchName, name, pfName, address, guid, parent}。"""
         result = []
         p = self.p
         encoding = self.profile.encoding
-        for root in self.roots(progress):
+        if roots is None:
+            roots = self.roots(progress)
+        for root in roots:
             effect = self.names.get(p.read(root + 8, 16))
             if not effect and not popup_ownership:
                 continue

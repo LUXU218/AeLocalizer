@@ -537,12 +537,14 @@ def _run_gui(lease) -> int:
         _log("QML 加载失败")
         return 1
     if start_background:
-        _close_after_language_restore(app, workspace.window, backend.background_session, workspace.runInBackground)
+        _close_after_language_restore(
+            app, workspace.window, backend.background_session, workspace.runInBackground,
+            keep_workspace=workspace.quickEffectSearchAvailable or backend.autoTranslateNewEffects)
     _log("界面已加载，进入事件循环")
     return app.exec()
 
 
-def _close_after_language_restore(app, window, session, keep_background):
+def _close_after_language_restore(app, window, session, keep_background, *, keep_workspace=False):
     """Let ordinary startup finish; only retire a confirmed, unused automatic window."""
     from PySide6.QtCore import QEvent, QObject, QTimer
     from app.background_session import AutomaticClose
@@ -571,7 +573,8 @@ def _close_after_language_restore(app, window, session, keep_background):
         if checks > 120:
             cancel_watch()
             return
-        action = session.automatic_close(supports_effects_background=app.platformName() == "windows")
+        options = {"keep_workspace": True} if keep_workspace else {}
+        action = session.automatic_close(supports_effects_background=app.platformName() == "windows", **options)
         if action is not AutomaticClose.WAIT:
             cancel_watch()
             if action is AutomaticClose.CLOSE:

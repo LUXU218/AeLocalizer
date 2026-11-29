@@ -83,9 +83,9 @@ def preflight(
         )
     )
 
-    res = store.resolve()
+    count = len(store.resolve()) + len(store.auto_param_entries()) + len(store.auto_popup_entries())
     rep.items.append(
-        CheckItem(ok=bool(res), label="词典条目", detail="%d 条生效" % len(res))
+        CheckItem(ok=True, label="词典条目", detail="%d 条生效" % count)
     )
 
     # ★ UTF-8 修复层（真机实测：2026+ 插件自带中文必须靠它）
@@ -188,6 +188,8 @@ def build_effect_mapping(store: DictStore, world: str = WORLD_UTF8) -> Dict[str,
       让 plan_file 用完整名也能命中。
     """
     mapping = {key: r.zh for key, r in store.resolve().items() if r.zh}
+    if not getattr(store, "include_packaged_effect_names", True):
+        return mapping
 
     # 自动加载仓库自带的效果名表（若存在）
     try:

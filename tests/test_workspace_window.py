@@ -124,12 +124,19 @@ class WorkspaceWindowTest(unittest.TestCase):
         ready = Mock()
         self.backend.exitReady.connect(ready)
         with patch.object(self.backend, "_run") as run, \
+                patch.object(backend_module.engine, "stop_engine", return_value=(True, "引擎已停止")) as stop, \
+                patch.object(self.backend, "_restore_stopped_effect_names", side_effect=[
+                    (False, "效果名恢复未确认"),
+                    (True, "引擎已停止，已还原 1 个效果名"),
+                ]) as restore, \
                 patch("core.windows_startup.cancel_standby") as cancel:
             self.assertFalse(old_window.close())
-            self.assertIs(run.call_args.args[0], backend_module.engine.stop_engine)
             self.assertFalse(old_window.close())
             run.assert_called_once()
-            run.call_args.args[1]((False, "未确认原文已恢复"))
+            work, done = run.call_args.args[:2]
+            done(work())
+            stop.assert_called_once_with()
+            restore.assert_called_once()
             self.pump()
             self.assertIs(self.workspace.window, old_window)
             self.assertTrue(old_window.isVisible())
@@ -137,9 +144,27 @@ class WorkspaceWindowTest(unittest.TestCase):
             ready.assert_not_called()
             self.assertFalse(old_window.close())
             self.assertEqual(run.call_count, 2)
-            run.call_args.args[1]((True, "引擎已停止"))
+            work, done = run.call_args.args[:2]
+            done(work())
             ready.assert_called_once_with()
             cancel.assert_called_once_with(backend_module.DATA_ROOT)
+
+    def test_stop_button_restores_effect_names_and_keeps_workbench(self):
+        self.assertTrue(self.workspace.open())
+        window = self.workspace.window
+        stopped = Mock()
+        stopped.stop_runtime.return_value = True, "引擎已停止"
+        stopped.restore_names.return_value = True, "引擎已停止，已还原 1 个效果名"
+        with patch.object(self.backend, "_run") as run, \
+                patch.object(backend_module.engine, "stop_engine", stopped.stop_runtime), \
+                patch.object(self.backend, "_restore_stopped_effect_names", stopped.restore_names):
+            self.backend.stopEngine()
+            self.assertTrue(self.backend._effectWritesSuspended)
+            work, done = run.call_args.args[:2]
+            done(work())
+        self.assertEqual([c[0] for c in stopped.mock_calls], ["stop_runtime", "restore_names"])
+        self.assertTrue(self.backend._engineSession.stop_result)
+        self.assertTrue(window.isVisible())
 
     def test_background_button_keeps_language_only_taskbar_entry_and_restores_the_page(self):
         with patch.object(self.app, "platformName", return_value="windows"), \

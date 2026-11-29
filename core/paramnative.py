@@ -11,27 +11,31 @@ SHA-256 自查,不符即拒绝)。
 移植自 After-Effects-Plugin-Localizer 的 run_native(MIT,
 Copyright (c) 2026 verse),精简为 -r 转交单通道,CEP 后台桥待后续接入。
 
-★ 已知副作用(上游同款):-r 转交会让 AE 主窗口恢复普通尺寸(WindowKeeper
-  的自动恢复属于"自动行为",按用户偏好不做;窗口状态由用户自己调回)。
+★ 部分快速请求会在已核对的 AE 编辑窗口拦截 -r 转交自带的窗口还原指令。
 ★ AE 首选项「允许脚本写入文件和访问网络」必须勾选,否则结果文件写不出来。
 """
 from __future__ import annotations
 
 import ctypes as C
+from ctypes import wintypes as W
 import json
 import os
 import re
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
 
 STARTED = "started"
+_window_relay_lock = threading.Lock()
 STAGES = {
     "1": ("进入脚本", ""),
     "start": ("进入脚本", ""),
     "instances": ("读取效果实例", ""),
     "collect": ("读取参数列表", ""),
+    "addEffect": ("添加到选中图层", ""),
+    "removeEffect": ("删除选中的效果", ""),
     "loadHelper": ("加载参数辅助模块", "安全软件(360、火绒等)可能拦截了这个 DLL 的加载,请留意提示并允许;"),
     "configure": ("核对 AE 模块与名称编码", "这个 AE 版本可能与参数辅助模块不兼容;"),
     "labels": ("写入参数名称", ""),
@@ -189,9 +193,29 @@ def safe_unlink(path: Path):
         pass
 
 
+def _begin_window_guard(helper_path, hwnd, pid, timeout):
+    try:
+        helper = C.WinDLL(str(helper_path), use_last_error=True)
+        helper.begin_window_guard.argtypes = [W.HWND, W.DWORD, W.DWORD]
+        helper.begin_window_guard.restype = W.HANDLE
+        helper.end_window_guard.argtypes = [W.HWND, W.DWORD, W.HANDLE]
+        helper.end_window_guard.restype = None
+        hook = helper.begin_window_guard(hwnd, pid, int((timeout + 5) * 1000))
+    except (OSError, AttributeError) as exc:
+        raise RuntimeError("无法加载 AE 窗口保持模块，请检查便携包是否完整") from exc
+    if not hook:
+        if C.get_last_error() == 170:  # ERROR_BUSY
+            raise RuntimeError("AE 正在处理另一项请求，请稍候重试")
+        hint = _elevation_hint(pid) if C.get_last_error() == 5 else ""
+        raise RuntimeError("无法在保持 AE 窗口尺寸的情况下转交请求。" + hint)
+    return helper, hook
+
+
 def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30,
                profile=None, data_root=None, project_token: str | None = None,
-               read_scope: str | None = None) -> dict:
+               read_scope: str | None = None, selection_snapshot: dict | None = None,
+               cancelled=None, collect_added_parameters: bool = False, effect_filter=None,
+               editor_hwnd: int | None = None) -> dict:
     """执行一次参数请求;返回 jsx 写回的结果 dict。
 
     ★ labels 的 operation 字段约定(2026-10-28 实测,ae_parameters.c:291):
@@ -200,8 +224,10 @@ def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30
       "ReferenceError: 对象无效"(TaggedData 类型不符)。
       address/guid/parent 由方案 B(paramcatalog.rows)提供。
     """
-    if action not in ("labels", "codec", "catalog", "selection"):
+    if action not in ("labels", "codec", "catalog", "selection", "effectSearch", "applyEffect", "removeEffect"):
         raise ValueError("未知的参数请求动作:" + action)
+    if cancelled and cancelled():
+        raise RuntimeError("读取已取消")
     expected = target(p)
     identity_helper = native_root() / "ae_host_identity.dll"
     if not identity_helper.is_file():
@@ -218,7 +244,12 @@ def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30
     permit = folder / "permit"
     script = None
     launcher = None
+    window_guard = None
+    if editor_hwnd is not None:
+        _window_relay_lock.acquire()
     try:
+        if cancelled and cancelled():
+            raise RuntimeError("读取已取消")
         permit.write_text("pending", encoding="ascii")
         request = {
             "targetHost": expected,
@@ -234,6 +265,12 @@ def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30
         }
         if read_scope:
             request["readScope"] = read_scope
+        if selection_snapshot is not None:
+            request["selectionSnapshot"] = selection_snapshot
+        if collect_added_parameters and action == "applyEffect":
+            request["collectAddedParameters"] = True
+        if effect_filter is not None and action == "catalog" and read_scope == "composition":
+            request["effectFilter"] = sorted(effect_filter)
         if helper is not None:
             request["helper"] = helper.as_posix()
             if profile is not None:
@@ -252,6 +289,10 @@ def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30
         source = "".join(c if ord(c) < 128 else "\\u%04x" % ord(c) for c in source)
         script.write_text(source, encoding="ascii")
 
+        if cancelled and cancelled():
+            raise RuntimeError("读取已取消")
+        if editor_hwnd is not None:
+            window_guard = _begin_window_guard(identity_helper, editor_hwnd, p.pid, timeout)
         launcher = subprocess.Popen(
             [p.image, "-r", str(script)],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -259,6 +300,8 @@ def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30
         )
         until = time.monotonic() + timeout
         while time.monotonic() < until:
+            if cancelled and cancelled():
+                raise RuntimeError("读取已取消")
             if output.exists():
                 try:
                     result = json.loads(output.read_text(encoding="utf-8-sig"))
@@ -288,6 +331,13 @@ def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30
                 launcher.wait(timeout=5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+        if editor_hwnd is not None:
+            try:
+                if window_guard is not None:
+                    library, hook = window_guard
+                    library.end_window_guard(editor_hwnd, p.pid, hook)
+            finally:
+                _window_relay_lock.release()
         if script is not None:
             safe_unlink(script)
         for owned in (folder / STARTED, output):

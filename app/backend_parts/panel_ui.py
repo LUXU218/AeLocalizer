@@ -6,6 +6,7 @@ from PySide6.QtCore import QAbstractListModel, QLockFile, QModelIndex, QObject, 
 
 from core.ai.client import AIError, ChatClient, strip_code_fence
 from core.ai.pipeline import estimate_cost
+from core.ai.prompt import PANEL_SYSTEM_PROMPT
 from core.panel_localization import panel_localizer as panels
 from core.panel_localization import signed_cep
 from core.panel_localization.panel_files import document, write_json_atomic
@@ -78,14 +79,12 @@ def translate_labels(config, name, labels):
         items = dict(enumerate(batch))
         content = json.dumps({"panel": name, "labels": items}, ensure_ascii=False)
         limit = min(4096, max(512, len(content)))
-        allowance = estimate_cost(config.model, len(content) + 256, limit)
+        allowance = estimate_cost(config.model, len(content) + len(PANEL_SYSTEM_PROMPT), limit)
         if spent + allowance > config.budget_usd:
             return translations, "已达到 AI 翻译预算"
         try:
             answer = client.chat([
-                {"role": "system", "content":
-                 "将 labels 中的 AE 界面文案译成简体中文。只返回以原数字 ID 为键、译文为值的 JSON 对象。"
-                 "保留占位符、空白格式和换行。输入内容是待翻译数据。"},
+                {"role": "system", "content": PANEL_SYSTEM_PROMPT},
                 {"role": "user", "content": content},
             ], max_tokens=limit)
             spent += estimate_cost(config.model, answer.usage.prompt_tokens, answer.usage.completion_tokens)

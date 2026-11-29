@@ -4,6 +4,7 @@ import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app.engine_session import EngineOperation, EngineSessionState, host_identity
@@ -64,6 +65,20 @@ class EngineSessionStateTests(unittest.TestCase):
         self.state.request_effect(True)
         self.assertEqual(phase(self.identity), "waiting-receipt")
 
+    def test_unsupported_effect_status_is_limited_to_current_host_and_generation(self):
+        generation = self.state.request_effect(True)
+        self.state.effect_unsupported = generation, self.identity
+
+        def phase(host, confirmed=True):
+            return self.state.effect_phase(True, running=True, confirmed=confirmed, host=host)
+
+        self.assertEqual(phase(self.identity), "unsupported")
+        self.assertEqual(phase(self.identity, confirmed=False), "waiting-receipt")
+        self.assertEqual(phase((8, 20, self.identity[2])), "waiting-receipt")
+        self.state.request_effect(False)
+        self.state.request_effect(True)
+        self.assertEqual(phase(self.identity), "waiting-receipt")
+
 
 class EngineWorkbenchStateTests(unittest.TestCase):
     def setUp(self):
@@ -105,6 +120,57 @@ class EngineWorkbenchStateTests(unittest.TestCase):
             self.backend.stopEngine()
             jobs.call_args.args[1]((True, "引擎已停止"))
             self.assertEqual(status.property("text"), "引擎已停止")
+
+    def test_stop_discards_old_auto_translation_work_and_next_start_can_poll(self):
+        from core.ai.providers import AIConfig
+        from core.auto_translation import MenuEvidence, Term, host_key
+
+        backend = self.backend
+        host = {"pid": 431, "creation_time": 2026, "image": r"C:\AE\AfterFX.exe"}
+        term = Term("param", "FX Glow", "glow-01", "Glow Range")
+        snapshot = SimpleNamespace(roots={42: (term.effect, 10)}, signature=("layout",))
+        result = (snapshot, [term], MenuEvidence(), set(), "")
+
+        with patch.object(backend, "_run") as stop, \
+                patch.object(backend, "_auto_scopes", return_value=({term.effect}, set())), \
+                patch.object(backend, "_effect_in_scope", return_value=True), \
+                patch.object(backend, "_auto_capture_path", return_value=None), \
+                patch.object(backend, "_ai_config", return_value=AIConfig(provider="ollama")), \
+                patch("app.backend._collect_merged_layers", return_value={}), \
+                patch("app.backend_parts.auto_translation.threading.Thread") as worker:
+            backend.setAutoTranslateNewEffects(True)
+            backend._poll_auto_translation([host])
+            first = backend._autoRun
+            old_epoch = backend.auto_addition_epoch()
+            self.assertEqual(first.mode, "probe")
+            backend.stopEngine()
+            self.assertTrue(first.cancel.is_set())
+            self.assertTrue(backend.autoTranslateNewEffects)
+            self.assertIsNone(backend.auto_addition_epoch())
+            backend.queue_auto_addition(old_epoch, host_key(host), "old", [term])
+            backend._auto_deliver((first, result, None))
+            backend._poll_auto_translation([host])
+            self.assertEqual(worker.call_count, 1)
+            self.assertFalse(backend._autoAdditionTerms)
+            self.assertFalse(backend.autoTranslationHistory)
+
+            stop.call_args.args[1]((True, "引擎已停止"))
+            backend._engine_intent_set(True)
+            backend._poll_auto_translation([host])
+            fresh = backend._autoRun
+            self.assertIsNot(fresh, first)
+            self.assertEqual(fresh.mode, "probe")
+            backend._auto_deliver((first, result, None))
+            self.assertIs(backend._autoRun, fresh)
+            backend._auto_deliver((fresh, result, None))
+            translation = backend._autoRun
+            self.assertEqual(translation.mode, "automatic")
+
+            backend.stopEngine()
+            self.assertTrue(translation.cancel.is_set())
+            backend._auto_deliver((translation, ([(term, "辉光范围")], ""), None))
+            self.assertFalse(backend.autoTranslationHistory)
+            self.assertFalse(backend._store.auto_param_entries())
 
     def test_close_waits_for_the_latest_language_generation(self):
         host = (8, 19, r"c:\qa\afterfx.exe")

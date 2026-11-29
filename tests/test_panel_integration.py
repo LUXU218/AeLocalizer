@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -9,6 +10,32 @@ from core.panel_localization import panel_localizer, signed_cep
 
 
 class PanelIntegrationTests(unittest.TestCase):
+    def test_ai_prompt_preserves_panel_label_ids_and_placeholders(self):
+        try:
+            from app.backend_parts.panel_ui import translate_labels
+        except ImportError as exc:
+            if exc.name == "PySide6":
+                self.skipTest("PySide6 不可用")
+            raise
+        from core.ai.client import ChatResult
+        from core.ai.providers import AIConfig
+
+        config = AIConfig(provider="deepseek", api_key="test")
+        labels = ["Apply to {layer}\nNow", "Opacity %s"]
+        with patch("app.backend_parts.panel_ui.ChatClient") as client:
+            chat = client.return_value.chat
+            chat.return_value = ChatResult(text=json.dumps({
+                "1": "不透明度", "0": "应用至 {layer}\n立即", "2": "多余项",
+            }))
+            translations, problem = translate_labels(config, "Layer Settings", labels)
+            system, request = chat.call_args.args[0]
+        self.assertIn("占位符", system["content"])
+        self.assertEqual(json.loads(request["content"]), {
+            "panel": "Layer Settings", "labels": {"0": labels[0], "1": labels[1]},
+        })
+        self.assertEqual(problem, "")
+        self.assertEqual(translations, {labels[0]: "应用至 {layer}\n立即"})
+
     def test_review_reports_selected_changes_and_export_destination(self):
         try:
             from PySide6.QtCore import QObject, QUrl

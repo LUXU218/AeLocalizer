@@ -225,7 +225,7 @@ class PEImage:
             with open(path, "rb") as f:
                 self.raw = f.read()
         except OSError as exc:
-            raise BuildMismatch("cannot read %s: %s" % (path, exc))
+            raise BuildMismatch("cannot read %s: %s" % (path, exc)) from exc
         if len(self.raw) < 0x40 or self.raw[:2] != b"MZ":
             raise BuildMismatch("not a PE image: %s" % path)
         e = self._u32_at(0x3C)
@@ -1152,8 +1152,8 @@ def _popup_call_index(body, target):
     return calls[0]
 
 
-def _popup_path_helpers(path):
-    tdb = PEImage(os.path.join(os.path.dirname(os.path.abspath(path)), "TDB.dll"))
+def _popup_path_helpers(path, tdb_path=None):
+    tdb = PEImage(tdb_path or os.path.join(os.path.dirname(os.path.abspath(path)), "TDB.dll"))
     exports = tdb.exports()
     helpers = {}
     for key, symbol in (("length", b"?GetLength@TDB_StreamIDPath@@QEBAIXZ"),
@@ -1166,6 +1166,113 @@ def _popup_path_helpers(path):
     return helpers
 
 
+def _effect_title_caption_layout(image, exports):
+    """Derive the borrowed caption used by both CTopicPane name methods."""
+    _, getter = _popup_export(exports, b"?GetName@CTopicPane@@")
+    _, setter = _popup_export(exports, b"?SetName@CTopicPane@@")
+    get_code = image.read_rva(getter, 38)
+    # Load the topic from RCX, call its getter, then copy the returned string
+    # reference into the caller's saved RDX output.
+    layout = re.fullmatch(
+        rb"\x40\x53\x48\x83\xec(?P<stack>[\x20\x30])"
+        rb"\x48\x8b\x49(?P<topic>[\x01-\x7f])\x48\x8b\xda"
+        rb"\xe8(?P<reference>.{4})\x48\x8b\xd0\x48\x8b\xcb\xe8.{4}"
+        rb"\x48\x8b\xc3\x48\x83\xc4(?P=stack)\x5b\xc3",
+        get_code, re.DOTALL,
+    )
+    set_code = image.read_rva(setter, 9)
+    if not layout or set_code != b"\x48\x83\xec\x28\x48\x8b\x49" + layout["topic"] + b"\xe8":
+        raise BuildMismatch("effect title getter and setter no longer share a topic layout")
+    reference = getter + layout.end("reference") + struct.unpack("<i", layout["reference"])[0]
+    code, base = image.text()
+    if not base <= reference <= base + len(code) - 5:
+        raise BuildMismatch("effect title reference is outside the code section")
+    ref_code = image.read_rva(reference, 5)
+    # lea rax,[rcx+offset]; ret returns the existing wstring without allocating.
+    ref = re.fullmatch(rb"\x48\x8d\x41([\x01-\x7f])\xc3", ref_code)
+    if not ref:
+        raise BuildMismatch("effect title string reference ABI changed")
+    return {"topic_offset": layout["topic"][0], "string_offset": ref[1][0],
+            "getter_bytes": get_code.hex(), "setter_bytes": set_code.hex(),
+            "reference_rva": reference, "reference_bytes": ref_code.hex()}
+
+
+def effect_title_owner_profile(path, *, tdb_path=None):
+    """Resolve the live effect path and pane caption from verified native methods."""
+    image = PEImage(path)
+    exports = image.exports()
+    path_reader = _classic_stream_path(image, exports)
+    base_tables = _rtti_vt_candidates(image, ".?AVCECStream@@")
+    title_tables = _rtti_vt_candidates(image, ".?AVCECTitle@@")
+    if len(base_tables) != 1 or len(title_tables) != 1:
+        raise BuildMismatch("effect title class layout unavailable")
+    base_table, table = base_tables[0], title_tables[0]
+    text, base = image.text()
+    getter = exports[path_reader["name"].encode("ascii")]
+    slots = []
+    for slot in range(0, 0x1000, 8):
+        method = image.u64_rva(base_table + slot) - image.image_base
+        if not base <= method < base + len(text):
+            break
+        if method == getter:
+            slots.append(slot)
+    if len(slots) != 1:
+        raise BuildMismatch("effect title path slot unavailable or ambiguous")
+    slot = slots[0]
+    override = image.u64_rva(table + slot) - image.image_base
+    body = _popup_function(image, override)
+    # Both methods must use the caller's stream-path storage and return it.
+    if (not any(op.mnemonic == "mov" and op.op_str == "rsi, rdx" for op in body[:12])
+            or not any(op.mnemonic == "mov" and op.op_str == "rax, rsi" for op in body[-12:])):
+        raise BuildMismatch("effect title path return ABI changed")
+    helpers = _popup_path_helpers(path, tdb_path)
+    if helpers["length"]["bytes"] != "488bc1488b4910482b480848":
+        raise BuildMismatch("effect title path bounds layout changed")
+    return {"table": table, "path_slot": slot, "path_rva": override,
+            "path_bytes": image.read_rva(override, 32).hex(), "helpers": helpers,
+            "caption": _effect_title_caption_layout(image, exports)}
+
+
+def _classic_stream_path(image, exports):
+    path_name, getter = _popup_export(exports, b"?StreamPath@CECStream@@UEAA?AVTDB_StreamIDPath@@XZ")
+    getter_ops = _popup_function(image, getter)
+    # The Win64 member returns the stream path in the caller's RDX storage.
+    if not any(op.mnemonic == "mov" and op.op_str == reg + ", rdx" for op in getter_ops[:12]
+               for reg in ("rdi", "rsi") if any(ret.mnemonic == "mov" and ret.op_str == "rax, " + reg
+                                                for ret in getter_ops[-12:])):
+        raise BuildMismatch("classic stream path return ABI changed")
+    return {"name": path_name.decode("ascii"), "bytes": image.read_rva(getter, 32).hex()}
+
+
+def classic_text_profile(path, sites):
+    """Identify classic label draw methods shared by CECStream-derived controls."""
+    image = PEImage(path)
+    path_reader = _classic_stream_path(image, image.exports())
+    tables = _rtti_vt_candidates(image, ".?AVCECStream@@")
+    if len(tables) != 1:
+        raise BuildMismatch("classic stream name owner ambiguous")
+    text, base = image.text()
+    methods = set()
+    for offset in range(0, 0x500, 8):
+        rva = image.u64_rva(tables[0] + offset) - image.image_base
+        if not base <= rva < base + len(text):
+            break
+        methods.add(rva)
+    directory, size = image.exception_dir
+    functions = list(struct.iter_unpack("<III", image.read_rva(directory, size)))
+    starts = [first for first, _, _ in functions]
+    label_owners = {}
+    for site in sites:
+        call = site["call_rva"]
+        index = bisect.bisect_right(starts, call) - 1
+        if index < 0:
+            continue
+        start, end, _ = functions[index]
+        if start in methods and start < site["pre_rva"] < call < end:
+            label_owners[call] = {"rva": start, "bytes": image.read_rva(start, 16).hex()}
+    return {"path": path_reader, "helpers": _popup_path_helpers(path), "owners": label_owners}
+
+
 def classic_popup_paint_profile(path):
     """Resolve the classic Effect Controls selected-value draw in the installed binary."""
     import pefile
@@ -1173,7 +1280,7 @@ def classic_popup_paint_profile(path):
     image = PEImage(path)
     exports = image.exports()
     owner_name, owner = _popup_export(exports, b"?Draw@CECStream@@UEAAXPEAVDrawbot@drawbot@dvaui@@@Z")
-    path_name, getter = _popup_export(exports, b"?StreamPath@CECStream@@UEAA?AVTDB_StreamIDPath@@XZ")
+    path_reader = _classic_stream_path(image, exports)
     code, base = image.text()
 
     def virtual_methods(class_name):
@@ -1191,14 +1298,6 @@ def classic_popup_paint_profile(path):
     owner_table, owner_methods = virtual_methods(".?AVCECPopup@@")
     if owner not in owner_methods:
         raise BuildMismatch("classic popup no longer uses CECStream::Draw")
-    getter_ops = _popup_function(image, getter)
-    # The Win64 member returns TDB_StreamIDPath in caller storage passed in RDX.
-    # The supported implementations preserve that pointer across native calls.
-    if not any(op.mnemonic == "mov" and op.op_str == reg + ", rdx" for op in getter_ops[:12]
-               for reg in ("rdi", "rsi") if any(ret.mnemonic == "mov" and ret.op_str == "rax, " + reg
-                                                for ret in getter_ops[-12:])):
-        raise BuildMismatch("classic popup path return ABI changed")
-
     try:
         with pefile.PE(data=image.raw, fast_load=True) as parsed:
             parsed.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_IMPORT"]])
@@ -1235,7 +1334,7 @@ def classic_popup_paint_profile(path):
     site = sites[0]
     return {"owner": {"name": owner_name.decode("ascii"), "bytes": image.read_rva(owner, 16).hex()},
             "owner_vtable": owner_table,
-            "path": {"name": path_name.decode("ascii"), "bytes": image.read_rva(getter, 32).hex()},
+            "path": path_reader,
             "helpers": _popup_path_helpers(path), "draw": DVAUI_POPUP_DRAW.decode("ascii"),
             "call_rva": site.address, "call_bytes": site.bytes.hex()}
 
@@ -1418,6 +1517,26 @@ def media_popup_field_layout(tdb_path, tdb_sha, media_path, media_sha):
     return POPUP_FIELD_OFFSET
 
 
+def _v2_path_export(image):
+    name, rva = _popup_export(image.exports(), b"?GetStreamPath@CECStreamV2@internal@ecp@@")
+    getter = image.read_rva(rva, 27)
+    if not re.fullmatch(rb"\x40\x53\x48\x83\xec\x30\x48\x8b\x01\x48\x8b\xda\xff\x90...."
+                        rb"\x48\x8b\xc3\x48\x83\xc4\x30\x5b\xc3", getter, re.S):
+        raise BuildMismatch("effect stream path return ABI changed")
+    return name, rva
+
+
+def widget_stream_path_profile(afterfxlib_path, dvaui_path):
+    """Verify the parent and stream path accessors used by Effect Controls text widgets."""
+    host = PEImage(afterfxlib_path)
+    ui = PEImage(dvaui_path)
+    path_name, path_rva = _v2_path_export(host)
+    parent_name, parent = _popup_export(ui.exports(), b"?UI_GetParentNode@UI_Node@ui@dvaui@@QEBAPEBV")
+    return {"path": {"name": path_name.decode("ascii"), "bytes": host.read_rva(path_rva, 27).hex()},
+            "parent": {"name": parent_name.decode("ascii"), "bytes": ui.read_rva(parent, 12).hex()},
+            "helpers": _popup_path_helpers(afterfxlib_path)}
+
+
 def popup_menu_profile(path):
     """Verified scoped menu-label construction, without translating metadata."""
     folder = os.path.dirname(os.path.abspath(path))
@@ -1449,10 +1568,7 @@ def popup_menu_profile(path):
         addresses[key] = rva
         symbols[key] = {"module": kind, "name": name.decode("ascii"),
                         "bytes": images[kind].read_rva(rva, 12).hex()}
-    getter = images["afterfxlib"].read_rva(addresses["path"], 27)
-    if not re.fullmatch(rb"\x40\x53\x48\x83\xec\x30\x48\x8b\x01\x48\x8b\xda\xff\x90...."
-                        rb"\x48\x8b\xc3\x48\x83\xc4\x30\x5b\xc3", getter, re.S):
-        raise BuildMismatch("effect popup path return ABI changed")
+    _v2_path_export(images["afterfxlib"])
     if images["tdb"].read_rva(addresses["length"], 12) != bytes.fromhex("488bc1488b4910482b480848"):
         raise BuildMismatch("effect popup path bounds layout changed")
     image = images["dvaui"]

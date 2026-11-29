@@ -367,5 +367,4 @@ class FakeAE:
             file_version=fake_version,
             list_ae_processes=lambda: list(self.processes),
             Process=lambda pid, write=False: self.process(write=write),
-            main_window=lambda pid: 1,
         )

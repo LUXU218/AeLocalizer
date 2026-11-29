@@ -23,6 +23,10 @@ class EffectOwner:
         self.pending_hook = None
         self.pending_host = None
         self.lock = threading.RLock()
+        self.closing = False
+        self.restore_pass = False
+        self.restore_ready = False
+        self.toggle_redraw_gen = None
 
     def _check_host(self, host):
         if not isinstance(host, dict):
@@ -59,16 +63,18 @@ class EffectOwner:
         host = req.get("host") or {}
         pid = self._check_host(host)
         payload = req.get("payload") or {}
+        scope = payload.get("effect_scope")
+        if scope is not None and (not isinstance(scope, list) or any(
+                not isinstance(name, str) or not name or "\x1f" in name for name in scope)):
+            raise RuntimeError("invalid-effect-scope")
         sig = (pid, int(host.get("ctime") or 0), str(payload.get("sig") or ""),
-               int(payload.get("table_len") or 0))
+               int(payload.get("table_len") or 0), None if scope is None else frozenset(scope))
         with self.lock:
             if gen != self.gen or self.desired != "on":
                 raise RuntimeError("stale-effect-gen")
             if self.attaching:
                 raise RuntimeError("effect-busy")
-            if (self.hook is not None and self.host
-                    and int(self.host.get("pid") or 0) == pid
-                    and int(self.host.get("ctime") or 0) == int(host.get("ctime") or 0)
+            if (self.hook is not None and self._same_host(self.host, host)
                     and self.sig == sig and self.hook.running()):
                 return {"running": True, "paused": self.hook.paused(),
                         "pid": pid, "cached": True}
@@ -86,6 +92,11 @@ class EffectOwner:
                 if st != "dead":
                     raise RuntimeError("host-busy:%s" % st)
             if self.hook is not None:
+                if self._same_host(self.host, host):
+                    progress = self.hook.restore_titles()
+                    self._redraw(pid)
+                    if progress is None or progress["pending"]:
+                        raise RuntimeError("effect-restore-pending")
                 try:
                     self.hook.stop()
                 except Exception:
@@ -104,7 +115,8 @@ class EffectOwner:
             ok = hook.ensure(
                 pid, payload.get("table") or {},
                 payload.get("real_names") or (),
-                payload.get("ui_title_ret") or 0)
+                payload.get("ui_title_ret") or 0, effect_scope=scope,
+                title_names=payload.get("title_names"), start_paused=True)
         except Exception:
             # Keep attaching=True across the cleanup barrier so a new ensure
             # cannot attach while the old script is still unloading.
@@ -119,13 +131,18 @@ class EffectOwner:
             raise
         with self.lock:
             stale = (gen != self.gen or self.desired != "on")
-            if ok and not stale:
+            if ok and (not stale or self.closing or self.desired == "restore"):
                 self.attaching = False
                 self.pending_hook = None
                 self.pending_host = None
                 self.hook = hook
                 self.host = dict(host)
                 self.sig = sig
+                if self.closing:
+                    raise RuntimeError("effect-stopping")
+                if stale:
+                    # Keep the attached script's title records for the pending OFF.
+                    raise RuntimeError("stale-effect-gen")
                 return {"running": True, "paused": hook.paused(),
                         "pid": pid, "cached": False,
                         "stats": dict(getattr(hook, "last_stats", {}) or {})}
@@ -138,9 +155,10 @@ class EffectOwner:
             self.attaching = False
             self.pending_hook = None
             self.pending_host = None
-        if not ok:
-            raise RuntimeError("ensure-failed:%s" %
-                               (getattr(hook, "last_error", "") or ""))
+        if not ok and not stale:
+            return {"running": False, "host": dict(host),
+                    "error": hook.last_error,
+                    "error_code": getattr(hook, "last_error_code", "")}
         raise RuntimeError("stale-effect-gen")
 
     def _redraw(self, pid):
@@ -151,16 +169,56 @@ class EffectOwner:
                 pass
 
     def _same_host(self, a, b):
-        return bool(a and b
+        return bool(isinstance(a, dict) and isinstance(b, dict)
                     and int(a.get("pid") or 0) == int(b.get("pid") or 0)
                     and int(a.get("ctime") or 0) == int(b.get("ctime") or 0)
                     and str(a.get("image") or "").lower()
                     == str(b.get("image") or "").lower())
 
+    def _restore(self, host, candidates, gen, *, detaching):
+        active = self.host if self.hook is not None else self.pending_host
+        target = active or host
+        try:
+            self._check_host(target)
+            dead = False
+        except RuntimeError:
+            if not self.host_status or self.host_status(target) != "dead":
+                raise
+            dead = True
+        if active and not any(self._same_host(active, candidate)
+                              for candidate in candidates):
+            if not dead or self.attaching or detaching:
+                raise RuntimeError("host-owner-mismatch")
+            self._check_host(host)
+        if gen < self.gen:
+            raise RuntimeError("stale-effect-gen")
+        self.gen = gen
+        self.desired = "restore"
+        if self.attaching:
+            return {"ok": False, "pending": "attaching"}
+        if self.hook is not None and not dead:
+            progress = self.hook.restore_titles(detaching=detaching)
+            if progress is None:
+                return {"ok": False, "error": self.hook.last_error}
+            if self.toggle_redraw_gen != gen or progress["pending"]:
+                self.toggle_redraw_gen = gen
+                self._redraw(int(target["pid"]))
+                return {"ok": False, "pending": "titles"}
+        if not detaching and not self._same_host(target, host):
+            # A single owner can acknowledge the current AE after the previous
+            # owner's title writes have been drained or its process has exited.
+            try:
+                self._check_host(host)
+            except RuntimeError:
+                pass
+            else:
+                return {"ok": True, "host": dict(host), "restored_host": dict(target)}
+        return {"ok": True, "host": dict(target)}
+
     def handle(self, req):
         op = str(req.get("op") or "")
-        if op not in ("ensure", "pause", "resume", "stop", "ping", "stats",
-                      "revert", "revert_addrs", "setreal", "invalidate"):
+        if op not in ("ensure", "pause", "restore", "resume", "stop", "ping", "stats",
+                      "setreal", "invalidate"):
             raise RuntimeError("op")
         gen = int(req.get("gen") or 0)
         host = req.get("host") or {}
@@ -170,6 +228,8 @@ class EffectOwner:
             # accepted attach or mutate the owner generation.
             self._check_host(host)
             with self.lock:
+                if self.closing:
+                    raise RuntimeError("effect-stopping")
                 if gen < self.gen:
                     raise RuntimeError("stale-effect-gen")
                 if (self.hook is not None and self.host
@@ -184,6 +244,8 @@ class EffectOwner:
                 self.desired = "on"
             return self._ensure(req, gen)
         with self.lock:
+            if self.closing and op not in ("ping", "stats"):
+                raise RuntimeError("effect-stopping")
             if op == "ping":
                 if self.hook is None:
                     return {"running": False, "pid": 0}
@@ -214,6 +276,20 @@ class EffectOwner:
                                                   "last_error_count", 0)),
                 })
                 return st
+            if op in ("restore", "stop"):
+                if not host:
+                    raise RuntimeError("host")
+                payload = req.get("payload") or {}
+                candidates = (host, payload.get("previous_host"), payload.get("attempted_host"))
+                restoring = self._restore(
+                    host, candidates, gen, detaching=op == "stop")
+                if op == "restore":
+                    return restoring
+                if not restoring["ok"]:
+                    return {"stopped": False, **restoring}
+                self.stop()
+                self.desired = "off"
+                return {"stopped": True}
             # Mutating ops: validate host/ownership/pending identity first,
             # then atomically commit generation/desired.
             if self.hook is not None and self.host:
@@ -228,21 +304,8 @@ class EffectOwner:
                 raise RuntimeError("stale-effect-gen")
             if gen > self.gen:
                 self.gen = gen
-            if op in ("pause", "stop"):
-                self.desired = "off"
-            if op == "stop":
-                if self.attaching:
-                    return {"stopped": False, "pending": "attaching"}
-                if self.hook is None:
-                    return {"stopped": True}
-                try:
-                    self.hook.stop()
-                finally:
-                    self.hook = None
-                    self.host = None
-                    self.sig = None
-                return {"stopped": True}
             if op == "pause":
+                self.desired = "off"
                 if self.hook is None and not self.attaching:
                     return {"ok": True, "no-owner": True}
                 if self.attaching:
@@ -251,19 +314,45 @@ class EffectOwner:
                     return {"ok": False, "pending": "attaching"}
                 return {"ok": bool(self.hook and self.hook.pause())}
             if op == "resume":
-                return {"ok": bool(self.hook and self.hook.resume())}
-            if op == "revert":
-                return {"count": int(self.hook.revert_now() if self.hook else 0)}
-            if op == "revert_addrs":
-                return {"result": dict(self.hook.revert_addrs(
-                    (req.get("payload") or {}).get("addrs") or [])
-                    if self.hook else {})}
+                ok = bool(self.hook and self.hook.resume())
+                if ok:
+                    self.desired = "on"
+                    self.toggle_redraw_gen = None
+                return {"ok": ok}
             if op == "setreal":
-                names = (req.get("payload") or {}).get("names") or []
-                return {"ok": bool(self.hook and self.hook.set_real_names(names))}
+                payload = req.get("payload") or {}
+                return {"ok": bool(self.hook and self.hook.set_real_names(
+                    payload.get("names") or [], title_names=payload.get("title_names")))}
             if op == "invalidate":
                 return {"count": int(self.hook.invalidate() if self.hook else 0)}
             raise RuntimeError("op")
+
+    def prepare_stop(self):
+        """Keep the effect hook attached until its display caches are restored."""
+        with self.lock:
+            self.closing = True
+            self.desired = "off"
+            if self.attaching:
+                return False
+            if self.hook is None or self.restore_ready:
+                return True
+            try:
+                self._owned(self.host)
+            except RuntimeError:
+                return bool(self.host_status and self.host_status(self.host) == "dead")
+            progress = self.hook.restore_titles()
+            if progress is None:
+                return False
+            if not self.restore_pass or progress["pending"]:
+                self.restore_pass = True
+                self._redraw(int(self.host["pid"]))
+                return False
+            self.restore_ready = True
+            self.log("effect titles restored: streams=%d panes=%d" % (
+                progress.get("restored", 0), progress.get("restored_panes", 0)))
+            if progress.get("sample"):
+                self.log("restored original effect titles %s" % " | ".join(progress["sample"]))
+            return True
 
     def stop(self):
         with self.lock:

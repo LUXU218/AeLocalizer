@@ -1,54 +1,46 @@
-import sys,unittest,json
-sys.path.insert(0,str(__import__('pathlib').Path(__file__).resolve().parents[1]))
-from PySide6.QtCore import QCoreApplication
-from PySide6.QtQml import QJSEngine
-from core.live_hook import build_js_source,JS_LOOKUP,JS_TEMPLATE
-app=QCoreApplication.instance() or QCoreApplication([])
+"""Native title restore uses each pane's recorded caption when translations collide."""
 
-def display_handler():
-    marker='Interceptor.attach(gp, '
-    start=JS_TEMPLATE.index(marker)+len(marker);depth=0
-    for end in range(start,len(JS_TEMPLATE)):
-        depth += (JS_TEMPLATE[end]=='{')-(JS_TEMPLATE[end]=='}')
-        if depth==0:return JS_TEMPLATE[start:end+1]
+import unittest
 
+from tests.test_live_hook_lookup import NODE, run_injected
+
+
+@unittest.skipUnless(NODE, "Node.js is needed to run the injected script")
 class EffectReverseCollisionTest(unittest.TestCase):
-    def test_global_inverse_does_not_guess_one_of_two_originals(self):
-        src=build_js_source({'Shine':'发光','Glow':'发光','S_Glow':'S_辉光'},['Shine','Glow','S_Glow'])
-        init=src[:src.index('var PANES =')]
-        eng=QJSEngine();val=eng.evaluate(init+JS_LOOKUP+"JSON.stringify([zh2en('发光'),zh2en('S_辉光')])")
-        self.assertFalse(val.isError(),val.toString());self.assertEqual(json.loads(val.toString()),[None,'S_Glow'])
+    def test_shared_translation_restores_each_original_and_keeps_unowned_title(self):
+        run_injected(self, r"""
+rpc.exports.setpaused(false);
+const shine = makePane({caption: 'Shine'}, effectPath('shine'));
+const glow = makePane({caption: ' Glow'}, effectPath('glow'));
+const manual = makePane({caption: '发光'}, effectPath('glow'));
+[shine, glow, manual].forEach(pane => getName(pane));
+assert.deepEqual(nativeWrites, [[shine.base, '发光'], [glow.base, '发光']]);
 
-    def test_display_off_and_on_to_off_use_the_recorded_original(self):
-        for paused in (True,False):
-            harness=r'''
-var MAP={'Shine':'发光','Glow':'发光'},LOW={},ZH2EN={},REAL={'Glow':1,'Shine':1},REAL_OK=true;
-__LOOKUP__
-var FLIPPED={'0x1':'Glow'},PAUSED=__PAUSED__,current='发光';
-var st={getCalls:0,getPatched:0,sample:[],dispOff:[],dispPausedNoEn:0,dispFallbackEn:0};
-function isCJK(s){return true} function dispOf(o){return {off:0,w:{s:current}}}
-function readW(){return null} function mkWS(s){return 'WS:'+s} function send(){}
-var Thread={backtrace:function(){return []}},_lastRA=0;
-var obj={isNull:function(){return false},toString:function(){return '0x1'}};
-var call={context:{rax:null}},HANDLER=__HANDLER__;
-HANDLER.onEnter.call(call,[obj]);PAUSED=true;HANDLER.onLeave.call(call);
-String(call.context.rax);
-'''.replace('__LOOKUP__',JS_LOOKUP).replace('__HANDLER__',display_handler()).replace('__PAUSED__','true' if paused else 'false')
-            eng=QJSEngine();val=eng.evaluate(harness)
-            self.assertEqual(val.toString(),'WS:Glow',val.toString())
+// OFF can arrive between a native GetName's entry and its return.
+assert.equal(getName(shine, () => rpc.exports.restoreTitles().pending), '发光');
+assert.equal(nativeCaption(shine), 'Shine');
+assert.equal(nativeCaption(glow), '发光');
+assert.equal(rpc.exports.restoreTitles().pending, 1);
+assert.equal(getName(shine), 'Shine');
+assert.equal(getName(glow), '发光');
+assert.equal(getName(glow), ' Glow');
+assert.equal(getName(manual), '发光');
+const off = rpc.exports.restoreTitles();
+assert.equal(off.pending, 0);
+assert.deepEqual(off.sample, ['Shine', ' Glow']);
+assert.deepEqual(nativeWrites, [[shine.base, '发光'], [glow.base, '发光'],
+                               [shine.base, 'Shine'], [glow.base, ' Glow']]);
+""", {"Shine": "发光", "Glow": "发光"}, {"shine": "Shine", "glow": "Glow"})
 
-    def test_project_load_display_reads_do_not_run_stack_diagnostics(self):
-        harness=r'''
-var PAUSED=false,st={getCalls:0},traceCalls=0,_lastRA=0,RAC={};
-var Thread={backtrace:function(){traceCalls++;return []}},Backtracer={ACCURATE:1};
-function noteRA(){} function send(){} function isCJK(){return false}
-function isEffectName(){return false} function dispOf(){return {w:{s:'Project Item'}}}
-var obj={isNull:function(){return false}},handler=__HANDLER__;
-for(var i=0;i<64;i++)handler.onEnter.call({context:{}},[obj]);
-JSON.stringify([st.getCalls,traceCalls]);
-'''.replace('__HANDLER__',display_handler())
-        eng=QJSEngine();val=eng.evaluate(harness)
-        self.assertFalse(val.isError(),val.toString())
-        self.assertEqual(json.loads(val.toString()),[64,0])
-
-if __name__=='__main__':unittest.main()
+    def test_destruction_discards_record_before_an_address_can_be_recycled(self):
+        run_injected(self, r"""
+rpc.exports.setpaused(false);
+const old = makePane({caption: 'Glow'}, effectPath('glow'));
+getName(old);
+assert.equal(rpc.exports.restoreTitles().pending, 1);
+destroyPane(old);
+const reused = makePane({caption: '发光'}, effectPath('glow'), old);
+assert.equal(getName(reused), '发光');
+assert.equal(rpc.exports.restoreTitles().pending, 0);
+assert.deepEqual(nativeWrites, [[old.base, '发光']]);
+""", {"Glow": "发光"}, {"glow": "Glow"})

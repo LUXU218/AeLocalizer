@@ -17,6 +17,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -32,6 +33,10 @@ except Exception:  # pragma: no cover
     HAS_QT = False
 
 
+HOST = {"pid": 4242, "ctime": 10, "image": "afterfx.exe"}
+SESSION = (4242, 10, "afterfx.exe")
+
+
 class FakeHook:
     """可阻塞的 DisplayHook 替身；不碰 frida，不碰 AE。"""
 
@@ -44,8 +49,10 @@ class FakeHook:
         self.pause_release = threading.Event()
         self.block_pause = False
         self.calls = []
-        self.reverts = 0
-        self.revert_addrs_calls = 0
+        self.restored_host = HOST
+        self.off_host = HOST
+        self.last_error = ""
+        self.last_error_code = ""
 
     # 与 DisplayHook 相同的非阻塞状态接口
     def running(self):
@@ -72,35 +79,29 @@ class FakeHook:
             self.calls.append("pause:done")
         return True
 
-    def resume(self):
+    def restore_titles(self, gen=None, *, host=None):
+        return self.pause()
+
+    def resume(self, gen=None):
         with self._lock:
             self._paused = False
             self.calls.append("resume")
         return True
-
-    def revert_now(self):
-        with self._lock:
-            self.reverts += 1
-            self.calls.append("revert_now")
-        return 1
-
-    def revert_addrs(self, addrs):
-        with self._lock:
-            self.revert_addrs_calls += 1
-            self.calls.append("revert_addrs")
-        return {"written": 0}
 
     def stats(self):
         with self._lock:
             self.calls.append("stats")
         return {}
 
-    def set_real_names(self, names):
+    def set_real_names(self, names, title_names=None):
         with self._lock:
-            self.calls.append(("setreal", tuple(sorted(names))))
+            self.calls.append(("setreal", frozenset(names), title_names))
         return True
 
-    def ensure(self, pid, mapping):
+    def ensure(self, pid, mapping, names, **kwargs):
+        self.calls.append(("ensure", pid, mapping))
+        self._running = True
+        self._paused = True
         return True
 
     def stop(self):
@@ -126,12 +127,6 @@ class FakeExports:
 
     def setwant(self, value):
         return bool(value)
-
-    def revert(self):
-        return 1
-
-    def revert_addrs(self, addrs):
-        return {"written": 0}
 
     def stats(self):
         return {"calls": 0}
@@ -165,36 +160,33 @@ class TestEffectToggleRace(unittest.TestCase):
 
     def setUp(self):
         self.b = self.__class__.b
+        self.enterContext(mock.patch.object(self.b, "_effect_scope", return_value=None))
         self.b._liveHook = None
         self.b._liveHookStopped = False
         self.b._liveHookStopBusy = False
         self.b._liveHookResumedGen = None
         self.b._liveHookSession = None
-        self.b._liveRealNamesSig = None
-        self.b._liveRealNamesCache = None
+        self.b._liveRegistrySig = None
+        self.b._liveRegistryCache = None
         self.b._liveSessionEpoch = 0
-        self.b._liveHookCatchupGen = None
         self.b._liveFirstRefreshGen = None
         self.b._liveHookStopped = False
         self.b._liveHookAt = 0.0
-        self.b._liveNudgeAt = 0.0
-        self.b._liveAutoInflight = False
         self.b._effWant = None
         self.b._effGen = 0
-        # 单元测试里不打真实 AE 重绘窗口。
-        self.b._live_nudge_after_patch = lambda: None
-        # ★ 默认 stub 真实 _live_apply：_live_hook_catchup 会调用它，否则
-        #   每个 ON 都启动真实 Worker，测试退出时 Qt6Core 会崩（0xC0000409）。
-        #   专门测 catch-up 的用例在这个 stub 之上显式 mock。
-        self._orig_live_apply = self.b._live_apply
-        self.b._live_apply = lambda *a, **k: None
-        self.addCleanup(self._restore_live_apply)
-
-    def _restore_live_apply(self):
-        try:
-            self.b._live_apply = self._orig_live_apply
-        except Exception:
-            pass
+        self.b._engineSession.effect_receipt = None
+        self.b._engineSession.effect_unsupported = None
+        self.b._liveLegacyRestoredHost = None
+        self.b._liveHookRevision = None
+        self.b._liveHookScope = None
+        self.b._effectWritesSuspended = False
+        self.enterContext(mock.patch.object(self.b, "_live_host", return_value=HOST))
+        self.enterContext(mock.patch.object(self.b, "_live_mapping", return_value={"Glow": "发光"}))
+        self.enterContext(mock.patch.object(self.b, "_live_registry", return_value=(frozenset({"Glow"}), {"first": "Glow"})))
+        self.enterContext(mock.patch.object(self.b, "_live_win32_redraw", return_value=1))
+        self.enterContext(mock.patch.object(self.b, "_restore_stopped_effect_names", return_value=(True, "")))
+        self.enterContext(mock.patch.object(self.bm.engine, "engine_running", return_value=True))
+        self.enterContext(mock.patch.object(self.bm.engine, "control_status", return_value={"host": HOST}))
 
     def tearDown(self):
         self._wait(lambda: not getattr(self.b, "_liveHookStopBusy", False), 2.0)
@@ -210,6 +202,9 @@ class TestEffectToggleRace(unittest.TestCase):
 
     def _install_fake(self, fake):
         self.b._liveHook = fake
+        if fake.running():
+            self.b._liveHookSession = SESSION
+            self.b._liveHookRevision = self.b._store.revision
         self.b._liveHookAt = 0.0
         self.b._liveHookStopped = False
         self.b._liveHookStopBusy = False
@@ -256,95 +251,45 @@ class TestEffectToggleRace(unittest.TestCase):
         self.assertFalse(self.b._live_intent_ok(0, True))
         self.assertTrue(self.b._live_intent_ok(1, False))
 
-    def test_pending_apply_clears_catchup_for_retry(self):
-        """roots pending 的 no-op 不能把 catchup 代次永久记成功。"""
-        from core.inventory import CH_EFFECT
-
-        class _G:
-            channels = {CH_EFFECT}
-
-        class _Inv:
-            groups = [_G()]
-
-        old_inv = self.b._inv
-        self.addCleanup(lambda: setattr(self.b, "_inv", old_inv))
-        self.b._inv = _Inv()
-        self.b._effWant = True
-        self.b._effGen = 5
-        captured = {}
-        old_run = self.b._run
-        self.addCleanup(lambda: setattr(self.b, "_run", old_run))
-
-        def fake_run(fn, on_done, *a, **k):
-            captured["done"] = on_done
-
-        self.b._run = fake_run
-        self.b._liveHookCatchupGen = 5
-        self.b._status = "实时写入 18 条"
-        toasts = []
-        self.b.toast.connect(lambda lvl, msg: toasts.append((lvl, msg)))
-        # setUp 默认 stub 了实例 _live_apply；这里必须调用真实类方法，
-        # 才能拿到真实 done 闭包（不能直接造 done）。
-        type(self.b)._live_apply(self.b, auto_rename=True, quiet=True,
-                                 intent_gen=5)
-        captured["done"]({"noopReason": "parade roots pending/empty"})
-        self.assertIsNone(self.b._liveHookCatchupGen)
-        self.assertEqual(self.b._status, "效果名同步中，稍后自动补写")
-        self.assertNotIn("parade", self.b._status)
-        self.assertEqual(toasts, [])
-
-    def test_old_generation_done_cannot_overwrite_off_state(self):
-        """OFF 后旧 ON 的 done 不得覆盖 _status 或弹提示。"""
-        captured = {}
-        old_run = self.b._run
-        self.addCleanup(lambda: setattr(self.b, "_run", old_run))
-
-        def fake_run(fn, on_done, *a, **k):
-            captured["done"] = on_done
-
-        self.b._run = fake_run
-        self.b._effWant = False
-        self.b._effGen = 9
-        self.b._status = "old"
-        toasts = []
-        self.b.toast.connect(lambda lvl, msg: toasts.append((lvl, msg)))
-        type(self.b)._live_apply(self.b, auto_rename=True, quiet=False,
-                                 intent_gen=8)
-        captured["done"]({"applied": {"X": "甲"}, "written": 1})
-        self.assertEqual(self.b._status, "old")
-        self.assertEqual(toasts, [])
-
-    def test_hook_enable_uses_catchup_not_duplicate_warm(self):
-        """真实 _live_hook_tick 启用路径只排 catchup，不另开 Process/walk。"""
-        from unittest import mock
-        from PySide6.QtCore import QEventLoop, QTimer
-        import core.proc as proc_mod
-
+    def test_unsupported_native_title_layout_is_reported_for_this_host(self):
         fake = FakeHook()
-        fake._running = False          # 走 ensure 分支
+        fake._running = False
+        fake.last_error = "unrecognized title layout"
+        fake.last_error_code = "title-layout-unsupported"
         self._install_fake(fake)
         gen = self.b._live_intent_set(True)
-        opened = []
-        catchups = []
-        with mock.patch.object(self.b, "_live_mapping",
-                               return_value={"CC Test": "CC 测试"}), \
-             mock.patch.object(self.b, "_live_real_names", return_value={"CC Test"}), \
-             mock.patch.object(self.b, "_live_ui_title_ret", return_value=0xA90C3F), \
-             mock.patch.object(fake, "ensure", return_value=True), \
-             mock.patch.object(self.b, "_live_hook_catchup",
-                               side_effect=lambda g: catchups.append(g)), \
-             mock.patch.object(self.b, "_live_first_refresh"), \
-             mock.patch.object(self.b, "_live_nudge_after_patch"), \
-             mock.patch.object(proc_mod, "Process",
-                               side_effect=lambda *a, **k: opened.append(a)):
-            self.b._live_hook_tick(4242)
-            # 给旧版重复 _warm 线程一个执行窗口。
-            loop = QEventLoop()
-            QTimer.singleShot(300, loop.quit)
-            loop.exec()
-        self.assertEqual(opened, [], "hook 启用路径仍直接打开 Process/做 walk")
-        self.assertEqual(catchups, [gen])
-        self.assertEqual(self.b._liveHookResumedGen, gen)
+        with mock.patch.object(fake, "ensure", return_value=False) as ensure:
+            self.b._live_hook_tick(HOST["pid"])
+            self.b._liveHookAt = 0.0
+            self.b._live_hook_tick(HOST["pid"])
+        ensure.assert_called_once()
+        self.assertEqual(self.b._engineSession.effect_unsupported, (gen, SESSION))
+        with mock.patch.object(self.bm.engine, "profile_runtime_confirmed", return_value=True):
+            view = self.b.engineSessionView
+        self.assertEqual(view["effectPhase"], "unsupported")
+        self.assertIn("已保留原名", view["effectStatus"])
+        self.assertNotIn("resume", fake.calls)
+
+    def test_transient_catalogue_failure_retries_and_uses_only_native_hook(self):
+        from core import liveparams
+
+        fake = FakeHook()
+        fake._running = False
+        fake.last_error_code = "title-host-not-ready"
+        self._install_fake(fake)
+        gen = self.b._live_intent_set(True)
+        with mock.patch.object(fake, "ensure", side_effect=[False, True]) as ensure, \
+             mock.patch.object(self.b, "_live_first_refresh") as refresh, \
+             mock.patch.object(liveparams, "EffectNameTable") as direct_writer:
+            self.b._live_hook_tick(HOST["pid"])
+            self.assertIsNone(self.b._engineSession.effect_unsupported)
+            self.assertIsNone(self.b._engineSession.effect_receipt)
+            self.b._liveHookAt = 0.0
+            self.b._live_hook_tick(HOST["pid"])
+        self.assertEqual(self.b._engineSession.effect_receipt, (gen, SESSION, True))
+        self.assertEqual(ensure.call_count, 2)
+        refresh.assert_called_once_with(HOST["pid"], gen)
+        direct_writer.assert_not_called()
 
     def test_initial_state_is_explicit(self):
         """_liveHook 等状态必须在 __init__ 就存在（TestLiveWatch 回归）。"""
@@ -383,7 +328,7 @@ class TestEffectToggleRace(unittest.TestCase):
             self.b._inv = old_inv
 
     def test_delayed_off_cannot_pause_after_new_on(self):
-        """旧 OFF 的 pause 阻塞时来新 ON：释放后最终必须是 ON，且不 revert。"""
+        """暂停阻塞期间重新开启，最终保持开启并取消已过期的停用收尾。"""
         fake = FakeHook()
         fake.block_pause = True
         self._install_fake(fake)
@@ -401,7 +346,6 @@ class TestEffectToggleRace(unittest.TestCase):
 
         self.assertFalse(fake.paused(), "新 ON 之后 hook 仍是暂停态")
         self.assertGreaterEqual(fake.calls.count("resume"), 1)
-        self.assertEqual(fake.reverts, 0, "旧 OFF 不应在新 ON 之后 revert")
         self.assertEqual(self.b._liveHookResumedGen, gen_on)
         self.assertGreater(gen_on, gen_off)
 
@@ -422,219 +366,186 @@ class TestEffectToggleRace(unittest.TestCase):
             self.assertFalse(fake.paused(), "第 %d 轮 ON 后 hook 仍暂停" % (i + 1))
             self.assertEqual(self.b._liveHookResumedGen, gen)
 
-    def test_paused_hook_new_on_bypasses_throttle_and_catches_up(self):
-        """hook running 但 paused、上一 tick 未满 1s：新 ON 必须立刻 resume，
-        并在 resume 后补一次 _live_apply（覆盖暂停窗口内出生的实例）。"""
-        from unittest import mock
+    def test_off_receipt_uses_restored_host_after_lost_ensure_ack(self):
+        old_host = (12, 34, "old-afterfx.exe")
+        for previous in (None, old_host):
+            with self.subTest(previous=previous):
+                fake = FakeHook()
+                fake.restore_titles = mock.Mock(side_effect=[False, True])
+                self._install_fake(fake)
+                self.b._liveHookSession = previous
+                gen = self.b._live_intent_set(False)
 
+                self.b._live_hook_stop("test")
+                self.assertTrue(self._wait(lambda: not self.b._liveHookStopBusy, 2.0))
+                self.assertFalse(self.b._liveHookStopped)
+                self.assertIsNone(self.b._engineSession.effect_receipt)
+
+                self.b._live_hook_stop("test")
+                self.assertTrue(self._wait(lambda: not self.b._liveHookStopBusy, 2.0))
+                self.assertTrue(self.b._liveHookStopped)
+                self.assertEqual(self.b._engineSession.effect_receipt, (gen, SESSION, False))
+
+    def test_off_requested_before_host_discovery_waits_for_owner_confirmation(self):
+        fake = FakeHook()
+        fake.restore_titles = mock.Mock(side_effect=[False, True])
+        gen = self.b._live_intent_set(False)
+        with mock.patch.object(self.bm.engine, "control_status", return_value={}) as status, \
+             mock.patch("core.effect_proxy.DisplayHookProxy", return_value=fake) as proxy:
+            self.b._live_hook_stop()
+            self.assertTrue(self._wait(lambda: not self.b._liveHookStopBusy))
+            self.assertIsNone(self.b._engineSession.effect_receipt)
+            proxy.assert_not_called()
+
+            status.return_value = {"host": HOST}
+            self.b._live_hook_stop()
+            self.assertTrue(self._wait(lambda: not self.b._liveHookStopBusy))
+            self.assertIsNone(self.b._engineSession.effect_receipt)
+
+            self.b._live_hook_stop()
+            self.assertTrue(self._wait(lambda: not self.b._liveHookStopBusy))
+            self.assertEqual(self.b._engineSession.effect_receipt, (gen, SESSION, False))
+        proxy.assert_called_once()
+        self.assertEqual(fake.restore_titles.call_args_list,
+                         [mock.call(gen=gen, host=HOST)] * 2)
+
+    def test_ae_replacement_while_off_requests_a_receipt_for_the_new_host(self):
+        same_pid_new_ae = dict(HOST, ctime=HOST["ctime"] + 1)
+        new_session = (SESSION[0], SESSION[1] + 1, SESSION[2])
+        fake = FakeHook()
+        fake.restore_titles = mock.Mock(side_effect=[True, False, True])
+        self._install_fake(fake)
+        gen = self.b._live_intent_set(False)
+        with mock.patch.object(self.bm.engine, "control_status", return_value={"host": HOST}) as status:
+            self.b._live_hook_stop()
+            self.assertTrue(self._wait(lambda: not self.b._liveHookStopBusy))
+            self.assertEqual(self.b._engineSession.effect_receipt, (gen, SESSION, False))
+
+            status.return_value = {"host": same_pid_new_ae}
+            self.b._live_hook_stop()
+            self.assertTrue(self._wait(lambda: not self.b._liveHookStopBusy))
+            self.assertEqual(self.b._engineSession.effect_receipt, (gen, SESSION, False))
+            self.assertFalse(self.b._liveHookStopped)
+
+            fake.off_host = same_pid_new_ae
+            self.b._live_hook_stop()
+            self.assertTrue(self._wait(lambda: not self.b._liveHookStopBusy))
+            self.assertEqual(self.b._engineSession.effect_receipt, (gen, new_session, False))
+            self.b._live_hook_stop()
+            self.assertEqual(fake.restore_titles.call_count, 3)
+        self.b._restore_stopped_effect_names.assert_called_with(
+            {SESSION, new_session}, cancel=mock.ANY)
+
+    def test_paused_hook_new_on_bypasses_throttle_and_repaints(self):
         fake = FakeHook()
         fake._paused = True
         self._install_fake(fake)
-        old_gen = self.b._effGen
-        self.b._liveHookResumedGen = old_gen   # 上一代已 resume，模拟旧节流
-        self.b._liveHookAt = time.monotonic()   # 1s 节流尚未满
+        self.b._liveHookAt = time.monotonic()
         gen = self.b._live_intent_set(True)
-        self.assertEqual(gen, old_gen + 1)     # 不依赖前序用例留下的代号
-        calls = []
-
-        def fake_resume():
-            fake.calls.append("resume")
-            fake._paused = False
-            return True
-
-        def fake_apply(**kw):
-            fake.calls.append("apply")
-            calls.append(("apply", kw.get("intent_gen"),
-                          kw.get("auto_rename"), kw.get("quiet")))
-
-        with mock.patch.object(fake, "resume", side_effect=fake_resume), \
-             mock.patch.object(self.b, "_live_real_names",
-                               return_value={"CC Test"}), \
-             mock.patch.object(self.b, "_live_apply", side_effect=fake_apply):
-            self.b._live_hook_tick(4242)
-
+        with mock.patch.object(self.b, "_live_first_refresh") as refresh:
+            self.b._live_hook_tick(HOST["pid"])
         self.assertFalse(fake.paused())
         self.assertEqual(self.b._liveHookResumedGen, gen)
-        self.assertEqual(self.b._liveHookCatchupGen, gen)
-        self.assertIn(("apply", gen, True, True), calls)
-        self.assertLess(fake.calls.index("resume"), fake.calls.index("apply"))
+        refresh.assert_called_once_with(HOST["pid"], gen)
 
-    def test_cross_ae_same_gen_resets_catchup_and_first_refresh(self):
-        """旧 AE 的 resumed/catchup/first 标记不能跨新 AE 复用。"""
-        from unittest import mock
-
+    def test_cross_ae_same_gen_repaints_new_host(self):
         fake = FakeHook()
         self._install_fake(fake)
         gen = self.b._live_intent_set(True)
-        self.b._liveHookSession = ("old", 1, "AE")
+        self.b._liveHookSession = (88, 1, "old-afterfx.exe")
         self.b._liveHookResumedGen = gen
-        self.b._liveHookCatchupGen = gen
         self.b._liveFirstRefreshGen = gen
-        self.b._liveHookAt = 0.0
-        catchups, firsts = [], []
-        with mock.patch.object(self.b, "_live_session_key",
-                               return_value=("new", 2, "AE")), \
-             mock.patch.object(self.b, "_live_mapping",
-                               return_value={"CC Test": "CC 测试"}), \
-             mock.patch.object(self.b, "_live_real_names",
-                               return_value={"CC Test"}), \
-             mock.patch.object(self.b, "_live_ui_title_ret", return_value=0), \
-             mock.patch.object(fake, "ensure", return_value=True), \
-             mock.patch.object(self.b, "_live_hook_catchup",
-                               side_effect=lambda g: catchups.append(g)), \
-             mock.patch.object(self.b, "_live_first_refresh",
-                               side_effect=lambda pid, g: firsts.append(g)), \
-             mock.patch.object(self.b, "_live_nudge_after_patch"), \
-             mock.patch.object(self.b, "_live_hook_stats"):
-            self.b._live_hook_tick(4242)
-        self.assertEqual(self.b._liveHookSession, ("new", 2, "AE"))
-        self.assertEqual(catchups, [gen])
-        self.assertEqual(firsts, [gen])
+        with mock.patch.object(self.b, "_live_first_refresh") as refresh:
+            self.b._live_hook_tick(HOST["pid"])
+        self.assertEqual(self.b._liveHookSession, SESSION)
+        self.assertEqual(self.b._engineSession.effect_receipt, (gen, SESSION, True))
+        self.assertIn(("ensure", HOST["pid"], {"Glow": "发光"}), fake.calls)
+        self.assertNotIn("stop", fake.calls)
+        refresh.assert_called_once_with(HOST["pid"], gen)
 
-    def test_stale_session_failure_and_done_do_not_touch_new_state(self):
-        """旧 AE/旧代 callback 不得清新会话 inflight/catchup/status。"""
-        captured = {}
-        old_run = self.b._run
-        self.addCleanup(lambda: setattr(self.b, "_run", old_run))
+    def test_dictionary_change_while_off_replaces_hook_before_resume(self):
+        fake = FakeHook()
+        fake._paused = True
+        self._install_fake(fake)
+        gen = self.b._live_intent_set(True)
+        with mock.patch.object(self.b._store, "revision", self.b._store.revision + 1), \
+             mock.patch.object(self.b, "_live_mapping", return_value={"Glow": "新译文"}), \
+             mock.patch.object(self.b, "_live_first_refresh"):
+            self.b._live_hook_tick(HOST["pid"])
+        self.assertEqual(fake.calls[:2], [("ensure", HOST["pid"], {"Glow": "新译文"}), "resume"])
+        self.assertEqual(self.b._engineSession.effect_receipt, (gen, SESSION, True))
 
-        def fake_run(fn, on_done, *a, **k):
-            captured["done"] = on_done
-            captured["fail"] = k.get("_on_fail")
-
-        self.b._run = fake_run
-        self.b._effWant = True
-        self.b._effGen = 16
-        old_epoch = self.b._liveSessionEpoch
-        type(self.b)._live_apply(self.b, auto_rename=True, quiet=True,
-                                 memo_key=(1, 2), intent_gen=16)
-        self.b._liveSessionEpoch = old_epoch + 1
-        self.b._liveAutoInflight = True
-        self.b._liveHookCatchupGen = 16
-        self.b._status = "new"
-        toasts = []
-
-        def _toast(lvl, msg):
-            toasts.append((lvl, msg))
-
-        self.b.toast.connect(_toast)
-        self.addCleanup(lambda: self.b.toast.disconnect(_toast))
-        captured["fail"]("old failure")
-        self.assertEqual(self.b._status, "new")
-        self.assertTrue(self.b._liveAutoInflight)
-        self.assertEqual(self.b._liveHookCatchupGen, 16)
-        self.assertEqual(toasts, [])
-        captured["done"]({"applied": {"A": "甲"}, "written": 1})
-        self.assertEqual(self.b._status, "new")
-        self.assertTrue(self.b._liveAutoInflight)
-        self.assertEqual(self.b._liveHookCatchupGen, 16)
-        self.assertEqual(toasts, [])
-
-    def test_real_names_growth_hot_updates_same_gen(self):
-        """启动期 REAL 从空/部分到完整：同 gen 热更新并重新排 catchup/first。"""
-        from unittest import mock
-
+    def test_late_registration_with_same_display_name_refreshes_match_pairs(self):
         fake = FakeHook()
         self._install_fake(fake)
-        self.b._liveHookSession = self.b._live_session_key(4242)
         gen = self.b._live_intent_set(True)
         self.b._liveHookResumedGen = gen
-        self.b._liveHookAt = 0.0
-        real = [{"A"}, {"A", "B"}, {"A", "B"}]
-        catchups = []
-        firsts = []
-        with mock.patch.object(self.b, "_live_real_names",
-                               side_effect=lambda pid: real.pop(0)), \
-             mock.patch.object(self.b, "_live_hook_catchup",
-                               side_effect=lambda g: catchups.append(g)), \
-             mock.patch.object(self.b, "_live_first_refresh",
-                               side_effect=lambda pid, g: firsts.append(g)), \
-             mock.patch.object(self.b, "_live_hook_stats"):
-            self.b._live_hook_tick(4242)
+        names = frozenset({"Glow"})
+        self.b._liveRegistrySig = names, {"first": "Glow"}
+        changed = names, {"first": "Glow", "later": "Glow"}
+        with mock.patch.object(self.b, "_live_registry", return_value=changed), \
+             mock.patch.object(self.b, "_live_first_refresh") as refresh:
+            self.b._live_hook_tick(HOST["pid"])
             self.b._liveHookAt = 0.0
-            self.b._live_hook_tick(4242)
-            self.b._liveHookAt = 0.0
-            self.b._live_hook_tick(4242)
-        self.assertEqual(catchups, [gen, gen, gen])
-        self.assertEqual(firsts, [gen, gen, gen])
-        self.assertIn(("setreal", ("A", "B")), fake.calls)
+            self.b._live_hook_tick(HOST["pid"])
+        self.assertEqual([call for call in fake.calls if isinstance(call, tuple)],
+                         [("setreal", *changed)])
+        refresh.assert_called_once_with(HOST["pid"], gen)
 
-    def test_real_names_sync_failure_retries_same_gen(self):
-        """setreal 返回 False/异常时不能先提交 sig，下一拍必须重试。"""
-        from unittest import mock
-
+    def test_catalogue_sync_failure_retries_same_generation(self):
         fake = FakeHook()
         self._install_fake(fake)
-        self.b._liveHookSession = self.b._live_session_key(4242)
         gen = self.b._live_intent_set(True)
         self.b._liveHookResumedGen = gen
-        self.b._liveHookAt = 0.0
-        catchups = []
-        with mock.patch.object(self.b, "_live_real_names",
-                               return_value={"A"}), \
-             mock.patch.object(fake, "set_real_names",
-                               side_effect=[False, RuntimeError("rpc")]), \
-             mock.patch.object(self.b, "_live_hook_catchup",
-                               side_effect=lambda g: catchups.append(g)), \
-             mock.patch.object(self.b, "_live_first_refresh"), \
-             mock.patch.object(self.b, "_live_hook_stats"):
-            self.b._live_hook_tick(4242)
-            self.assertIsNone(self.b._liveRealNamesSig)
-            self.assertEqual(catchups, [])
+        snapshot = (frozenset({"Glow"}), {"first": "Glow"})
+        with mock.patch.object(self.b, "_live_registry", return_value=snapshot), \
+             mock.patch.object(fake, "set_real_names", side_effect=[False, True]) as sync, \
+             mock.patch.object(self.b, "_live_first_refresh") as refresh:
+            self.b._live_hook_tick(HOST["pid"])
+            self.assertIsNone(self.b._liveRegistrySig)
             self.b._liveHookAt = 0.0
-            self.b._live_hook_tick(4242)
-            self.assertIsNone(self.b._liveRealNamesSig)  # exception 也不提交
-            self.b._liveHookAt = 0.0
-            with mock.patch.object(fake, "set_real_names", return_value=True):
-                self.b._live_hook_tick(4242)
-        self.assertEqual(self.b._liveRealNamesSig, frozenset({"A"}))
-        self.assertEqual(catchups, [gen])
+            self.b._live_hook_tick(HOST["pid"])
+        self.assertEqual(sync.call_count, 2)
+        self.assertEqual(self.b._liveRegistrySig, snapshot)
+        refresh.assert_called_once_with(HOST["pid"], gen)
 
-    def test_registry_read_failure_keeps_known_real_names(self):
-        """临时 Registry 失败不能把已确认 REAL 清空。"""
-        from unittest import mock
+    def test_failed_registry_read_keeps_previous_pairs_only_for_same_host(self):
         import core.proc as proc_mod
 
-        self.b._liveRealNamesCache = (4242, 0.0, frozenset({"A"}))
-        with mock.patch.object(proc_mod, "Process",
-                               side_effect=RuntimeError("registry unavailable")):
-            got = self.b._live_real_names(4242)
-        self.assertEqual(got, {"A"})
+        snapshot = (frozenset({"Glow"}), {"first": "Glow"})
+        self.b._liveRegistryCache = (SESSION, 0.0, snapshot)
+        with mock.patch.object(self.b, "_live_registry", side_effect=type(self.b)._live_registry.__get__(self.b)), \
+             mock.patch.object(proc_mod, "Process", side_effect=RuntimeError("not ready")):
+            self.assertEqual(self.b._live_registry(SESSION), snapshot)
+            self.assertIsNone(self.b._live_registry((SESSION[0], SESSION[1] + 1, SESSION[2])))
 
-    def test_off_nudge_sends_win32_redraw_to_target_pid(self):
-        """OFF 收尾必须发 Win32 异步重绘，不能只调 noop invalidate。"""
+    def test_ambiguous_match_id_does_not_choose_an_arbitrary_display_name(self):
+        from core import livenames, proc
+
+        records = [{"matchName": "duplicate", "displayName": "One"},
+                   {"matchName": "duplicate", "displayName": "Two"},
+                   {"matchName": "correct", "displayName": "Glow"}]
+        with mock.patch.object(self.b, "_live_registry", side_effect=type(self.b)._live_registry.__get__(self.b)), \
+             mock.patch.object(proc, "Process"), mock.patch.object(livenames, "Registry") as registry:
+            registry.return_value.records.return_value = records
+            self.assertEqual(self.b._live_registry(SESSION),
+                             (frozenset({"One", "Two", "Glow"}), {"correct": "Glow"}))
+
+    def test_first_repaint_stops_when_ae_host_changes(self):
         fake = FakeHook()
+        fake.invalidate = mock.Mock(return_value=0)
         self._install_fake(fake)
-        self.b._liveNudgeAt = time.monotonic()  # 模拟 ON 刚 nudge 过
-        calls = []
-        old = self.b._live_win32_redraw
-        self.addCleanup(lambda: setattr(self.b, "_live_win32_redraw", old))
-        self.b._live_win32_redraw = lambda pid: calls.append(pid)
-        # setUp 把实例方法替换成了无参 lambda；这里必须调用真实类方法。
-        type(self.b)._live_nudge_after_patch(self.b, force=True)
-        self.assertTrue(self._wait(lambda: len(calls) >= 3, 2.0),
-                        "OFF nudge 没有发出 3 次 Win32 redraw")
-        self.assertTrue(all(p == 4242 for p in calls), calls)
+        gen = self.b._live_intent_set(True)
 
-    def test_epoch_change_after_first_redraw_cancels_remaining(self):
-        """第一次 Win32 后会话 epoch 变化，余下 2 次必须取消。"""
-        fake = FakeHook()
-        self._install_fake(fake)
-        self.b._liveSessionEpoch = 0
-        self.b._liveNudgeAt = 0.0
-        calls = []
-        old = self.b._live_win32_redraw
-        self.addCleanup(lambda: setattr(self.b, "_live_win32_redraw", old))
-        self.addCleanup(lambda: setattr(self.b, "_liveSessionEpoch", 0))
+        def redraw(pid):
+            self.b._liveSessionEpoch += 1
 
-        def _redraw(pid):
-            calls.append(pid)
-            self.b._liveSessionEpoch = 1
-
-        self.b._live_win32_redraw = _redraw
-        type(self.b)._live_nudge_after_patch(self.b, force=True)
-        self.assertTrue(self._wait(lambda: len(calls) >= 1, 2.0))
-        time.sleep(0.3)
-        self.assertEqual(calls, [4242], "epoch 变化后仍继续发 Win32 redraw")
+        with mock.patch.object(self.b, "_live_win32_redraw", side_effect=redraw) as repaint:
+            self.b._live_first_refresh(HOST["pid"], gen)
+            self.assertTrue(self._wait(lambda: repaint.called))
+            time.sleep(0.3)
+        repaint.assert_called_once_with(HOST["pid"])
+        fake.invalidate.assert_not_called()
 
     def test_rapid_off_only_one_stop_worker(self):
         """连续 10 次 OFF 请求只能产生一次 pause（旧版每拍一个线程）。"""

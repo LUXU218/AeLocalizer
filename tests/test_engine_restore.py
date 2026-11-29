@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """参数/下拉引擎启动恢复与 stale lock 的最小回归。"""
+import json
 import os
+from pathlib import Path
 import tempfile
 import time
 import types
@@ -77,6 +79,52 @@ class GuardStopTest(unittest.TestCase):
         self.assertIn("原文", message)
         self.stopped.assert_not_called()
 
+    def test_retry_requires_restoration_even_after_the_guard_has_died(self):
+        self.receipt.update(state="stopping", effect_restore_pending=True, popup_restore_unknown=True)
+        with mock.patch.object(engine_mod.time, "sleep", side_effect=lambda _: setattr(self, "live", False)):
+            failure = engine_mod.stop_engine()
+        self.assertFalse(failure[0])
+        self.assertEqual(engine_mod.stop_engine(), failure)
+
+        self.receipt.update(state="stopped", popup_restore_unknown=False)
+        self.assertEqual(engine_mod.stop_engine(), failure)
+        self.stopped.assert_not_called()
+
+        self.receipt["effect_restore_pending"] = False
+        self.assertTrue(engine_mod.stop_engine()[0])
+        self.stopped.assert_called_once_with()
+
+    def test_receipt_first_seen_after_guard_exit_still_requires_restoration(self):
+        self.live = False
+        with mock.patch.object(engine_mod, "control_status", side_effect=[{}, self.receipt]):
+            self.assertFalse(engine_mod.stop_engine()[0])
+        self.stopped.assert_not_called()
+
+    def test_incomplete_receipt_only_clears_after_verified_host_exit_or_pid_reuse(self):
+        self.live = False
+        self.receipt.update(state="stopping", effect_restore_pending=True,
+                            host={"pid": 815, "ctime": 950, "image": r"C:\AE\AfterFX.exe"})
+        for created, alive, success in ((950, True, False), (0, None, False),
+                                        (0, False, True), (1510, True, True)):
+            with self.subTest(created=created, alive=alive):
+                with mock.patch.object(engine_mod, "_proc_creation_time", return_value=created), \
+                        mock.patch.object(engine_mod, "_pid_liveness", return_value=alive):
+                    self.assertEqual(engine_mod.stop_engine()[0], success)
+        self.assertEqual(self.stopped.call_count, 2)
+
+    def test_legacy_receipt_without_host_identity_remains_unconfirmed(self):
+        self.live = False
+        self.receipt.update(state="stopping", host={"pid": 815, "image": r"C:\AE\AfterFX.exe"})
+        with mock.patch.object(engine_mod, "_pid_liveness", return_value=False) as host_probe:
+            self.assertFalse(engine_mod.stop_engine()[0])
+        host_probe.assert_not_called()
+
+    def test_idle_stop_without_a_receipt_succeeds(self):
+        self.live = False
+        self.receipt.clear()
+        self.assertTrue(engine_mod.stop_engine()[0])
+        self.stopped.assert_called_once_with()
+
 
 class AutoEngineRestoreTest(unittest.TestCase):
     def setUp(self):
@@ -121,20 +169,12 @@ class AutoEngineRestoreTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _inv(self):
-        from core.inventory import CH_PARAM
+        from core.inventory import CH_PARAM, Inventory, PluginGroup
+        from core.pipl import PluginInfo
 
-        class _G:
-            group_id = "test"
-            selected = True
-            channels = {CH_PARAM}
-
-        class _Inv:
-            groups = [_G()]
-
-            def selected(self):
-                return [g for g in self.groups if g.selected]
-
-        self.b._inv = _Inv()
+        effect = PluginInfo("test.aex", "test.aex", match_name="Test Effect")
+        self.b._inv = Inventory(groups=[PluginGroup("test", "Test", files=[effect],
+                                                   selected=True, channels=(CH_PARAM,))])
 
     def test_auto_restore_starts_when_param_intent_and_dead_guard(self):
         self._inv()
@@ -149,7 +189,7 @@ class AutoEngineRestoreTest(unittest.TestCase):
                                                     setattr(self.b, "_engineBusy", True))):
             self.b._auto_restore_engine_async()
         self.assertEqual(started, [1])
-        self.assertTrue(self.b._engineRestoreQuiet)
+        self.assertTrue(self.b._engineAutoTried)
 
     def test_auto_restore_gated_off_does_not_touch_guard_or_start(self):
         self._inv()
@@ -173,22 +213,29 @@ class AutoEngineRestoreTest(unittest.TestCase):
         self._inv()
         with mock.patch.object(engine_mod, "engine_running", return_value=True), \
                 mock.patch.object(engine_mod, "find_guard", return_value=("g", "")), \
-                mock.patch("core.guardruntime.managed_code_outdated", side_effect=[False, True]), \
+                mock.patch("core.guardruntime.managed_code_outdated", side_effect=[False, True, True]), \
                 mock.patch.object(self.b, "_send_language_control") as control, \
+                mock.patch.object(self.b, "_stop_engine") as stop, \
                 mock.patch.object(self.b, "startEngine") as start:
             self.b._auto_restore_engine_async(refresh_runtime=True)
             self.assertEqual(control.call_count, 1)
-            self.assertFalse(start.called)
+            start.assert_not_called()
+            stop.assert_not_called()
             self.b._auto_restore_engine_async(refresh_runtime=True)
             self.assertEqual(control.call_count, 1)
-            self.assertEqual(start.call_count, 1)
+            stop.assert_called_once()
+            start.assert_not_called()
+            stop.call_args.kwargs["on_finished"](False)
+            start.assert_not_called()
+            self.b._auto_restore_engine_async(refresh_runtime=True)
+            stop.call_args.kwargs["on_finished"](True)
+            start.assert_called_once()
 
     def test_engine_running_requires_confirmed_guard(self):
         old = engine_mod._STOPPED_AT
         engine_mod._STOPPED_AT = 0.0
         try:
-            with mock.patch.object(engine_mod, "guard_confirmed", return_value=False), \
-                 mock.patch.object(engine_mod, "_engine_log_fresh", return_value=True):
+            with mock.patch.object(engine_mod, "guard_confirmed", return_value=False):
                 self.assertFalse(engine_mod.engine_running())
             with mock.patch.object(engine_mod, "guard_confirmed", return_value=True):
                 self.assertTrue(engine_mod.engine_running())
@@ -206,145 +253,78 @@ class AutoEngineRestoreTest(unittest.TestCase):
 
         self.b._run = fake_run
         self.b._engineBusy = False
-        self.b._engineRestoreQuiet = True
         with mock.patch.object(engine_mod, "find_guard", return_value=("g", "")):
             self.b.startEngine()
         self.assertTrue(self.b._engineBusy)
         captured["fail"]("prepare_dict boom")
         self.assertFalse(self.b._engineBusy)
-        self.assertFalse(self.b._engineRestoreQuiet)
         self.assertFalse(self.b._engineAutoTried)
 
-    def _report_running_text(self):
-        rows = self.b.engineReport()
-        return next(r["detail"] for r in rows if r["label"] == "引擎进程")
+    def test_enabling_auto_translation_after_clear_starts_with_zero_translations(self):
+        self._inv()
+        self.b._store.include_packaged_effect_names = False
+        self.b._store.scoped_popup_overrides = {}
+        self.b._engine_intent_set(False)
+        self.b._run = lambda work, done, **_options: done(work())
+        with mock.patch.object(engine_mod, "find_guard", return_value=("guard", "")), \
+                mock.patch.object(engine_mod, "engine_running", return_value=False), \
+                mock.patch.object(engine_mod, "read_guard_lock", return_value=0), \
+                mock.patch.object(engine_mod, "read_legacy_guard_lock_pid_any", return_value=0), \
+                mock.patch.object(engine_mod, "start_engine", return_value=(True, "")) as start, \
+                mock.patch.object(self.b, "_send_language_control"):
+            self.b.setAutoTranslateNewEffects(True)
+        start.assert_called_once()
+        self.assertIs(start.call_args.kwargs["fallback_terms"], False)
+        self.assertTrue(self.b.autoTranslateNewEffects)
+        self.assertTrue(self.b._engine_intent_allowed())
+        self.assertFalse(self.b._engineBusy)
+        self.assertEqual(self.b.engineDictEntries, 0)
+        payload = Path(engine_mod.ENGINE_DICT_DIR) / "extra_overrides.json"
+        self.assertEqual(json.loads(payload.read_bytes()), {"\x1fscoped_popup_in_payload": True})
+        self.assertFalse(Path(engine_mod.ENGINE_DICT_DIR, "term_fix.dat").exists())
 
-    def test_refresh_engine_updates_report_cache_false_to_true(self):
-        st0 = engine_mod.EngineStatus(running=False)
-        st1 = engine_mod.EngineStatus(running=True)
-        with mock.patch.object(engine_mod, "check", side_effect=[st0, st1]):
-            self.b.refreshEngine()
-            self.assertEqual(self._report_running_text(), "未运行")
-            self.b.refreshEngine()
-            self.assertEqual(self._report_running_text(), "运行中")
+    def test_enabling_auto_translation_waits_until_plugins_are_checked(self):
+        from core.inventory import CH_ENUM, CH_PARAM, Inventory, PluginGroup
+        from core.pipl import PluginInfo
 
-    def test_refresh_engine_updates_report_cache_true_to_false(self):
-        st0 = engine_mod.EngineStatus(running=True)
-        st1 = engine_mod.EngineStatus(running=False)
-        with mock.patch.object(engine_mod, "check", side_effect=[st0, st1]):
-            self.b.refreshEngine()
-            self.assertEqual(self._report_running_text(), "运行中")
-            self.b.refreshEngine()
-            self.assertEqual(self._report_running_text(), "未运行")
+        selected = PluginInfo("fx.aex", "fx.aex", match_name="Test Effect")
+        group = PluginGroup("fx", "FX", files=[selected], channels=())
+        self.b._inv = inv = Inventory(groups=[group])
+        self.b._store.upsert_user("Example", "示例")
+        self.b._restore_plugin_selection(inv)
+        self.b._langWant = True
+        self.b._apply_lang_intent()
+        self.assertEqual(group.channels, (CH_PARAM, CH_ENUM))
 
-    def test_param_catchup_writes_existing_param_display_only(self):
-        from core.inventory import CH_PARAM
+        with mock.patch.object(self.b, "_auto_restore_engine_async") as restore:
+            self.b.setAutoTranslateNewEffects(True)
+            self.b._poll_auto_translation([])
+        self.assertTrue(self.b.autoTranslateNewEffects)
+        self.assertIn("勾选", self.b.autoTranslationStatus)
+        self.assertEqual(inv.selected(), [])
+        restore.assert_not_called()
 
-        class _F:
-            match_name = "m1"
+        group.selected = True
+        self.b._saveSelectionNow()
+        group.selected = False
+        self.b._restore_plugin_selection(inv)
+        self.assertEqual(inv.selected(), [group])
+        self.assertIsNone(self.b._effect_scope(CH_PARAM))
+        self.assertEqual(self.b._effect_scope(CH_PARAM, selected_only=True), {"Test Effect"})
+        self.assertFalse(self.b._effect_in_scope("Unlisted Effect", CH_PARAM, selected_only=True))
 
-        class _G:
-            group_id = "test"
-            selected = True
-            channels = {CH_PARAM}
-            files = [_F()]
-
-        class _Inv:
-            groups = [_G()]
-
-            def selected(self):
-                return self.groups
-
-        self.b._inv = _Inv()
-        self.b._live_auto_allowed = lambda: True
-        self.b._live_mapping = lambda: {}
-        self.b._paramCatchupBusy = False
-        self.b._paramCatchupAt = 0.0
-        writes = []
-
-        class _Proc:
-            def __init__(self, *a, **k):
-                pass
-
-            def read(self, addr, size):
-                return b"\x00" * size
-
-            def u64(self, addr):
-                return 10
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        class _Slot:
-            kind = "param"
-
-            def __init__(self, addr):
-                self.english = "Blur" if addr == 1 else "New"
-
-        class _LP:
-            profile = types.SimpleNamespace(display_cache=0xF0)
-            display_off = 0xF0
-
-            def __init__(self, *a, **k):
-                self.profile = k.get("profile") or _LP.profile
-                self.display_off = 0xF0
-
-            def _slot_from_stream(self, addr):
-                return _Slot(addr)
-
-            def write_display(self, slot, zh):
-                writes.append(zh)
-                return True
-
-        def fake_parameter_rows(p, data_root, deadline=None, cancel=None,
-                                with_state=False):
-            rows = [{"name": "Blur", "pfName": "Blur", "address": 1,
-                     "effectMatchName": "m1", "guid": "00" * 16,
-                     "parent": 10},
-                    {"name": "New", "pfName": "New", "address": 2,
-                     "effectMatchName": "m1", "guid": "00" * 16,
-                     "parent": 10}]
-            return (_LP.profile, rows, {10}, False) if with_state else (
-                _LP.profile, rows, {10})
-
-        def fake_run(fn, on_done, *a, **k):
-            on_done(fn())
-
-        self.b._run = fake_run
-        self.b._live_session_key = lambda pid: (123, 0, "x")
-        with mock.patch("core.aelaunch.live_ae_target", return_value=(123, "x")), \
-             mock.patch("core.export.collect_layers",
-                        return_value=({"Blur": {"zh": "模糊"},
-                                       "New": {"zh": "新"}}, {})), \
-             mock.patch("core.paramdiscovery.parameter_rows", fake_parameter_rows), \
-             mock.patch("core.liveparams.LiveParams", _LP), \
-             mock.patch("core.proc.Process", _Proc), \
-             mock.patch.object(self.b, "_live_win32_redraw"):
-            self.b._param_catchup_async("test")
-        self.assertEqual(sorted(writes), ["新", "模糊"])
-
-    def test_param_catchup_skips_effect_only(self):
-        from core.inventory import CH_EFFECT
-
-        class _G:
-            group_id = "test"
-            selected = True
-            channels = {CH_EFFECT}
-
-        class _Inv:
-            groups = [_G()]
-
-            def selected(self):
-                return self.groups
-
-        self.b._inv = _Inv()
-        self.b._live_auto_allowed = lambda: True
-        with mock.patch.object(self.b, "_run") as run:
-            self.b._param_catchup_async("test")
-        self.assertFalse(run.called)
+    def test_refresh_engine_updates_workbench_status(self):
+        with mock.patch.object(engine_mod, "control_status", return_value={}), \
+             mock.patch.object(engine_mod, "profile_runtime_confirmed", return_value=False):
+            for running, summary in ((False, "引擎未运行"),
+                                     (True, "已检测引擎，当前配置未确认"),
+                                     (False, "引擎未运行")):
+                with mock.patch.object(engine_mod, "check",
+                                       return_value=engine_mod.EngineStatus(running=running)):
+                    self.b.refreshEngine()
+                view = self.b.engineSessionView
+                self.assertEqual(view["running"], running)
+                self.assertEqual(view["summary"], summary)
 
     def test_auto_restore_skips_effect_only(self):
         from core.inventory import CH_EFFECT

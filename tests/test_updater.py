@@ -453,7 +453,7 @@ class TestSettingsUiBackend(unittest.TestCase):
         src = os.path.join(self._tmpdir, "c.png")
         self._make_png(src)
         self.b.setBgImage(src)
-        self.b.clearBgImage()
+        self.b.clearWallpaperBackground()
         self.assertEqual(self.b.bgImage, "")
         self.assertEqual(_settings.load(self._tmpdir).get("bg_image"), "")
 

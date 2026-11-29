@@ -226,7 +226,7 @@ class TestBackendDict(unittest.TestCase):
 
     # ---------------- 批量复制 ----------------
 
-    def test_copy_selected_names_and_pairs(self):
+    def test_copy_selected_names(self):
         from core.nameeditor import NameRow
 
         self.b._nameModel.setRows([
@@ -239,12 +239,8 @@ class TestBackendDict(unittest.TestCase):
         text = self.b.copySelectedNames()
         self.assertEqual(text, "A One\nB Two")
 
-        pairs = self.b.copySelectedNamePairs()
-        self.assertEqual(pairs, "A One\t一\nB Two\t二")
-
         self.b.clearNameSelection()
         self.assertEqual(self.b.copySelectedNames(), "")
-        self.assertEqual(self.b.copySelectedNamePairs(), "")
 
     def test_copy_selected_translations(self):
         """框选中文译名后按显示顺序复制，每行一个。"""
@@ -264,15 +260,18 @@ class TestBackendDict(unittest.TestCase):
         finally:
             self.b.clearNameSelection()
 
-    def test_copy_pairs_falls_back_to_store(self):
-        """未翻译的行复制出来的译文就是空串（不会瞎编）。"""
+    def test_copy_translations_preserves_blank_rows(self):
+        """空译名保留对应的行，保持译文和英文原名对齐。"""
         from core.nameeditor import NameRow
 
-        self.b._nameModel.setRows([NameRow(en="C Three", zh="")])
-        self.b.toggleNameSelected("C Three", False)
+        self.b._nameModel.setRows([
+            NameRow(en="A One", zh=""),
+            NameRow(en="B Two", zh="二"),
+        ])
+        self.b.toggleNameSelected("A One", False)
+        self.b.toggleNameSelected("B Two", False)
         try:
-            pairs = self.b.copySelectedNamePairs()
-            self.assertEqual(pairs, "C Three\t")
+            self.assertEqual(self.b.copySelectedTranslations(), "\n二")
         finally:
             self.b.clearNameSelection()
 
@@ -306,7 +305,7 @@ class TestBackendDict(unittest.TestCase):
     def test_batch_write_tab_pairs_no_selection_needed(self):
         self._two_rows()
         try:
-            msg = self.b.batchWriteNames("A One\t新一\nB Two\t新二")
+            msg = self.b.writeNamesFromPopup("", "A One\t新一\nB Two\t新二")
             self.assertTrue(msg.startswith("已写入 2"), msg)
             zm = self.b._nameModel.zhMap()
             self.assertEqual(zm["A One"], "新一")
@@ -320,51 +319,19 @@ class TestBackendDict(unittest.TestCase):
         finally:
             self.b.clearNameSelection()
 
-    def test_batch_write_zh_only_follows_selection_order(self):
+    def test_batch_write_from_selected_names_follows_row_order(self):
         self._two_rows()
         self.b.toggleNameSelected("A One", False)
         self.b.toggleNameSelected("B Two", False)
         try:
-            msg = self.b.batchWriteNames("甲\n乙")
+            left = "\n".join(self.b.selectedNameEnList())
+            msg = self.b.writeNamesFromPopup(left, "甲\n乙")
             self.assertTrue(msg.startswith("已写入 2"), msg)
             zm = self.b._nameModel.zhMap()
             self.assertEqual(zm["A One"], "甲")   # 按显示顺序第一行
             self.assertEqual(zm["B Two"], "乙")
         finally:
             self.b.clearNameSelection()
-
-    def test_batch_write_pure_english_becomes_selection(self):
-        """只粘贴英文名字时，按名单匹配并勾选对应行。"""
-        self._two_rows()
-        self.b.clearNameSelection()
-        msg = self.b.batchWriteNames("A One\nB Two")
-        self.assertIn("按名单勾选 2 行", msg)
-        self.assertEqual(self.b._nameModel.selectedEnOrdered(),
-                         ["A One", "B Two"])
-        self.b.clearNameSelection()
-
-    def test_batch_write_english_list_then_zh_in_one_paste(self):
-        """名单 + 纯中文一锅粘：先按名单勾选，中文再按显示顺序写入。"""
-        self._two_rows()
-        self.b.clearNameSelection()
-        msg = self.b.batchWriteNames("A One\nB Two\n甲\n乙")
-        self.assertTrue(msg.startswith("已写入 2"), msg)
-        self.assertIn("按名单勾选 2 行", msg)
-        zm = self.b._nameModel.zhMap()
-        self.assertEqual(zm["A One"], "甲")
-        self.assertEqual(zm["B Two"], "乙")
-        self.b.clearNameSelection()
-
-    def test_batch_write_unmatched_names_reported(self):
-        self._two_rows()
-        self.b.clearNameSelection()
-        msg = self.b.batchWriteNames("NoSuch Effect")
-        self.assertIn("没有能在效果名编辑器中匹配的行", msg)
-        self.assertEqual(self.b._nameModel.selectedCount, 0)
-
-    def test_batch_write_empty(self):
-        msg = self.b.batchWriteNames("  \n \n")
-        self.assertIn("没有可写入", msg)
 
     def test_preview_batch_write_counts(self):
         self._two_rows()
@@ -430,26 +397,6 @@ class TestBackendDict(unittest.TestCase):
         self.assertIn("右栏没有可写入的内容", msg)
 
     # ---------------- 列表拖选 + 显示同步修复 ----------------
-
-    def test_sweep_range_selects_and_deselects(self):
-        from core.nameeditor import NameRow
-
-        self.b._nameModel.setRows([
-            NameRow(en="A One", zh=""),
-            NameRow(en="B Two", zh=""),
-            NameRow(en="C Three", zh=""),
-        ])
-        self.b.clearNameSelection()
-        self.b.sweepNameRange(0, 2, True)
-        self.assertEqual(self.b._nameModel.selectedEnOrdered(),
-                         ["A One", "B Two", "C Three"])
-        self.b.sweepNameRange(2, 2, False)
-        self.assertEqual(self.b._nameModel.selectedEnOrdered(),
-                         ["A One", "B Two"])
-        # 区间越界要安全
-        self.b.sweepNameRange(-5, 99, True)
-        self.assertEqual(self.b._nameModel.selectedCount, 3)
-        self.b.clearNameSelection()
 
     def test_sweep_replace_drag_semantics(self):
         """★ 拖选是替换式：拖过头再拖回来，多框的行要跟着退掉。
@@ -517,23 +464,13 @@ class TestBackendDict(unittest.TestCase):
         self.assertEqual(zm["A One"], "新")
         self.assertEqual(zm["B Two"], "旧")
 
-    def test_batch_write_more_zh_than_selected(self):
-        self._two_rows()
-        self.b.toggleNameSelected("A One", False)   # 只勾 1 行
-        try:
-            msg = self.b.batchWriteNames("甲\n乙")
-            self.assertTrue(msg.startswith("已写入 1"), msg)
-            self.assertIn("还有 1 行没写", msg)
-        finally:
-            self.b.clearNameSelection()
-
     def test_batch_write_tab_pairs_update_dict_model(self):
         """词典模型里已有的词条，批量写入后行内同步（不用整表刷新）。"""
         from app.dictmodel import ROLES
 
         self.b._store.set_builtin({"Blur Radius": "模糊半径"})
         self.b.refreshDict()
-        msg = self.b.batchWriteNames("Blur Radius\t模糊程半径")
+        msg = self.b.writeNamesFromPopup("", "Blur Radius\t模糊程半径")
         self.assertTrue(msg.startswith("已写入 1"), msg)
         e = self._row("Blur Radius")
         self.assertEqual(e.zh, "模糊程半径")

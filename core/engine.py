@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -200,7 +201,7 @@ def check(ae_root: str = "", ae_version: str = "") -> EngineStatus:
         st.dict_available = True
         st.dict_path = dp
         # ★ 性能（2026-10-21）：verify() 要读 2 万条，实测 0.5s。
-        #   engineReport 每次刷新都调 -> 点按钮卡顿。按 mtime 缓存。
+        #   档位状态会随界面刷新读出，按 mtime 缓存以减少磁盘访问。
         try:
             import time as _t
 
@@ -323,55 +324,31 @@ def engine_running() -> bool:
     return guard_confirmed()
 
 
-def _engine_log_fresh(seconds: float = 90.0) -> bool:
-    """引擎日志在最近 N 秒内有心跳 -> 认为引擎活着。
-
-    ★ 比查进程更可靠：引擎每 30 秒写一次心跳，
-      而查进程还得区分"是 python 但不是我那个 python"。
-    """
-    try:
-        p = engine_log_path()
-        if not os.path.exists(p):
-            return False
-        return (time.time() - os.path.getmtime(p)) < seconds
-    except Exception:
-        return False
-
-
-def _engine_running_ps() -> bool:
-    """退路：用 PowerShell 查（慢但准）。"""
-    try:
-        ps = (
-            "Get-CimInstance Win32_Process -Filter \"Name='python.exe' or Name='pythonw.exe'\" "
-            "| Where-Object { $_.CommandLine -like '*guard_uni*' } "
-            "| Measure-Object | Select-Object -ExpandProperty Count"
-        )
-        out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps],
-            capture_output=True, text=True, encoding="utf-8", errors="ignore",
-            stdin=subprocess.DEVNULL,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            timeout=15,
-        ).stdout or ""
-        return out.strip().isdigit() and int(out.strip()) > 0
-    except Exception:
-        return False
-
-
 def engine_log_path() -> str:
-    """引擎实际写日志的位置。
+    """返回最近写入且有内容的引擎日志，兼顾旧版日志和启动失败。"""
+    from .guardruntime import runtime_dir
 
-    ★ 修复（2026-10-21）：原来是 DATA_ROOT/engine.log，但引擎
-      （guard_uni.py）实际写在 <hook>/out/guard_uni.log。
-      导致自诊断读到 0 字节的空文件，误报「写入 0 次」。
-      这里优先返回引擎真实日志；不存在再退回旧路径。
-    """
-    gp, _ = find_guard()
-    if gp:
-        real = os.path.join(os.path.dirname(gp), "out", "guard_uni.log")
-        if os.path.exists(real):
-            return real
-    return os.path.join(DATA_ROOT, "engine.log")
+    out = os.path.join(runtime_dir(DATA_ROOT), "out")
+    candidates = [
+        os.path.join(out, "managed_guard.log"),
+        os.path.join(DATA_ROOT, "engine.log"),
+        os.path.join(out, "guard_uni.log"),
+    ]
+    legacy_out = collect_dir()
+    if legacy_out and legacy_out != out:
+        candidates.append(os.path.join(legacy_out, "guard_uni.log"))
+
+    path = ""
+    latest_ns = -1
+    for candidate in candidates:
+        try:
+            info = os.stat(candidate)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_size > 0 and info.st_mtime_ns > latest_ns:
+            path = candidate
+            latest_ns = info.st_mtime_ns
+    return path
 
 
 def build_engine_command(
@@ -400,6 +377,7 @@ def start_engine(
     ae_root: str = "",
     data_root: str = "",
     skip_hash: bool = False,
+    fallback_terms: bool = True,
 ) -> tuple:
     """后台启动 guard_uni。返回 (成功, 消息/日志路径)。
 
@@ -414,12 +392,13 @@ def start_engine(
 
     # ★ 术语修正层（term_fix）：旧词典也要补上，升级用户不重建词典即生效。
     #   已是最新时零写入；失败不影响启动（译名退化为旧值，但引擎照常工作）。
-    try:
-        from .termfix import ensure_term_fix
+    if fallback_terms:
+        try:
+            from .termfix import ensure_term_fix
 
-        ensure_term_fix(dict_dir)
-    except Exception:
-        pass
+            ensure_term_fix(dict_dir)
+        except Exception:
+            pass
 
     # ★★ 2026-10-25 真重启（用户实翻车的根因修复）：
     #   守护是常驻的；旧守护还活着就再 spawn 一个 = 多个 frida 代理同时
@@ -473,7 +452,8 @@ def start_engine(
         os.path.join(ROOT, ".runtime-deps"), env.get("PYTHONPATH", ""))))
     env["AELOC_MANAGED_PROTOCOL"] = "aeloc-managed-guard/1"
 
-    log = log_path or engine_log_path()
+    # 启动输出单独重建，避免截断守护进程追加的历史记录。
+    log = log_path or os.path.join(DATA_ROOT, "engine.log")
     os.makedirs(os.path.dirname(log), exist_ok=True)
 
     try:
@@ -577,10 +557,15 @@ def guard_locks_alive(data_root: str = "") -> int:
 
 def pid_alive(pid: int) -> bool:
     """PID 是否对应活着的进程(SYNCHRONIZE 打开即可,不需完整权限)。"""
+    return _pid_liveness(pid) is True
+
+
+def _pid_liveness(pid: int) -> Optional[bool]:
+    """Return None when Windows cannot confirm whether the process has exited."""
     try:
         import ctypes
 
-        k = ctypes.windll.kernel32
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
         k.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
         k.OpenProcess.restype = ctypes.c_void_p
         k.CloseHandle.argtypes = [ctypes.c_void_p]
@@ -589,15 +574,16 @@ def pid_alive(pid: int) -> bool:
         k.WaitForSingleObject.restype = ctypes.c_ulong
         h = k.OpenProcess(0x00100000, 0, int(pid))  # SYNCHRONIZE
         if not h:
-            return False
+            return False if ctypes.get_last_error() == 87 else None  # ERROR_INVALID_PARAMETER
         try:
-            # OpenProcess 成功不代表进程未结束（句柄可指向已退出对象）。
             rc = int(k.WaitForSingleObject(ctypes.c_void_p(h), 0))
-            return rc == 0x102  # WAIT_TIMEOUT -> alive
+            if rc == 0:  # WAIT_OBJECT_0
+                return False
+            return True if rc == 0x102 else None  # WAIT_TIMEOUT
         finally:
             k.CloseHandle(ctypes.c_void_p(h))
     except Exception:
-        return False
+        return None
 
 
 def guard_lock_path() -> str:
@@ -818,11 +804,28 @@ def force_kill_guards() -> int:
     return n
 
 
+def _stop_receipt_host_gone(status: dict) -> bool:
+    host = status.get("host")
+    if not isinstance(host, dict):
+        return False
+    pid, created, image = (host.get(key) for key in ("pid", "ctime", "image"))
+    if (type(pid) is not int or not 0 < pid <= 0xFFFFFFFF
+            or type(created) is not int or created <= 0
+            or not isinstance(image, str) or not os.path.isabs(image)
+            or os.path.basename(image).lower() != "afterfx.exe"):
+        return False
+    # Native text from this AE session is gone once the process exits, even
+    # when the guard did not finish writing its final restoration receipt.
+    current = _proc_creation_time(pid)
+    return bool(current and current != created) or _pid_liveness(pid) is False
+
+
 def stop_engine(timeout: float = 12.0) -> tuple:
     """Signal this profile's guard to restore native text and wait for its exit."""
     flag = os.path.join(ENGINE_DICT_DIR, STOP_FLAG)
-    initial = _control_runtime_identity(control_status())
-    expected = initial if _runtime_identity_alive(initial) else None
+    # An incomplete receipt still requires confirmation if the guard has
+    # already exited by the time the user retries Stop.
+    expected = _control_runtime_identity(control_status())
     isolated = bool(os.environ.get("AELOC_DATA_ROOT", "").strip())
     try:
         os.makedirs(ENGINE_DICT_DIR, exist_ok=True)
@@ -835,7 +838,7 @@ def stop_engine(timeout: float = 12.0) -> tuple:
     while time.monotonic() < deadline:
         status = control_status()
         identity = _control_runtime_identity(status)
-        if _runtime_identity_alive(identity):
+        if identity and (expected is None or _runtime_identity_alive(identity)):
             expected = identity
         child = _STARTED_GUARD
         # The guard removes its lock just before returning. Keep waiting on the
@@ -848,37 +851,37 @@ def stop_engine(timeout: float = 12.0) -> tuple:
                 os.remove(flag)
             except OSError:
                 pass
-            if expected and (identity != expected or status.get("state") != "stopped"
-                             or status.get("popup_restore_unknown")):
-                return False, "引擎已退出，但未确认 AE 原文已恢复。"
+            if expected:
+                restored = (status.get("state") == "stopped" and not status.get("pending")
+                            and not status.get("effect_restore_pending")
+                            and not status.get("popup_restore_unknown"))
+                if identity != expected or (not restored and not _stop_receipt_host_gone(status)):
+                    return False, "引擎已退出，但未确认 AE 原文已恢复。"
             mark_stopped()
             return True, "引擎已停止"
         time.sleep(0.5)
 
     # 进程还在：守护卡死无视 flag（2026-10-25 实翻车形态）。
     # 返回失败由调用方决定「止血」；flag 留着，守护恢复轮询后仍会自己退出。
+    if control_status().get("effect_restore_pending"):
+        return False, "AE 效果名正在恢复原文，请稍候重试。"
     return False, "%.0f 秒内未确认原文恢复和引擎退出，请稍候重试。" % timeout
 
 
 def prepare_dict(
     entries: Dict[str, str],
     *,
-    attribution: Optional[Dict[str, List[str]]] = None,
-    selected_groups: Optional[Set[str]] = None,
-    keep_unowned: bool = True,
     drop_keys: Optional[Set[str]] = None,
+    effect_scope: Optional[Set[str]] = None,
+    scoped_in_payload: bool = False,
+    fallback_terms: bool = True,
 ):
-    """按勾选生成引擎词典目录。返回 enginedict.DictBuildResult。"""
+    """在当前配置目录生成引擎词典。"""
     from .enginedict import build_engine_dict
 
-    return build_engine_dict(
-        entries,
-        ENGINE_DICT_DIR,
-        attribution=attribution,
-        selected_groups=selected_groups,
-        keep_unowned=keep_unowned,
-        drop_keys=drop_keys,
-    )
+    return build_engine_dict(entries, ENGINE_DICT_DIR, drop_keys=drop_keys,
+                             effect_scope=effect_scope, scoped_in_payload=scoped_in_payload,
+                             fallback_terms=fallback_terms)
 
 
 def control_dir() -> str:

@@ -495,6 +495,8 @@ class PopupSession:
     def apply(self, mode: str, mapping: dict):
         """mode on/off; current typed records; original bytes are capacity proof."""
         p, _flt = self._open()
+        scope_key = "\x1fplugin_scope"
+        scope = frozenset(mapping[scope_key]) if scope_key in mapping else None
         changed = 0
         skipped = 0
         unchanged = 0
@@ -513,8 +515,12 @@ class PopupSession:
                     unchanged += 1
                     _why("display-only")
                     continue
+                effect = rec.get("effectMatchName")
+                parameter = rec.get("matchName")
+                restore = mode == "off" or (scope is not None and
+                                           (effect not in scope or not parameter))
                 key = self._rec_key(rec)
-                if mode == "off":
+                if restore:
                     target = rec["original"]
                     if key in self._restore_pending and self._restore_pending[key] != target:
                         skipped += 1
@@ -532,8 +538,6 @@ class PopupSession:
                         continue
                     try:
                         parts = rec["original"].decode(self.encoding).split("|")
-                        effect = rec.get("effectMatchName")
-                        parameter = rec.get("matchName")
                         def translate(part):
                             if not part:
                                 return part
@@ -552,7 +556,7 @@ class PopupSession:
                         _why("encoding")
                         continue
                 if target == rec["raw"]:
-                    if mode == "off" and key in self._restore_pending:
+                    if restore and key in self._restore_pending:
                         # A write can report failure after changing memory.
                         # The cached raw value alone is not an off receipt.
                         try:
@@ -565,7 +569,7 @@ class PopupSession:
                             continue
                         self._restore_pending.pop(key)
                     unchanged += 1
-                    if mode == "off":
+                    if restore:
                         _why("off-already")
                     elif target == rec["original"]:
                         _why("unchanged-no-translation")
@@ -574,14 +578,14 @@ class PopupSession:
                     continue
                 if len(target) + 1 > rec["capacity"]:
                     skipped += 1
-                    _why("capacity-unverified" if mode == "on" else "capacity")
+                    _why("capacity" if restore else "capacity-unverified")
                     continue
                 try:
                     if p.read(rec["pointer"], len(rec["raw"]) + 1) != rec["raw"] + b"\0":
                         skipped += 1
                         _why("expected-bytes")
                         continue
-                    if mode == "on" and target != rec["original"]:
+                    if not restore and target != rec["original"]:
                         self._restore_pending.setdefault(key, rec["original"])
                     p.write_exact(rec["pointer"], target + b"\0")
                     if target == rec["original"]:
@@ -598,6 +602,18 @@ class PopupSession:
                 except Exception:
                     skipped += 1
                     _why("write")
+            if mode == "on" and scope is not None:
+                for key in list(self._restore_pending):
+                    address, guid, parent, pointer, effect, parameter = key
+                    if effect in scope and parameter:
+                        continue
+                    if ((address, guid, parent, effect, parameter) in self.current_owners
+                            or self.rows_pending or self.discovery_pending):
+                        skipped += 1
+                        _why("scope-restore-pending")
+                    else:
+                        # A complete ownership pass confirmed the old stream is gone.
+                        self._restore_pending.pop(key)
             self._sync_persist()
             return {"changed": changed, "skipped": skipped,
                     "unchanged": unchanged, "total": len(self.records),

@@ -92,6 +92,31 @@ class TestBackend(unittest.TestCase):
     def test_versions_detected(self):
         self.assertIsInstance(self.b.versions, list)
 
+    def test_open_engine_log_skips_empty_file_then_opens_runtime_log(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        from PySide6.QtTest import QSignalSpy
+
+        import app.backend as backend_mod
+
+        with TemporaryDirectory() as scratch, \
+             patch.object(backend_mod.engine, "DATA_ROOT", scratch), \
+             patch.object(backend_mod.engine, "GUARD_SRC_CANDIDATES", []), \
+             patch.object(backend_mod.os, "startfile", create=True) as startfile:
+            root = Path(scratch)
+            (root / "engine.log").touch()
+            notices = QSignalSpy(self.b.toast)
+            self.assertEqual(self.b.openEngineLog(), "")
+            startfile.assert_not_called()
+            self.assertEqual(notices.at(0), ["warn", "暂时没有可查看的引擎日志"])
+
+            log = root / "guard_runtime" / "out" / "managed_guard.log"
+            log.parent.mkdir(parents=True)
+            log.write_text("managed control ready", encoding="utf-8")
+            self.assertEqual(self.b.openEngineLog(), str(log))
+            startfile.assert_called_once_with(str(log))
+
     def test_world_label(self):
         # ★ 2026-10-23：中文链路恒 GBK（见 core/encoder.py 实机采样记录），
         #   不再按版本返回 UTF-8。
@@ -175,40 +200,17 @@ class TestBackend(unittest.TestCase):
 
     def test_engine_properties_exist(self):
         self.assertIsInstance(self.b.engineRunning, bool)
-        self.assertIsInstance(self.b.guardAvailable, bool)
         self.assertIsInstance(self.b.fixerInstalled, bool)
-        self.assertIsInstance(self.b.fixerNeeded, bool)
         self.assertIsInstance(self.b.engineDictEntries, int)
-        self.assertIsInstance(self.b.keepUnowned, bool)
 
-    def test_engine_report_shape(self):
-        rep = self.b.engineReport()
-        self.assertGreaterEqual(len(rep), 5)
-        for item in rep:
-            self.assertIn("ok", item)
-            self.assertIn("warn", item)
-            self.assertIn("label", item)
-            self.assertIn("detail", item)
-
-    def test_keep_unowned_toggle(self):
-        old = self.b.keepUnowned
-        try:
-            self.b.setKeepUnowned(not old)
-            self.assertEqual(self.b.keepUnowned, not old)
-        finally:
-            self.b.setKeepUnowned(old)
-
-    def test_attrib_info_before_build(self):
-        self.b._attribLoaded = False
-        self.b._attrib = {}
-        self.assertIn("尚未建立", self.b.attribInfo)
-
-    def test_attrib_info_after_build(self):
-        self.b._attribLoaded = True
-        self.b._attrib = {"A": ["g1"], "B": ["g1", "g2"]}
-        info = self.b.attribInfo
-        self.assertIn("2 个名字", info)
-        self.assertIn("共享 1", info)
+    def test_engine_session_view_shape(self):
+        view = self.b.engineSessionView
+        for key in ("running", "confirmed", "busy", "effectRequested",
+                    "languageRequested"):
+            self.assertIsInstance(view[key], bool)
+        for key in ("summary", "effectPhase", "effectStatus",
+                    "languagePhase", "languageStatus"):
+            self.assertIsInstance(view[key], str)
 
     def test_rescue_stop_all(self):
         """★ 止血按钮：停引擎 + 强杀守护 + 结束 AE，一步到位。
@@ -537,11 +539,7 @@ class TestLaunchAeAsync(unittest.TestCase):
 # ------------------------------------------------------------------ 效果名常驻补写
 @unittest.skipUnless(HAS_QT, "PySide6 不可用")
 class TestLiveWatch(unittest.TestCase):
-    """效果名通道常驻补写（2026-11-01）。
-
-    持久化开关状态会在重启时恢复，一次性写入的注册表名称不会。
-    启动时预扫清单并定期补写。清单未就绪时仍须正确处理开关与会话状态。
-    """
+    """Effect-title watcher dispatch and desktop channel intent."""
 
     def setUp(self):
         from PySide6.QtCore import QCoreApplication
@@ -579,165 +577,70 @@ class TestLiveWatch(unittest.TestCase):
             self.b._liveWatchTick()
             allowed.assert_called_once()
 
-    def test_tick_writes_every_pass(self):
-        """每一拍都动手（★ 2026-11-06 起不再「成功即永久记账」）。
-
-        ★ 为什么必须每拍都写：注册表（FLT_FCSpec+0x10）不再写了，新建的
-          效果实例出生就是英文标题 —— 一次性记账会让之后新加的每个效果
-          永远停在英文名上。稳态开销由 liveparams 的增量差分兜住。
-        """
+    def test_watcher_dispatches_only_the_native_hook_and_does_not_overlap(self):
         from unittest.mock import patch
+        from core import liveparams
 
         self._real_inv()
-        self.b.setAllChannels(True, True, True)     # 效果名通道开
-        fake = [{"pid": 111, "creation_time": 222, "image": "x",
-                 "fileVersion": "25.5"}]
-
-        def fake_apply(*a, **k):
-            # 模拟 _live_apply 的 done/fail:复位在飞标志
-            self.b._liveAutoInflight = False
-
-        with patch("core.proc.list_ae_processes", return_value=fake), \
-             patch("core.proc.main_window", return_value=1), \
-             patch.object(self.b, "_live_apply", side_effect=fake_apply) as apply_mock, \
-             patch.object(self.b, "_live_auto_allowed", return_value=True):
-            self.b._liveSeen[(111, 222)] = 0.0      # 越过稳定窗
-            for want in (1, 2, 3, 4):
-                self.b._liveWatchTick()
-                self.assertEqual(apply_mock.call_count, want)
-            kwargs = apply_mock.call_args.kwargs
-            self.assertTrue(kwargs.get("auto_rename"))
-            self.assertTrue(kwargs.get("quiet"))
-            self.assertEqual(kwargs.get("memo_key"), (111, 222))
-            # AE 重启(创建时间变了) → 换一把账本键
-            fake[0]["creation_time"] = 333
-            self.b._liveSeen[(111, 333)] = 0.0
-            self.b._liveWatchTick()
-            self.assertEqual(apply_mock.call_args.kwargs.get("memo_key"), (111, 333))
-
-    def test_apply_done_never_chains_script_and_fail_reports_once(self):
-        """★ 2026-11-06 回归闸：做完只刷新界面，不再串跑任何换名脚本。
-
-        ★ 旧版 done() 会串着调 _liveNamesAsync("on") —— 那条路径要
-          aejsx.project_names(AfterFX.exe -r，超时 25 秒)，就是「新加效果
-          要等两秒才中文」的延迟根源，也是把 FLT 注册表写脏的第二个入口。
-          这里锁死：即使成功也不许再串。
-        ★ 失败：不记账，同一会话只出声一次（下一拍重试）。
-        """
-        from unittest.mock import patch
-
-        calls = []
-        # ★ done() 里串着跑的 refreshPalette 内部也会再走一次 _run,
-        #   所以必须按调用次序捕获,只看 _live_apply 自己那一次
-        def fake_run(fn, on_done, *a, **k):
-            calls.append({"done": on_done, "fail": k.get("_on_fail"),
-                          "toast_fail": k.get("_toast_fail")})
-
-        self.b._run = fake_run
-        got = []
-        self.b.toast.connect(lambda lvl, txt: got.append(txt))
-        with patch.object(self.b, "_liveNamesAsync") as ln, \
-             patch.object(self.b, "refreshPalette"):
-            self.b._live_apply(auto_rename=True, quiet=True, memo_key=(9, 9))
-            self.assertFalse(calls[0]["toast_fail"])      # 自动路径不在 _run 里弹错
-            calls[0]["done"]({"applied": {"X": "甲"}, "written": 1,
-                              "unchanged": [], "skipped": []})
-            ln.assert_not_called()                        # 绝不串跑脚本换名
-            self.assertTrue(any("1 条" in t for t in got))
-            # 失败:第一次响,第二次静默(下一拍会重试)
-            calls[0]["fail"]("权限不足")
-            self.assertEqual(sum("权限不足" in t for t in got), 1)
-            calls[0]["fail"]("权限不足")
-            self.assertEqual(sum("权限不足" in t for t in got), 1)
-
-    def test_tick_skips_when_channel_off_or_busy(self):
-        """通道没开 / 没有清单 / 忙碌 时不动手；通道重开后恢复。"""
-        from unittest.mock import patch
-
-        self._real_inv()
-        self.b.setAllChannels(False, True, True)    # 效果名通道关
-        fake = [{"pid": 1, "creation_time": 2, "image": "x", "fileVersion": ""}]
-        with patch("core.proc.list_ae_processes", return_value=fake), \
-             patch("core.proc.main_window", return_value=1), \
-             patch.object(self.b, "_live_apply") as apply_mock, \
-             patch.object(self.b, "_live_auto_allowed", return_value=True):
-            self.b._liveWatchTick()
-            self.assertEqual(apply_mock.call_count, 0)
-            self.b.setAllChannels(True, True, True)
-            self.b._liveSeen[(1, 2)] = 0.0
-            self.b._liveWatchTick()
-            self.assertEqual(apply_mock.call_count, 1)
-
-    def test_tick_needs_main_window(self):
-        """AE 主窗口没起好（启动中/有模态框）→ 等下一拍，不记账不写入。"""
-        from unittest.mock import patch
-
-        self._real_inv()
+        self.b._effectWritesSuspended = False
         self.b.setAllChannels(True, True, True)
-        fake = [{"pid": 5, "creation_time": 6, "image": "x", "fileVersion": ""}]
-        with patch("core.proc.list_ae_processes", return_value=fake), \
-             patch("core.proc.main_window", side_effect=RuntimeError("未找到唯一的 AE 主窗口")), \
-             patch.object(self.b, "_live_apply") as apply_mock, \
-             patch.object(self.b, "_live_auto_allowed", return_value=True):
-            self.b._liveSeen[(5, 6)] = 0.0
-            self.b._liveWatchTick()
-            self.assertEqual(apply_mock.call_count, 0)
-            # 窗口就绪后同一会话仍能补写
-            with patch("core.proc.main_window", return_value=1):
-                self.b._liveWatchTick()
-            self.assertEqual(apply_mock.call_count, 1)
+        hosts = [{"pid": 111, "creation_time": 222, "image": "x"}]
 
-    def test_tick_zero_delay_and_idle_guards(self):
-        """零延迟：主窗口就绪即写（不等稳定窗）；在飞/忙碌时绝不重叠。
+        with patch("core.proc.main_window", return_value=1), \
+             patch.object(self.b, "_effect_scope", return_value=None), \
+             patch.object(self.b, "_live_auto_allowed", return_value=True), \
+             patch.object(self.b, "_send_language_control"), \
+             patch.object(self.b, "_auto_adapt_async"), \
+             patch.object(self.b, "_poll_auto_translation"), \
+             patch.object(self.b, "_live_hook_tick") as hook_tick, \
+             patch.object(self.bm.threading, "Thread") as thread, \
+             patch.object(liveparams, "EffectNameTable") as unsafe_writer:
+            self.b._liveWatchTick(hosts)
+            self.assertTrue(self.b._liveHookTickBusy)
+            self.assertEqual(thread.call_count, 1)
+            self.b._liveWatchTick(hosts)
+            self.assertEqual(thread.call_count, 1)
+            thread.call_args.kwargs["target"]()
+            self.assertFalse(self.b._liveHookTickBusy)
+            hook_tick.assert_called_once_with(111)
+            unsafe_writer.assert_not_called()
 
-        ★ 2026-11-06 起定时器是 0.4 秒一拍、每拍都写（不再有「复核两次」
-          的轮次记账）—— 复核轮次的唯一作用是补写注册表里晚出现的条目，
-          注册表不写之后它没有意义了。
-        """
+    def test_watcher_waits_for_main_window_and_honors_off_while_attach_is_busy(self):
         from unittest.mock import patch
 
         self._real_inv()
+        self.b._effectWritesSuspended = False
         self.b.setAllChannels(True, True, True)
-        fake = [{"pid": 77, "creation_time": 88, "image": "x", "fileVersion": ""}]
+        hosts = [{"pid": 111, "creation_time": 222, "image": "x"}]
+        with patch("core.proc.main_window", side_effect=[RuntimeError("not ready"), 1]), \
+             patch.object(self.b, "_effect_scope", return_value=None), \
+             patch.object(self.b, "_live_auto_allowed", return_value=True), \
+             patch.object(self.b, "_send_language_control"), \
+             patch.object(self.b, "_auto_adapt_async"), \
+             patch.object(self.b, "_poll_auto_translation"), \
+             patch.object(self.b, "_live_hook_stop") as stop, \
+             patch.object(self.bm.threading, "Thread") as thread:
+            self.b._liveWatchTick(hosts)
+            thread.assert_not_called()
+            self.b._liveWatchTick(hosts)
+            thread.assert_called_once()
+            self.b._live_intent_set(False)
+            self.b._liveWatchTick(hosts)
+            stop.assert_called_once()
+            thread.assert_called_once()
 
-        def fake_apply(*a, **k):
-            self.b._liveAutoInflight = False     # 模拟 done/fail 复位在飞标志
-
-        with patch("core.proc.list_ae_processes", return_value=fake), \
-             patch("core.proc.main_window", return_value=1), \
-             patch.object(self.b, "_live_apply", side_effect=fake_apply) as apply_mock, \
-             patch.object(self.b, "_live_auto_allowed", return_value=True):
-            self.b._liveWatchTick()                      # 首见即写
-            self.assertEqual(apply_mock.call_count, 1)
-            for want in (2, 3, 4):                       # 每一拍都写
-                self.b._liveWatchTick()
-                self.assertEqual(apply_mock.call_count, want)
-            # 上一拍还在飞 → 不重叠
-            self.b._liveAutoInflight = True
-            self.b._liveWatchTick()
-            self.assertEqual(apply_mock.call_count, 4)
-            self.b._liveAutoInflight = False
-            # 应用忙碌 → 不动手
-            self.b._busy = True
-            self.b._liveWatchTick()
-            self.assertEqual(apply_mock.call_count, 4)
-            self.b._busy = False
-            self.b._liveWatchTick()
-            self.assertEqual(apply_mock.call_count, 5)
-
-    def test_set_channel_auto_effect_on_full_chain(self):
-        """开「效果名」= 注册表写入 + 既有实例就地换名（auto_rename）。"""
+    def test_turning_effect_titles_on_starts_engine_without_direct_writes(self):
         from unittest.mock import patch
+        from core import liveparams
 
-        inv = self._real_inv()
-        from core.inventory import set_all_channels
-
-        set_all_channels(inv, False, True, True)    # 先关
-        with patch.object(self.b, "_live_apply") as apply_mock, \
-             patch("core.proc.list_ae_processes", return_value=[]):
+        self._real_inv()
+        self.b.setAllChannels(False, True, True)
+        with patch.object(self.bm.engine, "engine_running", return_value=False), \
+             patch.object(self.b, "startEngine") as start, \
+             patch.object(liveparams, "EffectNameTable") as unsafe_writer:
             self.b.setChannelAuto("effect", True)
-            self.assertEqual(apply_mock.call_count, 1)
-            self.assertTrue(apply_mock.call_args.kwargs.get("auto_rename"))
+            start.assert_called_once()
+            unsafe_writer.assert_not_called()
         self.assertTrue(self.b.channelState()[0])
 
     def test_language_status_background_progress_is_not_error(self):

@@ -9,6 +9,7 @@ import "../components"
 Item {
     id: root
     property var backend: null
+    property var workspace: null
     property int section: 0
     property bool detached: false
     readonly property bool hasWallpaper: backend && (detached ? backend.hasWallpaper : Theme.hasAnyBg)
@@ -501,6 +502,26 @@ Item {
             }
 
             SectionedPage {
+
+                SettingCard {
+                    title: "快速找效果"
+                    visible: root.detached || (!!root.workspace && root.workspace.quickEffectSearchAvailable)
+
+                    SettingRow {
+                        title: "快捷键与插件筛选"
+
+                        Button {
+                            objectName: "quickEffectSettingsAction"
+                            text: root.detached ? "在工作台中打开" : "配置"
+                            symbol: "\uE713"
+                            onClicked: {
+                                if (root.detached) root.openWorkbench(1)
+                                else root.workspace.openQuickEffectSettings()
+                            }
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+                }
 
                 SettingCard {
                     title: "启动"

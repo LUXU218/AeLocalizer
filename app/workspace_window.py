@@ -115,7 +115,22 @@ class WorkspaceWindow(QObject):
         self._startup_timer = None
         self._paused_startup_ms = None
         self._settings_process = None
+        self._effect_search = None
+        if app.platformName() == "windows":
+            from app.effect_search_window import EffectSearchWindow
+            from app.backend import DATA_ROOT
+
+            self._effect_search = EffectSearchWindow(app, backend, qml_dir, DATA_ROOT, self)
         backend.engineSessionChanged.connect(self.availabilityChanged)
+
+    @Property(bool, constant=True)
+    def quickEffectSearchAvailable(self):
+        return self._effect_search is not None
+
+    @Slot()
+    def openQuickEffectSettings(self):
+        if self._effect_search is not None:
+            self._effect_search.show(settings=True)
 
     @Property(bool, notify=availabilityChanged)
     def canRunInBackground(self):
@@ -180,7 +195,9 @@ class WorkspaceWindow(QObject):
         if not self.entry or self.entry.visibility() != QWindow.Minimized:
             self._startup_timer.stop()
             return
-        action = self.session.automatic_close(supports_effects_background=True)
+        keep_workspace = self.quickEffectSearchAvailable or self.backend.autoTranslateNewEffects
+        action = self.session.automatic_close(
+            supports_effects_background=True, keep_workspace=keep_workspace)
         if action is AutomaticClose.WAIT:
             if self._startup_deadline.hasExpired():
                 self._startup_timer.stop()
@@ -220,6 +237,9 @@ class WorkspaceWindow(QObject):
     def requestClose(self):
         if self.app.isSavingSession() or getattr(self.app, "exiting", False):
             return True
+        if self._effect_search and self._effect_search.applying:
+            self.backend.toast.emit("info", "请等待 AE 确认效果已添加。")
+            return False
         accepted = self.session.request_close()
         if accepted:
             QTimer.singleShot(0, self.app.quit)

@@ -515,6 +515,7 @@ Window {
                         id: settingsPage
                         anchors.fill: parent
                         backend: root.backend
+                        workspace: root.workspace
                         Component.onCompleted: section = root.settingsSection
                         onSectionChanged: root.settingsSection = section
                         Connections {

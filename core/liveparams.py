@@ -61,15 +61,17 @@ from __future__ import annotations
 import array
 import ctypes as C
 import json
+import math
 import os
 import re
 import struct
 import sys
 import time
 import threading
+from itertools import chain
 from typing import Dict, Iterable, List, Optional
 
-from .proc import Process, virtual_query
+from .proc import Process, virtual_query, write_json_atomic
 
 #: 显示名 wstring 缓存的默认偏移（AE 18.2/22.6/23.0 实测值）。
 #: 25/26 上是 0xF0 —— 运行时要走 display_offset(profile) 取真值。
@@ -80,6 +82,8 @@ MAX_NAME_BYTES = 512    # 单个显示名上限，超过视为异常数据
 CHUNK = 8 << 20
 
 SESSION_FILE = "live_names.json"
+_SESSION_LOCK = threading.RLock()
+_FILETIME_UNIX_EPOCH = 116444736000000000
 
 # ---- 进程级缓存（LiveParams 一次调用一个实例，状态必须挂在模块上） --------
 
@@ -1202,12 +1206,7 @@ class LiveParams(object):
         return self._roots_key()
 
     def _parade_vector(self, parade: int) -> List[int]:
-        """读 parade 对象自己的「效果流向量」→ 各效果流的地址。
-
-        ★ 布局来自 adapter profile 的 group_vector（25.5.0.4 = 0x220），
-          与 paramcatalog.py 的 roots() 是同一个结构与同一段偏移。
-          parade+0x8 是 16 字节内部标识；读不出/不匹配就返回空。
-        """
+        """读取一个 parade 向量中能够确认的效果流。"""
         gv = int(getattr(self.profile, "group_vector", 0) or 0)
         if not gv:
             return []
@@ -2015,46 +2014,6 @@ def name_encoding(profile=None) -> str:
     return enc
 
 
-def _encode_name(text: str, encoding: str) -> Optional[bytes]:
-    try:
-        return text.encode(encoding)
-    except (UnicodeEncodeError, LookupError):
-        return None
-
-
-def name_index(names, encoding: str = "mbcs") -> Dict[bytes, str]:
-    """{编码后的字节: 原名} —— 名字集合的 O(1) 过滤器。
-
-    ★ 为什么不用「把上千个译名拼成一条正则」：词典有 2.6 万条、选区常用上千条，
-      拼成交替式正则在 30MB+ 可写内存上要跑几秒；而一条通用「ASCII 串」正则
-      一次就能捞到所有像名字的串，再在这里按集合过滤 —— 与词典大小无关。
-      另一个好处：**能认带实例后缀的名字**（"S_TextureSpots 2" 这种），
-      拼死的交替式正则会把它们整条漏掉。
-    """
-    idx: Dict[bytes, str] = {}
-    for name in names or ():
-        if not isinstance(name, str) or len(name) < 2:
-            continue
-        raw = _encode_name(name, encoding)
-        if raw:
-            idx[raw] = name
-    return idx
-
-
-def names_regex_mb(names, encoding: str = "mbcs"):
-    """（保留给调用方自定义锚点用）把一批名字编成 MBCS 正则。"""
-    pats = []
-    for name in sorted({n for n in (names or ())
-                        if isinstance(n, str) and len(n) >= 2},
-                       key=len, reverse=True):
-        raw = _encode_name(name, encoding)
-        if raw:
-            pats.append(re.escape(raw))
-    if not pats:
-        return None
-    return re.compile(b"(?<![\x20-\x7e])(?:" + b"|".join(pats) + b")(?![\x20-\x7e])")
-
-
 class EffectName(object):
     """一个「效果名字段」命中：对象地址 + 当前英文名 + 角色（实例/注册表）。"""
 
@@ -2070,41 +2029,13 @@ class EffectName(object):
         return "EffectName(0x%X, %r, %s)" % (self.obj, self.english, self.role)
 
 
-#: 已确认的「效果名字段」对象 {(pid,创建时间,镜像): [(obj, role)]} —— 同一
-#: AE 会话里对象地址不会搬家，所以每拍只回读这几十上百个 48 字节字段就够，
-#: 全量重扫按 _EFFECT_SCAN_MIN 节流（新加的效果最多等这么久）。
-_EFFECT_OBJ_MEMO: Dict[tuple, List[tuple]] = {}
-_EFFECT_SCAN_AT: Dict[tuple, float] = {}
-#: 全量重扫「效果名字段」的最小间隔（秒）。0.4 秒一拍 + 这个上限 = 新加的
-#: 效果最迟约 0.9 秒显示译名，满足 2 秒内更新的目标，同时避免每轮遍历全堆。
-_EFFECT_SCAN_MIN = 0.5
 #: 上一拍「效果名字段」的诊断（app/backend.py 写进 live_watch.log）
 _EFFECT_DIAG: Dict[str, object] = {}
-#: 扫描源（可写区列表）的短缓存 —— VirtualQueryEx 要把整个地址空间走一遍，
-#: 每拍重走一次纯属浪费；区域只增不减，TTL 内复用不影响发现新效果。
-_EFFECT_REGIONS_MEMO: Dict[tuple, tuple] = {}
-_EFFECT_REGIONS_TTL = 1.0
-#: 最近一次全量扫描的耗时与读取量（诊断/节流用）
-_LAST_EFFECT_SCAN: Dict[str, float] = {}
-#: 宽档扫描的续扫游标 {session: (区间序号, 区间内偏移)} —— 分片扫完整个
-#: 地址空间要好几拍，必须记住扫到哪，否则每次都从 0 开始 = 永远扫不完。
-_WIDE_CURSOR: Dict[tuple, tuple] = {}
-#: 宽档单拍读取预算（字节）。8MB 大约 40~80ms，0.4 秒一拍绰绰有余。
-_WIDE_BUDGET = 8 << 20
-#: 窄档（虚表 needle）单拍读取预算。★ 2026-11-07 真机事故：这一档原来没有
-#: 预算，把「可写 MEM_PRIVATE」整档读完；用户开着大工程时那里面是 GB 级的
-#: 页文件后盾（AE 的磁盘缓存/大缓冲区），一拍拍到 4330MB / 8162 秒 ——
-#: watcher 被自己拖死，「新加的效果 0.4 秒内变中文」自然全部失效。
-#: 12MB/拍 + 游标续扫，约 60~100ms，几拍就能把真正的对象堆（几十 MB）走完。
-_NEEDLE_BUDGET = 12 << 20
-#: 窄档续扫游标，同 _WIDE_CURSOR。
-_NEEDLE_CURSOR: Dict[tuple, tuple] = {}
 #: 单个区间超过这个大小就不当「对象堆」扫：GB 级区间是缓存/映射文件，
 #: 对象实例永远在小的堆块里，读大区间等于在读磁盘。
 _EFFECT_REGION_MAX = 128 << 20
 _DISCOVER_CURSOR: Dict[Any, tuple] = {}   # parade 分片发现游标(按会话 key)
-#: 上一拍因「区间过大」被跳过的总字节（诊断用，写进 live_watch.log）。
-_EFFECT_SKIP: Dict[str, float] = {}
+
 
 def _walk_log(msg: str) -> None:
     """效果名发现链诊断日志（<数据根>/walk_debug.log），仅在异常时需要看。"""
@@ -2140,7 +2071,8 @@ class EffectNameTable(object):
     """
 
     def __init__(self, p: Process, translations: Optional[Dict[str, str]] = None,
-                 profile=None, data_root=None, encoding: Optional[str] = None):
+                 profile=None, data_root=None, encoding: Optional[str] = None,
+                 *, reverse_aliases=()):
         self.p = p
         self.translations = dict(translations or {})
         self.known = {k.strip() for k in self.translations if k.strip()}
@@ -2148,7 +2080,7 @@ class EffectNameTable(object):
         #: 中文显示名 -> 英文原名（回读时认出「已经被写成中文」的实例）
         self._zh2en: Dict[str, str] = {}
         ambiguous = set()
-        for _en, _zh in self.translations.items():
+        for _en, _zh in chain(self.translations.items(), reverse_aliases):
             if not (_en and _zh and _zh.strip() and _zh != _en):
                 continue
             zh, en = _zh.strip(), _en.strip()
@@ -2185,8 +2117,6 @@ class EffectNameTable(object):
         #: 不认识的虚表一律不写，宁可漏改也不要写进别人的对象里。
         rv = int(getattr(prof, "root_vtable", 0) or 0)
         self.root_vt = base + rv if rv else 0
-        self._key = (p.pid, getattr(p, "creation_time", 0),
-                     getattr(p, "image", ""))
         #: 本拍诊断（写进 live_watch.log）
         self.diag: Dict[str, object] = {
             "inst": 0, "reg": 0, "scan": "cache", "written": 0,
@@ -2209,22 +2139,6 @@ class EffectNameTable(object):
             return self.p.read(address, len(data)) == data
         except Exception:
             return False
-
-    def read_name(self, obj: int) -> str:
-        """读对象 +0x10 的 48 字节 MBCS 名字（读不到返回空串）。"""
-        try:
-            raw = self.p.read(obj + EFFECT_NAME_OFF, EFFECT_NAME_SIZE)
-        except Exception:
-            return ""
-        head = raw.split(b"\x00", 1)[0]
-        if not head:
-            return ""
-        for enc in (self.encoding, "utf-8", "latin-1"):
-            try:
-                return head.decode(enc)
-            except (UnicodeDecodeError, LookupError):
-                continue
-        return ""
 
     def _printable_name(self, obj: int) -> str:
         """+0x10 若是「NUL 结尾的纯 ASCII 名字」就返回它，否则空串。
@@ -2274,30 +2188,6 @@ class EffectNameTable(object):
             return self._zh2en[zbase] + zsuffix
         return ""
 
-    def _classify(self, obj: int, english: str) -> Optional[EffectName]:
-        """校验「这个地址确实是一个 FLT 对象、且 +0x10 正好是 english」。"""
-        try:
-            vtable = self.p.u64(obj)
-        except Exception:
-            return None
-        if not self._in_flt(vtable):
-            return None                 # 虚表不在 FLT.dll → 不是 FLT 对象
-        raw = _encode_name(english, self.encoding)
-        if raw is None:
-            return None
-        try:
-            field = self.p.read(obj + EFFECT_NAME_OFF, EFFECT_NAME_SIZE)
-        except Exception:
-            return None
-        # 字段里必须是「这个名字 + NUL」，不能是更长串的中间片段
-        if field.split(b"\x00", 1)[0] == raw:
-            return EffectName(obj, english, self._role_of(vtable), vtable)
-        # 真实例的 +0x10 不是名字（2026-11-07 普查：FCSeqSpec 实例那里是别的
-        # 数据，全是乱码），名字在 +display_off 的显示名缓存里 —— 认它。
-        if self.read_display(obj) == english:
-            return EffectName(obj, english, self._role_of(vtable), vtable)
-        return None
-
     def _role_of(self, vtable: int) -> str:
         """按虚表判定这对象是「注册表条目」还是「效果实例」。
 
@@ -2313,240 +2203,6 @@ class EffectNameTable(object):
         if not self.fc_vt:
             return "other"
         return "registry" if vtable == self.fc_vt else "instance"
-
-    # ---- 查找 -----------------------------------------------------
-    def _match_name(self, run: bytes, idx: Dict[bytes, str]) -> Optional[str]:
-        """内存里的一段 ASCII 串 → 已知英文效果名（认得出实例后缀）。"""
-        eng = idx.get(run)
-        if eng is not None:
-            return eng
-        try:
-            text = run.decode(self.encoding, "strict")
-        except (UnicodeDecodeError, LookupError):
-            return None
-        text = text.strip()
-        base, _suffix = split_instance_suffix(text, self.known)
-        if base != text and idx.get(_encode_name(base, self.encoding) or b""):
-            # 返回带后缀的完整名：_classify 要拿它跟内存里的字段逐字节对齐
-            return text
-        return None
-
-    def _sweep(self, source, idx, out, seen, budget: int = 0,
-               cursor=None) -> tuple:
-        """在给定区间里按名字锚定；budget>0 时只干这么多字节就交还游标。
-
-        返回 (读了多少字节, 新游标)。游标为 None 表示这一轮扫完了。
-        """
-        ran = 0
-        i, off = 0, 0
-        if cursor:
-            cbase, off = cursor
-            # 游标存的是「区间基址 + 区间内偏移」而不是序号：区间列表每次
-            # 重建后顺序可能变（新提交的区会插进来），按基址找才稳。
-            for k, (b, _s) in enumerate(source):
-                if b == cbase:
-                    i = k
-                    break
-            else:
-                off = 0
-        while i < len(source):
-            base, size = source[i]
-            if off >= size:
-                i += 1
-                off = 0
-                continue
-            n = min(CHUNK, size - off)
-            if budget:
-                left = budget - ran
-                if left <= 0:
-                    return ran, (base, off)
-                n = min(n, left)
-            try:
-                data = self.p.read(base + off, n)
-            except Exception:
-                off += n
-                ran += n
-                continue
-            for m in _RUN_MB_RX.finditer(data):
-                hit = base + off + m.start()
-                obj = hit - EFFECT_NAME_OFF
-                if obj <= 0x10000 or obj in seen:
-                    continue
-                eng = self._match_name(m.group(0), idx)
-                if eng is None:
-                    continue
-                seen.add(obj)
-                ent = self._classify(obj, eng)
-                if ent is not None:
-                    out.append(ent)
-            off += n
-            ran += n
-        return ran, None
-
-    def _needles(self) -> List[bytes]:
-        """按虚表锚定的 needle：效果实例 / 注册表条目两类对象的首 8 字节。
-
-        ★ 为什么还要虚表锚点（2026-11-07 真机性能教训）：按名字正则在可写
-          内存上跑一遍要几百毫秒，0.4 秒一拍根本扛不住；而 bytes.find 是
-          C 层匹配，35MB 只要十几毫秒 —— 用虚表地址找对象、再只读对象的
-          +0x10/+0xF0，把每拍成本从「几百毫秒」压到「十几毫秒」。
-        """
-        out = []
-        for vt in (self.root_vt, self.fc_vt):
-            if vt:
-                out.append(struct.pack("<Q", vt))
-        return out
-
-    def _needle_pass(self, source, out, seen, budget: int = 0,
-                     cursor=None) -> tuple:
-        """在给定区间里找「首 8 字节 = FLT 虚表」的对象。返回 (读了字节数, 游标)。
-
-        ★ budget/cursor 与 _sweep 同款：单拍只读这么多字节，下一拍接着扫。
-          没有预算是 11-07 真机「一拍 4330MB / 8162 秒」的根因。
-        """
-        needles = self._needles()
-        if not needles:
-            return 0, None
-        ran = 0
-        i, off = 0, 0
-        if cursor:
-            cbase, off = cursor
-            for k, (b, _s) in enumerate(source):
-                if b == cbase:
-                    i = k
-                    break
-            else:
-                off = 0
-        while i < len(source):
-            base, size = source[i]
-            if off >= size:
-                i += 1
-                off = 0
-                continue
-            n = min(CHUNK, size - off)
-            if budget:
-                left = budget - ran
-                if left <= 0:
-                    return ran, (base, off)
-                n = min(n, left)
-            try:
-                data = self.p.read(base + off, n)
-            except Exception:
-                off += n
-                ran += n
-                continue
-            for needle in needles:
-                vt = int.from_bytes(needle, "little")
-                at = data.find(needle)
-                while at >= 0:
-                    # 对象首地址必须 8 字节对齐，否则只是别处存的副本
-                    if (base + off + at) % 8 == 0:
-                        obj = base + off + at
-                        if obj > 0x10000 and obj not in seen:
-                            seen.add(obj)
-                            # ★ 必须再验一道「这个对象的显示名/名字字段
-                            #   确实是已知效果名」：命中的可能是对象内部
-                            #   存的副虚表指针，那个位置 +0xF0/+0x10 是
-                            #   任意字节，写进去就是破坏内存。
-                            eng = self.known_english(self._display_of(obj))
-                            if eng:
-                                out.append(EffectName(
-                                    obj, eng, self._role_of(vt), vt))
-                    at = data.find(needle, at + 1)
-            off += n
-            ran += n
-        return ran, None
-
-    def _regions(self, narrow: bool):
-        """取扫描区间：窄档（私有堆）用短缓存，宽档（所有可写区）用长缓存。
-
-        ★ 一律丢掉「GB 级大区间」：那是 AE 的磁盘缓存/映射文件，读它等于读
-          磁盘（2026-11-07 真机 0.5MB/s 的元凶）。效果实例永远在小的堆块里。
-        """
-        key = (self._key, bool(narrow))
-        memo = _EFFECT_REGIONS_MEMO.get(key)
-        now = time.monotonic()
-        ttl = _EFFECT_REGIONS_TTL if narrow else _EFFECT_REGIONS_TTL * 5
-        if memo and now - memo[0] < ttl:
-            return memo[1]
-        skipped = 0
-        src = []
-        for b, s in (iter_heap_regions if narrow else iter_scan_regions)(self.p):
-            if s <= _EFFECT_REGION_MAX:
-                src.append((b, s))
-            else:
-                skipped += s
-        _EFFECT_SKIP["mb"] = skipped / 1048576.0
-        _EFFECT_REGIONS_MEMO[key] = (now, src)
-        _trim(_EFFECT_REGIONS_MEMO)
-        return src
-
-    def scan(self, names, regions=None) -> List[EffectName]:
-        """按名字锚定所有「效果名字段」。
-
-        不依赖 parade 向量、不依赖 root_vtable、不依赖 display_cache ——
-        只依赖 +0x10/+0x30 这个 IG5 实证的结构常量，所以连同版本号都不用猜。
-
-        ★ 三层（2026-11-07 真机教训，按成本从低到高）：
-          1. 虚表 needle（C 层 bytes.find，35MB 十几毫秒）——**每拍都跑**，
-             新加/新打开的实例当拍就能抓到，这是「0.4 秒内变中文」的主力；
-          2. 名字正则 窄档（可写 MEM_PRIVATE 堆）——按 _EFFECT_SCAN_MIN 节流，
-             兜住虚表不在已知两个值上的派生类实例；
-          3. 名字正则 宽档（全部可写区，含 MEM_MAPPED / DLL 可写节）——分片
-             带游标，每拍只读 _WIDE_BUDGET 字节，十几拍覆盖一遍。
-        """
-        idx = name_index(names, self.encoding)
-        if not idx:
-            return []
-        # 已经中文的实例留在内存里：中文按 mbcs/utf-8 都不是「可打印 ASCII」，
-        # 上面那条通用正则本来就抓不到它们，正好跳过（不用每拍重写一遍）。
-        out: List[EffectName] = []
-        seen = set()
-        t0 = time.monotonic()
-        if regions is not None:
-            ran, _ = self._sweep(regions, idx, out, seen)
-            wide = False
-        else:
-            # ★ 每拍都做的窄扫 = 虚表 needle（C 层 find，35MB 约十几毫秒）。
-            #   新加的效果对象一出现就带虚表，所以「加完 0.4 秒内变中文」
-            #   靠的是这一步，不靠名字正则。
-            # ★ 每拍都做的窄扫 = 虚表 needle（C 层 find）。**带预算和游标**：
-            #   11-07 那版没有预算，开着大工程时一拍读 4330MB / 8162 秒，
-            #   watcher 被拖死；现在 12MB/拍，几拍就能把真正的对象堆走完。
-            narrow = self._regions(True)
-            ran, ncur = self._needle_pass(narrow, out, seen,
-                                          budget=_NEEDLE_BUDGET,
-                                          cursor=_NEEDLE_CURSOR.get(self._key))
-            if ncur is None:
-                _NEEDLE_CURSOR.pop(self._key, None)
-            else:
-                _NEEDLE_CURSOR[self._key] = ncur
-                _trim(_NEEDLE_CURSOR)
-            wide = True
-            # 名字正则只做**宽档分片**，不再对私有堆整档扫一遍：整档 35MB 要
-            # 0.4 秒上下，正好吃掉一拍；而分片扫描的区间集合是私有堆的超集
-            # （iter_writable_regions），捞派生类实例的效果完全一样。
-            if wide:
-                # 宽档分片：每拍只读 _WIDE_BUDGET 字节，游标记住扫到哪，
-                # 下一拍接着扫。这样单拍耗时封顶（约 0.2 秒），又能在十几拍
-                # 内把整个可写地址空间覆盖一遍（捞虚表不在两个已知值上的
-                # 派生类对象）。
-                src = self._regions(False)
-                got, cur = self._sweep(src, idx, out, seen,
-                                       budget=_WIDE_BUDGET,
-                                       cursor=_WIDE_CURSOR.get(self._key))
-                ran += got
-                if cur is None:
-                    _WIDE_CURSOR.pop(self._key, None)
-                else:
-                    _WIDE_CURSOR[self._key] = cur
-                    _trim(_WIDE_CURSOR)
-        secs = time.monotonic() - t0
-        _LAST_EFFECT_SCAN.clear()
-        _LAST_EFFECT_SCAN.update({"mb": ran / (1024.0 * 1024.0), "secs": secs,
-                                  "wide": 1.0 if wide else 0.0,
-                                  "skip_mb": float(_EFFECT_SKIP.get("mb") or 0.0)})
-        return out
 
     # ---- 写入 -----------------------------------------------------
     def translate(self, name: str) -> str:
@@ -2566,22 +2222,28 @@ class EffectNameTable(object):
 
     def read_display(self, obj: int) -> str:
         """读实例 +display_off 的 UTF-16 显示名缓存（std::wstring 布局）。"""
+        return self._read_display(obj) or ""
+
+    def _read_display(self, obj: int) -> Optional[str]:
+        """区分读不到标题和读到已经清空的标题。"""
         off = self.display_off
         if not off:
-            return ""
+            return None
         try:
             head = self.p.read(obj + off, 0x20)
+            buf, _res, size, cap = struct.unpack("<QQQQ", head)
         except Exception:
+            return None
+        if size == 0:
             return ""
-        buf, _res, size, cap = struct.unpack("<QQQQ", head)
-        if size <= 0 or size > MAX_NAME_BYTES:
-            return ""
+        if size > MAX_NAME_BYTES or cap < size:
+            return None
         if cap < 8:
             return _decode(head[: size * 2])
         try:
             return _decode(self.p.read(buf, size * 2))
         except Exception:
-            return ""
+            return None
 
     def write_display(self, obj: int, text: str,
                      expect: Optional[str] = None) -> bool:
@@ -2639,36 +2301,6 @@ class EffectNameTable(object):
         if disp:
             self.diag["disp"] = int(self.diag.get("disp") or 0) + 1
         return disp
-
-    def _fast_pass(self) -> List[EffectName]:
-        """回读上一拍记住的对象（每个只读 48 字节，几十个对象 <1ms）。
-
-        ★ 这是「新加效果 0.4 秒内变中文」的主力：parade/根向量发现新实例要
-          扫一遍内存，而新加的效果几乎都是**已记忆对象里的英文名还没换**，
-          回读就能命中。
-        """
-        memo = _EFFECT_OBJ_MEMO.get(self._key) or []
-        out: List[EffectName] = []
-        dead = []
-        for obj, role in memo:
-            try:
-                vtable = self.p.u64(obj)
-            except Exception:
-                dead.append((obj, role))
-                continue
-            if not self._in_flt(vtable):
-                # 对象被释放/内存被复用（关工程、撤销新建效果）——忘掉它
-                dead.append((obj, role))
-                continue
-            real_role = self._role_of(vtable)
-            eng = self.known_english(self._display_of(obj))
-            if not eng:
-                continue
-            out.append(EffectName(obj, eng, real_role, vtable))
-        if dead:
-            drop = set(dead)
-            _EFFECT_OBJ_MEMO[self._key] = [x for x in memo if x not in drop]
-        return out
 
     def _roots_for_walk(self):
         """效果实例地址表（后台建缓存，apply/revert 每拍毫秒级取用）。
@@ -2733,7 +2365,7 @@ class EffectNameTable(object):
                 self._lp = LiveParams(self.p, self.translations,
                                       profile=self.profile,
                                       data_root=self.data_root)
-            roots = [int(x) for x in (self._lp.roots_from_parades() or ()) if x]
+            roots = self._lp.roots_from_parades()
         except Exception:
             roots = []
         pid = int(getattr(self.p, "pid", 0) or 0)
@@ -2798,58 +2430,19 @@ class EffectNameTable(object):
             out.append(EffectName(stream, eng, role, vt))
         return out
 
-    def _remember(self, ents) -> None:
-        # 用当前 parade 结果替换/裁剪账本：已删除对象不能继续留在
-        # _EFFECT_OBJ_MEMO 里被后续 apply/revert 当成有效实例。
-        if not ents:
-            return
-        memo = _EFFECT_OBJ_MEMO.setdefault(self._key, [])
-        cur = {e.obj for e in ents}
-        kept = [(obj, role) for obj, role in memo if obj in cur]
-        have = {obj for obj, _role in kept}
-        changed = len(kept) != len(memo)
-        for ent in ents:
-            if ent.obj not in have:
-                kept.append((ent.obj, ent.role))
-                have.add(ent.obj)
-                changed = True
-        _EFFECT_OBJ_MEMO[self._key] = kept
-        if changed:
-            _trim(_EFFECT_OBJ_MEMO)
-
-    def _may_scan(self) -> bool:
-        now = time.monotonic()
-        last = _EFFECT_SCAN_AT.get(self._key)
-        if last is not None and now - last < _EFFECT_SCAN_MIN:
-            return False
-        _EFFECT_SCAN_AT[self._key] = now
-        _trim(_EFFECT_SCAN_AT)
-        return True
-
     def apply(self, names=None, limit: int = 0, cancel=None) -> Dict:
-        """把内存里所有**效果实例**的 +0x10 英文名换成中文。
+        """从当前 parade 找出效果实例并更新显示名缓存。
 
-        注册表条目（vtable == flt+fc_vtable）只读不写 —— 那是顶部「效果」
-        菜单的数据源，写它菜单就会跟着变中文（2026-11-06 的现场）。
-
-        两条路径：
-          · 快路径：回读已记住的实例对象（毫秒级），换掉还没换的名字；
-          · 全量扫描：按名字锚定（_EFFECT_SCAN_MIN 节流），发现新对象。
-        cancel: 可选回调；返回 True 时尽快停止，用于「用户已点 OFF，旧 ON
-        线程不许再写中文」的开关竞态。
+        根向量就绪后才处理现存实例，保护顶部「效果」菜单的注册表条目。
+        cancel 在切换通道时可停止正在处理的写入。
         """
         def _stop() -> bool:
             return bool(cancel is not None and cancel())
 
         if _stop():
             return {"cancelled": True, "written": 0, "records": []}
-        # ★ 只用当前 parade 根向量。旧 _fast_pass/_EFFECT_OBJ_MEMO 会保留
-        #   已删除/已释放实例（真机 18 条里含删除的 Light Rays 3..12），
-        #   且根向量为空时的 scan 会跑 54.9s；改用 warm 后的当前根向量，
-        #   未就绪就本拍 no-op，下一拍再补。
         walked = self._walk_pass(cancel=cancel)
         if not walked:
-            _EFFECT_OBJ_MEMO.pop(self._key, None)
             self.diag = {"inst": 0, "reg": 0, "other": 0, "disp": 0,
                          "scan": "warm-pending", "written": 0}
             return {"candidates": 0, "written": 0, "skipped": 0,
@@ -2857,7 +2450,6 @@ class EffectNameTable(object):
                     "records": [], "untranslated": [], "unknown": [],
                     "names": [], "noopReason": "parade roots pending/empty"}
         ents = list(walked)
-        self._remember(walked)
         written = skipped = already = registry = other = 0
         records = []
         self._unknown_seen = set()
@@ -2903,7 +2495,8 @@ class EffectNameTable(object):
             if self.write(ent, zh, expect=cur or None):
                 written += 1
                 done.add(ent.obj)
-                records.append({"obj": ent.obj, "english": ent.english, "zh": zh})
+                records.append({"obj": ent.obj, "english": ent.english, "zh": zh,
+                                "original": cur, "vtable": ent.vtable})
             else:
                 skipped += 1
             if limit and written >= limit:
@@ -2940,13 +2533,13 @@ class EffectNameTable(object):
             return {"cancelled": True, "restored": 0, "skipped": 0}
         walked = self._walk_pass(cancel=cancel)  # 只信当前 parade 根向量
         if not walked:
+            roots_pending = not self.diag.get("walk_n")
             self.diag = {"mode": "revert", "restored": 0, "walked": 0,
                          "ents": 0, "roots": "warm-pending"}
             return {"restored": 0, "skipped": 0, "walked": 0, "ents": 0,
-                    "cancelled": False}
+                    "cancelled": False, "roots_pending": roots_pending}
         ents = list(walked)
-        self._remember(walked)
-        restored = skipped = 0
+        restored = skipped = failed = 0
         for ent in ents:
             if _stop():
                 return {"cancelled": True, "restored": restored,
@@ -2965,32 +2558,80 @@ class EffectNameTable(object):
                 restored += 1
             else:
                 skipped += 1
+                if self.read_display(ent.obj) == cur:
+                    failed += 1
         self.diag = {"mode": "revert", "restored": restored,
                      "walked": len(walked or []), "ents": len(ents)}
         _EFFECT_DIAG.clear()
         _EFFECT_DIAG.update(self.diag)
         return {"restored": restored, "skipped": skipped,
-                "walked": len(walked or []), "ents": len(ents)}
+                "walked": len(walked or []), "ents": len(ents), "failed": failed}
 
     def restore(self, records, cancel=None) -> Dict:
-        """按会话账本把显示名写回英文原名。"""
-        restored = skipped = 0
-        for rec in (records or ()):
+        """恢复仍在当前 parade 里且保留上次写入标题的实例。"""
+        records = effect_session_records(records)
+        roots = set(self._current_roots()) if records else set()
+        parade_vectors = dict.fromkeys(self._lp.known_parades(), ()) if self._lp else {}
+        restored = skipped = failed = 0
+        retired = []
+        for rec in records:
             if cancel is not None and cancel():
-                return {"cancelled": True, "restored": restored, "skipped": skipped}
-            obj = rec.get("obj")
-            english = rec.get("english")
-            if not obj or not english:
+                return {"cancelled": True, "restored": restored, "skipped": skipped,
+                        "failed": failed, "retired": retired}
+            obj, translated = rec["obj"], rec["zh"]
+            try:
+                vtable = self.p.u64(obj)
+            except Exception:
+                try:
+                    region = virtual_query(self.p, obj)
+                except Exception:
+                    region = None
+                if region is None or region.State == 0x1000:  # MEM_COMMIT
+                    failed += 1
+                    continue
+                vtable = 0
+            if (not vtable or vtable == self.fc_vt
+                    or (rec.get("vtable") and vtable != rec["vtable"])):
                 skipped += 1
+                retired.append(rec)
                 continue
-            # expect 用当初写进去的中文：显示名缓存里还是那份中文才写回，
-            # 已被 AE 自己刷新成别的（换工程/重建实例）就不动。
-            if self.write(EffectName(int(obj), english, "instance"), english,
-                          expect=rec.get("zh") or None):
+            current = self._read_display(obj)
+            if current is None:
+                failed += 1
+                continue
+            if current != translated:
+                skipped += 1
+                retired.append(rec)
+                continue
+            if obj not in roots and self._lp is not None:
+                # The known parades can omit a layer. Some builds expose the
+                # owning parade on the stream, which can supply positive evidence.
+                try:
+                    parade = self.p.u64(obj + 32)
+                except Exception:
+                    parade = 0
+                if parade:
+                    if parade not in parade_vectors:
+                        parade_vectors[parade] = self._lp._parade_vector(parade)
+                    candidates = parade_vectors[parade]
+                    if obj in candidates:
+                        self._lp.remember_parades((parade,))
+                        roots.update(candidates)
+            if obj not in roots:
+                failed += 1  # 所属 parade 尚未确认，保留记录以便重试。
+                continue
+            original = rec.get("original") or rec["english"]
+            if self.write(EffectName(obj, rec["english"], "instance", vtable),
+                          original, expect=translated):
                 restored += 1
+                retired.append(rec)
+            elif self._read_display(obj) in (translated, None):
+                failed += 1
             else:
                 skipped += 1
-        return {"restored": restored, "skipped": skipped}
+                retired.append(rec)
+        return {"restored": restored, "skipped": skipped,
+                "failed": failed, "retired": retired}
 
 
 # ---- 会话记录（跨调用/跨重启保留，用于停止引擎时还原） -----------------
@@ -3009,57 +2650,97 @@ def _session_key(rec: Dict):
     return ("other", id(rec))
 
 
-def save_session(data_root: str, pid: int, records: List[Dict]) -> str:
-    """把本批改写记录并入会话记录（累积，不是覆盖）。
+def effect_session_records(records) -> List[Dict]:
+    if not isinstance(records, (list, tuple)):
+        return []
+    return [rec for rec in records if isinstance(rec, dict)
+            and type(rec.get("obj")) is int and rec["obj"] > 0
+            and all(isinstance(rec.get(key), str) and rec[key] for key in ("english", "zh"))
+            and isinstance(rec.get("original", ""), str)]
 
-    ★ 2026-11-04 修「关掉效果名汉化后仍有部分效果保持中文」：
-      旧实现每次都整体覆盖 records。效果名会分多批写入（开关、补写、
-      引擎启停各一批），后一批直接把前一批的原始字节记录冲掉 ——
-      关开关时只能还原最后一批，之前那些效果的英文原名已经无从得知。
-      现在按 pid 合并：同一实例的就追加，换了 AE 进程（pid 变了）才整体重置。
-    """
+
+def session_matches_host(session: Dict, host: tuple) -> bool:
+    pid, created, image = host
+    if session.get("pid") != pid or not created or not image:
+        return False
+    if "ctime" in session or "image" in session:
+        return (session.get("ctime"), session.get("image")) == (created, os.path.normcase(image))
+    # 旧账本只记录 PID。写入时间须落在当前进程的生命周期内。
+    saved_at = session.get("time")
+    return (type(saved_at) in (int, float) and math.isfinite(saved_at)
+            and saved_at >= (created - _FILETIME_UNIX_EPOCH) / 10_000_000)
+
+
+def _write_session(data_root: str, payload: Dict) -> str:
     path = session_path(data_root)
-    records = [r for r in (records or []) if isinstance(r, dict)]
     try:
-        old = load_session(data_root)
-    except Exception:
-        old = {}
-    merged: List[Dict] = []
-    if int(old.get("pid") or 0) == int(pid or 0):
-        merged = [r for r in (old.get("records") or []) if isinstance(r, dict)]
-    # 同一目标只保留最早那条（最早那条里的原始字节才是真英文原名）
-    seen = set()
-    for rec in merged:
-        seen.add(_session_key(rec))
-    for rec in records:
-        key = _session_key(rec)
-        if key in seen:
-            continue
-        seen.add(key)
-        merged.append(rec)
-    payload = {"pid": pid, "time": time.time(), "records": merged}
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, indent=1)
-        os.replace(tmp, path)
+        write_json_atomic(path, payload, indent=1)
     except OSError:
         return ""
     return path
+
+
+def save_session(data_root: str, pid: int, records: List[Dict], *, host=None) -> str:
+    """合并各批写入记录。同一实例连续改写时保留原名和最后写入的标题。"""
+    with _SESSION_LOCK:
+        old = load_session(data_root)
+        same_host = session_matches_host(old, host) if host else old.get("pid") == pid
+        payload = dict(old) if same_host else {}
+        merged = [rec for rec in (payload.get("records") or ()) if isinstance(rec, dict)]
+        positions = {_session_key(rec): index for index, rec in enumerate(merged)}
+        for rec in (records or ()):
+            if not isinstance(rec, dict):
+                continue
+            key = _session_key(rec)
+            index = positions.get(key)
+            if index is None:
+                positions[key] = len(merged)
+                merged.append(rec)
+                continue
+            previous = merged[index]
+            if key[0] != "obj" or len(effect_session_records((previous, rec))) != 2:
+                continue
+            if (rec.get("original") == previous["zh"]
+                    and previous.get("vtable", rec.get("vtable")) == rec.get("vtable")):
+                rec = {**rec, "original": previous.get("original") or previous["english"]}
+            merged[index] = rec
+        if host:
+            _, created, image = host
+            payload.update(ctime=created, image=os.path.normcase(image))
+        payload.update(pid=pid, time=time.time(), records=merged)
+        return _write_session(data_root, payload)
+
+
+def retire_effect_session_records(data_root: str, session: Dict, records: List[Dict]) -> bool:
+    """删除已处理的效果记录，保留其它记录以及期间更新过的条目。"""
+    if not records:
+        return True
+    retired = {_session_key(rec): rec for rec in records}
+    with _SESSION_LOCK:
+        current = load_session(data_root)
+        identity = ("pid", "ctime", "image") if "ctime" in session else ("pid", "time")
+        if any(session.get(key) != current.get(key) for key in identity):
+            return True
+        remaining = [rec for rec in (current.get("records") or ())
+                     if not isinstance(rec, dict) or retired.get(_session_key(rec)) != rec]
+        if remaining == current.get("records"):
+            return True
+        return bool(_write_session(data_root, {**current, "records": remaining}))
 
 
 def load_session(data_root: str) -> Dict:
     path = session_path(data_root)
     try:
         with open(path, "r", encoding="utf-8") as fh:
-            return json.load(fh)
+            payload = json.load(fh)
+            return payload if isinstance(payload, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
 def clear_session(data_root: str) -> None:
-    try:
-        os.remove(session_path(data_root))
-    except OSError:
-        pass
+    with _SESSION_LOCK:
+        try:
+            os.remove(session_path(data_root))
+        except OSError:
+            pass

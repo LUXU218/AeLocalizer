@@ -73,7 +73,27 @@ class TestDictFiles(unittest.TestCase):
     def test_engine_dict_ready_reads_dat(self):
         with tempfile.TemporaryDirectory() as td:
             build_engine_dict({"A": "甲", "B": "乙"}, td)
+            os.remove(os.path.join(td, DICT_FILE))
             self.assertEqual(engine_dict_ready(td), 2)
+
+    def test_ready_count_includes_first_scoped_translation_but_ignores_control_fields(self):
+        with tempfile.TemporaryDirectory() as td:
+            options = {"effect_scope": {"FX"}, "scoped_in_payload": True, "fallback_terms": False}
+            build_engine_dict({}, td, **options)
+            self.assertEqual(engine_dict_ready(td), 0)
+            build_engine_dict({"param\x1fFX\x1fSlot\x1fRange": "范围"}, td, **options)
+            self.assertEqual(engine_dict_ready(td), 1)
+
+
+    def test_clear_resets_dictionary_readiness(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(engine_dict_ready(td), 0)
+            self.assertTrue(clear_engine_dict(td))
+            res = build_engine_dict({"Blur": "模糊"}, td)
+            self.assertTrue(os.path.isfile(res.path))
+            self.assertEqual(engine_dict_ready(td), 1)
+            self.assertTrue(clear_engine_dict(td))
+            self.assertEqual(engine_dict_ready(td), 0)
 
 
 if __name__ == "__main__":

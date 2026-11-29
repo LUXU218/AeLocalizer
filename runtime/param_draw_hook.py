@@ -39,11 +39,13 @@ import time
 try:                                    # deployed flat next to guard_uni.py
     from build_profile import (TEXT_LABEL_VERSIONS, BuildMismatch,
                                checkbox_draw_candidate, draw_candidate, text_draw_profile, popup_draw_profile, popup_menu_profile,
-                               classic_popup_paint_profile, popup_label_profile, checkbox_widget_profile)
+                               classic_popup_paint_profile, classic_text_profile, popup_label_profile,
+                               checkbox_widget_profile, widget_stream_path_profile)
 except ImportError:                     # imported as runtime.param_draw_hook
     from .build_profile import (TEXT_LABEL_VERSIONS, BuildMismatch,
                                 checkbox_draw_candidate, draw_candidate, text_draw_profile, popup_draw_profile, popup_menu_profile,
-                                classic_popup_paint_profile, popup_label_profile, checkbox_widget_profile)
+                                classic_popup_paint_profile, classic_text_profile, popup_label_profile,
+                                checkbox_widget_profile, widget_stream_path_profile)
 
 JS = r"""
 var MAP = __MAP__;
@@ -52,6 +54,7 @@ var CACHE = {}, CACHE_N = 0, PENDING = {};
 var PRE_RVA = __PRE_RVA__, CALL_RVA = __CALL_RVA__, RET_RVA = __RET_RVA__;
 var PRE_HEX = __PRE_BYTES__, CALL_HEX = __CALL_BYTES__, RET_HEX = __RET_HEX__;
 var CHECKBOX_PROFILE = typeof __CHECKBOX_PROFILE__ === 'undefined' ? null : __CHECKBOX_PROFILE__;
+var CLASSIC_TEXT = typeof __CLASSIC_TEXT__ === 'undefined' ? null : __CLASSIC_TEXT__;
 var DRAW_SITES = CHECKBOX_PROFILE ? [] : [{pre_rva: PRE_RVA, call_rva: CALL_RVA, ret_rva: RET_RVA,
                    pre_bytes: PRE_HEX, call_bytes: CALL_HEX, ret_bytes: RET_HEX}];
 if (typeof __EXTRA_SITES__ !== 'undefined') DRAW_SITES = DRAW_SITES.concat(__EXTRA_SITES__);
@@ -71,7 +74,21 @@ var MISS_CAP = 2000, ENUM_CAP = 5000;
 var DIAG = Object.create(null), DIAG_N = 0;
 var CHECKBOX_OBSERVED = false;
 var SCOPE_OPTIONS = Object.create(null), SCOPE_COUNT = 0;
+function pluginScopeAllows(scope) {
+    var allowed = MAP['\x1fplugin_scope'];
+    if (allowed === undefined) return true;
+    if (!scope) return false;
+    var keys = scope.split('\x1f');
+    return keys.length === 2 && !!keys[0] && !!keys[1] && allowed.indexOf(keys[0]) >= 0;
+}
+function scopedParameterLabel(scope, label) {
+    if (!pluginScopeAllows(scope)) return null;
+    var key = 'param\x1f' + scope + '\x1f' + label;
+    if (scope && Object.prototype.hasOwnProperty.call(MAP, key)) return MAP[key];
+    return Object.prototype.hasOwnProperty.call(MAP, label) ? MAP[label] : null;
+}
 function scopedPopupLabel(scope, label) {
+    if (!pluginScopeAllows(scope)) return null;
     if (scope && label && label.length <= 120) {
         var key = scope + '\x1f' + label;
         if (!SCOPE_OPTIONS[key] && SCOPE_COUNT < 3000) {
@@ -85,13 +102,18 @@ function scopedPopupLabel(scope, label) {
     }
     return Object.prototype.hasOwnProperty.call(MAP, label) ? MAP[label] : null;
 }
-function noteDiagnostic(kind, label, painted) {
+function noteDiagnostic(kind, label, painted, scope) {
     if (!label || label.length > 120) return;
     if (kind === "checkbox") CHECKBOX_OBSERVED = true;
-    var key = kind + ':' + label;
+    var key = kind + ':' + (scope || '') + ':' + label;
     var row = DIAG[key];
     if (!row && DIAG_N < SEEN_CAP) {
         row = DIAG[key] = {kind:kind, en:label, painted:false};
+        if (scope) {
+            var keys = scope.split('\x1f');
+            row.effect = keys[0];
+            row.parameter = keys[1];
+        }
         DIAG_N++; SEEN_REV++;
     }
     if (row && painted && !row.painted) { row.painted = true; SEEN_REV++; }
@@ -126,6 +148,7 @@ var CHECKBOX_WIDGET = typeof __CHECKBOX_WIDGET__ === "undefined" ? null : __CHEC
 var POPUP = typeof __POPUP__ === 'undefined' ? null : __POPUP__;
 var LAYER_POPUP = typeof __LAYER_POPUP__ === 'undefined' ? null : __LAYER_POPUP__;
 var TEXT_SCOPE = {}, SOURCE_ACTIVE = 0, SOURCE_ON = false;
+var WIDGET_PATH_READER = null;
 var POPUP_ON = false, P_HITS = 0, P_REPLACED = 0, P_ERR = 0, P_SKIP_CAP = 0, P_EMPTY = 0;
 var POPUP_SOURCES = {};
 var PAINT_ACTIVE = 0;
@@ -198,7 +221,7 @@ function release(key) {
     delete PENDING[key];
     if (p.counted && ACTIVE > 0) ACTIVE--;
 }
-function onPre(site, kind) {
+function onPre(site, kind, scope) {
     if (!WANT) return;
     try {
         var rsp = this.context.rsp;
@@ -213,8 +236,8 @@ function onPre(site, kind) {
         var trail = text.match(/\s*$/)[0];
         var stripped = text.trim();
         noteSeen(stripped);
-        noteDiagnostic(kind || "param", stripped, false);
-        var tr = MAP[stripped];
+        noteDiagnostic(kind || "param", stripped, false, scope);
+        var tr = scopedParameterLabel(scope, stripped);
         if (!tr || !tr.length) return;
         var key = pkey(site, this.threadId, rsp);
         if (PENDING[key]) return;          // never overwrite a live invocation
@@ -233,7 +256,7 @@ function onPre(site, kind) {
             rec.committed = true;
             COUNT++;
             noteApplied(stripped);
-            noteDiagnostic(kind || "param", stripped, tr !== stripped);
+            noteDiagnostic(kind || "param", stripped, tr !== stripped, scope);
         } catch (e) {
             rec.write_error = String(e);
             send({error: 'write:' + String(e)});
@@ -317,7 +340,7 @@ function sourceEnter(args) {
             }
         } catch (e) { allowed = false; } // Unknown UI sources are never writable.
     }
-    TEXT_SCOPE[tid] = allowed;
+    TEXT_SCOPE[tid] = allowed && {widget: args[0]};
     if (allowed) { SOURCE_ACTIVE++; this.aelocSourceCounted = true; }
 }
 function sourceLeave(retval) {
@@ -325,9 +348,9 @@ function sourceLeave(retval) {
     else TEXT_SCOPE[this.threadId] = this.aelocSourcePrevious;
     if (this.aelocSourceCounted) SOURCE_ACTIVE--;
 }
-function paintEnter(args, layout, kind, popupOwner, reader) {
+function paintEnter(args, layout, kind, popupOwner, reader, widget) {
     if (!WANT || !layout) return;
-    if (kind === 'text' && TEXT_SCOPE[this.threadId] !== true) return;
+    if (kind === 'text' && !TEXT_SCOPE[this.threadId]) return;
     if (this.aeloc) {
         if (kind === 'popup') P_ERR++; else T_ERR++;
         T_LAST = kind + '-reentry'; return;
@@ -346,9 +369,11 @@ function paintEnter(args, layout, kind, popupOwner, reader) {
         var text = data.readUtf16String(len), key = text.trim();
         var scope = popupOwner ? effectScopeKey(menuPath(popupOwner, reader)) : "";
         if (popupOwner && !scope) return;
-        var tr = kind === "popup" ? scopedPopupLabel(scope, key) : MAP[key];
+        if (kind === 'text') widget = TEXT_SCOPE[this.threadId].widget;
+        if (widget) scope = widgetStreamScope(widget);
+        var tr = kind === "popup" ? scopedPopupLabel(scope, key) : scopedParameterLabel(scope, key);
         noteSeen(key);
-        noteDiagnostic(kind === "popup" ? "enum" : kind === "checkbox" ? "checkbox" : "param", key, false);
+        noteDiagnostic(kind === "popup" ? "enum" : kind === "checkbox" ? "checkbox" : "param", key, false, scope);
         if (kind === 'popup') noteEnum(key);
         if (!tr || !tr.length) return;
         var out = text.match(/^\s*/)[0] + tr + text.match(/\s*$/)[0];
@@ -365,7 +390,7 @@ function paintEnter(args, layout, kind, popupOwner, reader) {
         this.aeloc.headerWritten = true;
         if (kind === 'popup') P_REPLACED++; else T_REPLACED++;
         noteApplied(key);
-        noteDiagnostic(kind === "popup" ? "enum" : kind === "checkbox" ? "checkbox" : "param", key, tr !== key);
+        noteDiagnostic(kind === "popup" ? "enum" : kind === "checkbox" ? "checkbox" : "param", key, tr !== key, scope);
     } catch (e) {
         if (kind === 'popup') P_ERR++; else T_ERR++;
         T_LAST = String(e);
@@ -406,7 +431,7 @@ function setupCheckboxWidget() {
                     var type = menuType(owner);
                     if (type.name === '.?AVCECCheckBoxV2@internal@ecp@@'
                             && inLabelModule(owner.readPointer(), Process.pointerSize))
-                        CHECKBOX_WIDGET_SCOPE[tid] = true;
+                        CHECKBOX_WIDGET_SCOPE[tid] = args[0];
                 } catch (e) { /* No verified owner: leave native labels untouched. */ }
             },
             onLeave: function() {
@@ -417,8 +442,9 @@ function setupCheckboxWidget() {
         }));
         listeners.push(Interceptor.attach(addrs.draw, {
             onEnter: function(args) {
-                if (CHECKBOX_WIDGET_SCOPE[this.threadId] === true && this.returnAddress.equals(caller))
-                    paintEnter.call(this, args, p, 'checkbox');
+                var widget = CHECKBOX_WIDGET_SCOPE[this.threadId];
+                if (widget && this.returnAddress.equals(caller))
+                    paintEnter.call(this, args, p, 'checkbox', null, null, widget);
             },
             onLeave: textLeave
         }));
@@ -454,7 +480,7 @@ function setupClassicCheckboxScope(scope, listeners) {
                 ownerByThread[this.threadId] = null;
                 try {
                     if (args[0].readPointer().equals(table))
-                        ownerByThread[this.threadId] = owner.rva;
+                        ownerByThread[this.threadId] = {method:owner.rva, control:args[0]};
                 } catch (e) { /* The instance could not be verified. */ }
             },
             onLeave: function () {
@@ -467,7 +493,8 @@ function setupClassicCheckboxScope(scope, listeners) {
         onEnter: function () {
             this.previousCaption = captionByThread[this.threadId];
             var owner = callers[this.returnAddress.toString()];
-            captionByThread[this.threadId] = owner !== undefined && ownerByThread[this.threadId] === owner;
+            var current = ownerByThread[this.threadId];
+            captionByThread[this.threadId] = current && current.method === owner ? current.control : null;
         },
         onLeave: function () {
             if (this.previousCaption === undefined) delete captionByThread[this.threadId];
@@ -477,12 +504,50 @@ function setupClassicCheckboxScope(scope, listeners) {
     return captionByThread;
 }
 
+var CLASSIC_TEXT_READER = null;
+function classicControlScope(control) {
+    if (!CLASSIC_TEXT_READER || !control || control.isNull()) return "";
+    try {
+        if (!inLabelModule(control.readPointer(), Process.pointerSize)) return "";
+        var type = menuType(control), off = type.offsets['.?AVCECStream@@'];
+        if (typeof off !== 'number' || !type.complete.add(off).equals(control)) return "";
+        return effectScopeKey(menuPath(control, CLASSIC_TEXT_READER));
+    } catch (e) { return ""; }
+}
+function setupClassicText() {
+    if (!CLASSIC_TEXT) return;
+    var path = verifiedPopupExport(lib, CLASSIC_TEXT.path);
+    var reader = popupPathReader(CLASSIC_TEXT.helpers);
+    reader.path = new NativeFunction(path, 'pointer', ['pointer','pointer']);
+    CLASSIC_TEXT_READER = reader;
+}
 function attachDrawProbes(site, captions, listeners) {
+    var drawing = Object.create(null);
+    var owner = CLASSIC_TEXT_READER && !captions && CLASSIC_TEXT.owners[site.call_rva];
+    if (owner) {
+        try {
+            var addr = lib.base.add(owner.rva);
+            if (hexAt(addr, owner.bytes.length / 2) !== owner.bytes) throw Error('owner bytes changed');
+            listeners.push(Interceptor.attach(addr, {
+                onEnter: function(args) {
+                    this.previous = drawing[this.threadId];
+                    drawing[this.threadId] = args[0];
+                    SOURCE_ACTIVE++;
+                },
+                onLeave: function() {
+                    if (this.previous === undefined) delete drawing[this.threadId];
+                    else drawing[this.threadId] = this.previous;
+                    SOURCE_ACTIVE--;
+                }
+            }));
+        } catch (e) { T_LAST = 'classic-text-owner:' + String(e); }
+    }
     // A function callback creates a ProbeListener with no return trap.
     // Both addresses are inside the native function.
     listeners.push(Interceptor.attach(lib.base.add(site.pre_rva), function () {
-        if (!captions || captions[this.threadId])
-            onPre.call(this, site.call_rva, site.kind);
+        var control = captions ? captions[this.threadId] : drawing[this.threadId];
+        if (!captions || control)
+            onPre.call(this, site.call_rva, site.kind, WANT ? classicControlScope(control) : "");
     }));
     listeners.push(Interceptor.attach(lib.base.add(site.ret_rva), function () {
         onPost.call(this, site.call_rva);
@@ -636,6 +701,36 @@ function effectScopeKey(names) {
     if (!effectPopupPath(names)) return "";
     var index = names.lastIndexOf('ADBE Effect Parade');
     return names[index+1] + '\x1f' + names[names.length-1];
+}
+function widgetStreamScope(widget) {
+    var reader = WIDGET_PATH_READER;
+    if (!reader) return "";
+    try {
+        var type = menuType(widget);
+        var off = type.offsets['.?AVUI_Node@ui@dvaui@@'];
+        if (typeof off !== 'number') return "";
+        var node = type.complete.add(off);
+        for (var i = 0; i < 16 && !node.isNull(); i++) {
+            type = menuType(node);
+            off = type.offsets['.?AVCECStreamV2@internal@ecp@@'];
+            if (typeof off === 'number') {
+                var owner = type.complete.add(off);
+                if (!inLabelModule(owner.readPointer(), Process.pointerSize)) return "";
+                return effectScopeKey(menuPath(owner, reader));
+            }
+            node = reader.parent(node);
+        }
+    } catch (e) { /* A borrowed widget can outlive its stream. */ }
+    return "";
+}
+function setupWidgetStreamPath(profile) {
+    if (!profile) return;
+    var path = verifiedPopupExport(lib, profile.path);
+    var parent = verifiedPopupExport(tlib, profile.parent);
+    var reader = popupPathReader(profile.helpers);
+    reader.parent = new NativeFunction(parent, 'pointer', ['pointer']);
+    reader.path = new NativeFunction(path, 'pointer', ['pointer','pointer']);
+    WIDGET_PATH_READER = reader;
 }
 function menuContext(widget){
     var owner=menuOwner(widget);if(!owner)return null;
@@ -1043,6 +1138,8 @@ function watchPopupActivity(profile) {
 }
 
 try {
+    try { setupClassicText(); }
+    catch (e) { T_LAST = 'classic-text-path:' + String(e); }
     installDrawSites();
     PRE_ON = true;
     POST_ON = true;
@@ -1052,6 +1149,8 @@ try {
     if (TEXT) {
         tlib = findModule([TEXT.module || 'dvaui.dll']);
         if (!tlib) throw new Error('dvaui module missing');
+        try { setupWidgetStreamPath(TEXT.stream_path); }
+        catch (e) { T_LAST = 'widget-stream-path:' + String(e); }
         var taddr = exportAddr(tlib, TEXT.draw_export);
         if (!taddr) throw new Error('dvaui draw export missing');
         var source = exportAddr(tlib, TEXT.source_draw_export);
@@ -1120,6 +1219,7 @@ rpc.exports = {
                 text_replaced: T_REPLACED, text_skip_capacity: T_SKIP_CAP,
                 text_skip_invalid: T_SKIP_INVALID, text_err: T_ERR,
                 text_last: T_LAST, text_source_scoped: SOURCE_ON, popup_enabled: POPUP_ON,
+                classic_stream_scope: !!CLASSIC_TEXT_READER, widget_stream_scope: !!WIDGET_PATH_READER,
                 popup_classic_enabled: POPUP_ON && CLASSIC_RETURN !== null,
                 popup_hits: P_HITS, popup_replaced: P_REPLACED,
                 popup_err: P_ERR, popup_skip_capacity: P_SKIP_CAP, popup_empty: P_EMPTY,
@@ -1249,6 +1349,10 @@ class ParamDrawHook:
         if year >= 2026 and os.path.isfile(dvaui_path):
             try:
                 self.text_profile = text_draw_profile(dvaui_path, allow_unknown=True)
+                try:
+                    self.text_profile["stream_path"] = widget_stream_path_profile(self.afterfxlib_path, dvaui_path)
+                except (BuildMismatch, ImportError, OSError):
+                    pass
             except (BuildMismatch, OSError):
                 self.text_profile = {}
         checkbox_widget = None
@@ -1298,8 +1402,15 @@ class ParamDrawHook:
 
         checkbox_profile = ({k: profile[k] for k in ("path", "draw_export")}
                             if profile.get("kind") == "afterfxlib_checkbox" else None)
+        classic_text = None
+        try:
+            classic_text = classic_text_profile(
+                self.afterfxlib_path, [] if checkbox_profile else [profile, *profile.get("additional_sites", [])])
+        except (BuildMismatch, ImportError, OSError):
+            pass
         src = (JS.replace("__MAP__", json.dumps(self.mapping, ensure_ascii=False))
                .replace("__CHECKBOX_PROFILE__", json.dumps(checkbox_profile))
+               .replace("__CLASSIC_TEXT__", json.dumps(classic_text))
                .replace("__EXTRA_SITES__", json.dumps(
                    [*profile.get("additional_sites", []), *(dict(s, kind="checkbox") for s in profile.get("checkbox_sites", []))]))
                .replace("__POPUP__", json.dumps(self.popup_paint_profile or None, ensure_ascii=False))

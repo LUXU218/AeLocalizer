@@ -250,42 +250,8 @@ class NameListModel(QAbstractListModel):
             self.dataChanged.emit(idx, idx, list(ROLES.values()))
         return True
 
-    def setRangeByIndex(self, i0: int, i1: int, on: bool) -> int:
-        """把 [min,max] 区间的可见行统一勾上/取消（按住左键拖选）。
-
-        返回实际变化的行数。只动 _rows 里的可见行 —— 拖选本来就是在
-        屏幕上划过去的行，被筛选藏起来的行不碰。
-
-        ★ 2026-10-27 性能修复：原来每次都 _emit_all()（全模型 × 全部角色
-        的 dataChanged），拖动时每跨一行就发一次，列表一卡一卡。
-        现在只对 [lo,hi] 区间发、只带 selected 角色。
-        """
-        lo = max(0, min(int(i0), int(i1)))
-        hi = min(len(self._rows) - 1, max(int(i0), int(i1)))
-        if lo > hi:
-            return 0
-        n = 0
-        for r in self._rows[lo:hi + 1]:
-            if on:
-                if r.en not in self._selected:
-                    self._selected.add(r.en)
-                    n += 1
-            else:
-                if r.en in self._selected:
-                    self._selected.discard(r.en)
-                    n += 1
-        if n:
-            self.dataChanged.emit(self.index(lo, 0), self.index(hi, 0),
-                                  [ROLES["selected"]])
-        return n
-
     def setSweepRange(self, anchor: int, cur: int) -> int:
-        """★ 拖动框选专用：让勾选恰好等于 [anchor..cur]（可见行内），替换式。
-
-        和 setRangeByIndex（纯加选）不同：往下拖过头再拖回来，多框的那段
-        要跟着退掉，不然选中的和屏幕上框到的对不上。
-        同样只对变化了的区间发 dataChanged（只带 selected 角色）。
-        """
+        """按拖动范围替换可见行的勾选状态，只通知变化的行。"""
         n_rows = len(self._rows)
         if n_rows == 0 or int(anchor) < 0 or int(cur) < 0:
             return 0
@@ -368,21 +334,6 @@ class NameListModel(QAbstractListModel):
     def allEn(self) -> List[str]:
         """全量数据的英文名（批量写入「名单勾选」的匹配范围）。"""
         return [r.en for r in self._all]
-
-    def selectByEnList(self, ens: List[str]):
-        """按英文名单勾选（替换当前勾选）。返回 (匹配数, 未匹配名单)。
-
-        只粘贴英文名单时先按名称勾选，便于批量操作或接着粘贴中文译名。
-        """
-        alive = {r.en for r in self._all}
-        new_sel = {en for en in ens if en in alive}
-        missing = [en for en in ens if en not in alive]
-        changed = new_sel != self._selected
-        self._selected = new_sel
-        self._anchor = ""
-        if changed:
-            self._emit_all()
-        return len(new_sel), missing
 
     def pruneSelection(self, keep: set) -> None:
         """批量删除/替换后把已经不存在的勾选清掉。"""

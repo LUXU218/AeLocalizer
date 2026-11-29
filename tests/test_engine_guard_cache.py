@@ -13,7 +13,6 @@ class HiddenGuardChecksTest(unittest.TestCase):
     def test_all_powershell_checks_run_without_a_console(self):
         no_window = 0x08000000
         checks = [
-            (engine._engine_running_ps, (), "2", True),
             (engine.pid_is_guard, (42,), "python guard_uni.py apply", True),
             (engine.guard_pids, (), "42\n73", [42, 73]),
         ]

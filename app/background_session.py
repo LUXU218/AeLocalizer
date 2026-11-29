@@ -108,13 +108,13 @@ class BackgroundSession:
         controller.stop_for_exit()
         return False
 
-    def automatic_close(self, *, supports_effects_background):
+    def automatic_close(self, *, supports_effects_background, keep_workspace=False):
         if not engine.background_on_ae_startup():
             return AutomaticClose.KEEP_OPEN
         effects = supports_effects_background and self.effects_can_stay()
         if not (self.language_can_stay() or effects) or self._controller.background_operations_busy():
             return AutomaticClose.WAIT
-        if effects:
+        if effects or keep_workspace:
             return AutomaticClose.KEEP_BACKGROUND
         if self.prepare_language_handoff():
             return AutomaticClose.CLOSE

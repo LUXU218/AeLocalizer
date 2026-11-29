@@ -61,6 +61,56 @@ class TestFindFixer(unittest.TestCase):
             self.assertEqual(engine.find_fixer(td), ("", 0))
 
 
+class TestEngineLog(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.out = self.root / "guard_runtime" / "out"
+        self.out.mkdir(parents=True)
+        self.run_log = self.out / "managed_guard.log"
+        self.start_log = self.root / "engine.log"
+        self.enterContext(mock.patch.object(engine, "DATA_ROOT", str(self.root)))
+        self.enterContext(mock.patch.object(engine, "GUARD_SRC_CANDIDATES", []))
+
+    def test_skips_empty_startup_log(self):
+        self.run_log.write_text("managed control ready", encoding="utf-8")
+        self.start_log.touch()
+        self.assertEqual(engine.engine_log_path(), str(self.run_log))
+
+    def test_shows_newer_startup_failure(self):
+        self.run_log.write_text("previous run", encoding="utf-8")
+        self.start_log.write_text("failed to import dependency", encoding="utf-8")
+        os.utime(self.run_log, (1000, 1000))
+        os.utime(self.start_log, (2000, 2000))
+        self.assertEqual(engine.engine_log_path(), str(self.start_log))
+
+    def test_legacy_log_and_no_available_log(self):
+        self.start_log.touch()
+        self.run_log.mkdir()
+        self.assertEqual(engine.engine_log_path(), "")
+        legacy = self.out / "guard_uni.log"
+        legacy.write_text("legacy log", encoding="utf-8")
+        self.assertEqual(engine.engine_log_path(), str(legacy))
+
+    def test_startup_keeps_managed_log_history(self):
+        self.run_log.write_text("previous run", encoding="utf-8")
+        guard = self.out.parent / "guard_uni.py"
+        guard.touch()
+        dict_dir = self.root / "engine_dict"
+        dict_dir.mkdir()
+        with mock.patch.object(engine, "engine_running", return_value=False), \
+             mock.patch.object(engine, "guard_locks_alive", return_value=False), \
+             mock.patch.object(engine, "_STARTED_GUARD", None), \
+             mock.patch.object(engine, "_STOPPED_AT", 0), \
+             mock.patch.object(engine.subprocess, "Popen") as spawn:
+            ok, path = engine.start_engine(str(guard), str(dict_dir))
+            self.assertEqual(spawn.call_args.kwargs["stdout"].name, str(self.start_log))
+        self.assertTrue(ok)
+        self.assertEqual(path, str(self.start_log))
+        self.assertEqual(self.run_log.read_text(encoding="utf-8"), "previous run")
+
+
 class TestStartEngineGuards(unittest.TestCase):
     def test_missing_guard_rejected(self):
         ok, msg = engine.start_engine("Z:/nope.py", "Z:/nodict")
@@ -86,18 +136,15 @@ class TestBuildEngineCommand(unittest.TestCase):
 
 
 class TestPrepareDict(unittest.TestCase):
-    def test_filters_by_selection(self):
+    def test_publishes_dictionary_to_the_active_config(self):
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.object(engine, "ENGINE_DICT_DIR", td):
                 res = engine.prepare_dict(
                     {"Blur": "模糊", "Amount": "数量"},
-                    attribution={"Blur": ["g1"]},
-                    selected_groups={"g1"},
-                    keep_unowned=False,
                 )
-                self.assertEqual(res.entries, 1)
-                self.assertEqual(res.dropped, 1)
-                self.assertEqual(engine.check().engine_dict_entries, 1)
+                self.assertEqual(res.entries, 2)
+                self.assertEqual(res.dropped, 0)
+                self.assertEqual(engine.check().engine_dict_entries, 2)
 
 
 class TestCheck(unittest.TestCase):

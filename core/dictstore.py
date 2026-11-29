@@ -5,7 +5,7 @@
   ② 用户词条       user
   ③ 社区词典包     packs/<id>      按导入顺序，后导入的同层优先
   ④ 内置权威表     builtin
-  ⑤ 规则翻译       （默认关闭，不进本模块）
+  ⑤ 自动补译       auto          已有词条优先，按批次撤回
 
 设计要点：
   · 每一条都能回答"它为什么是这个译名"（source + 被谁覆盖）
@@ -14,10 +14,17 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import os
+import tempfile
+import time
+import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from .dictpack import DictPack, PackError, read_pack
@@ -29,6 +36,7 @@ LAYER_RANK = {
     "user": 400,
     "pack": 300,
     "builtin": 100,
+    "auto": 50,
 }
 
 
@@ -93,6 +101,35 @@ class PackInfo:
 
 _MISSING = object()
 _STANDARD_FIELDS = {"zh", "priority", "note"}
+_STORE_SCHEMA = "aeloc-store/1"
+_STATE_SCHEMA = "aeloc-store-state/1"
+_LEGACY_LAYERS = ("builtin", "user", "user_locked")
+_LEGACY_FIELDS = (*_LEGACY_LAYERS, "packs")
+_EXTENDED_FIELDS = {"include_packaged_effect_names", "auto_batches", "locked_auto_terms", "scoped_popup_overrides"}
+_PROJECTION_REVISION = "_aeloc_state_revision"
+_LOG = logging.getLogger(__name__)
+
+
+def _state_path(path: Path) -> Path:
+    return path.with_name(path.stem + "-state.json")
+
+
+def _read_file(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except FileNotFoundError:
+        return None
+
+
+def _file_digest(data: bytes | None) -> str | None:
+    return hashlib.sha256(data).hexdigest() if data is not None else None
+
+
+def _complete_legacy_store(obj) -> bool:
+    return (isinstance(obj, dict) and obj.get("schema") == _STORE_SCHEMA
+            and all(isinstance(obj.get(layer), dict) for layer in _LEGACY_LAYERS)
+            and isinstance(obj.get("packs"), list)
+            and all(isinstance(pack, dict) and isinstance(pack.get("id"), str) for pack in obj["packs"]))
 
 
 @dataclass(slots=True)
@@ -164,6 +201,11 @@ class DictStore:
         }
         self._pack_entries: Dict[str, Dict[str, _PackEntry | dict]] = {}
         self.packs: List[PackInfo] = []
+        self.include_packaged_effect_names = True
+        self.scoped_popup_overrides: dict | None = None
+        self._auto_batches: list[dict] = []
+        self._locked_auto_terms: dict[str, str] = {}
+        self._clear_undo = _MISSING
         self._resolution_cache: Optional[Dict[str, Resolution]] = None
         #: 层内容版本号：任何会改变 resolve() 结果的改动都 +1。
         #: 供界面缓存（如词典全量表）判断要不要重建，避免每次打开子页全量重拼。
@@ -201,6 +243,111 @@ class DictStore:
         if hit:
             self._invalidate()
         return hit
+
+    # ---------- 自动补译 ----------
+
+    @staticmethod
+    def _auto_row(values) -> dict | None:
+        if not isinstance(values, (list, tuple)) or len(values) != 5:
+            return None
+        kind, effect, parameter, en, zh = values
+        if kind not in ("param", "checkbox", "enum") or not all(
+                isinstance(value, str) for value in (effect, parameter, en, zh)):
+            return None
+        texts = tuple(value.strip() for value in (effect, parameter, en, zh))
+        if (not all(texts) or any(len(text) > 256 or any(c in text for c in "\x00\x1f\r\n|")
+                                  for text in texts) or len(texts[3]) > 120):
+            return None
+        return dict(zip(("kind", "effect", "parameter", "en", "zh"), (kind, *texts)))
+
+    @staticmethod
+    def _auto_key(row: dict) -> str:
+        key = "\x1f".join((row["effect"], row["parameter"], row["en"]))
+        return key if row["kind"] == "enum" else "param\x1f" + key
+
+    def save_auto_batch(self, path: str, rows, origin: str) -> dict | None:
+        """Save unseen titles as one undoable batch, without changing higher layers."""
+        used = set(self._locked_auto_terms)
+        used.update(self._auto_key(row) for batch in self._auto_batches for row in batch["rows"])
+        current = self.resolve()
+        accepted = []
+        for values in rows:
+            row = self._auto_row(values)
+            if row is None or row["en"] == row["zh"]:
+                continue
+            prior = current.get(row["en"])
+            if prior and prior.zh and prior.layer != "auto":
+                continue
+            key = self._auto_key(row)
+            if key not in used:
+                accepted.append(row)
+                used.add(key)
+        if not accepted:
+            return None
+        batch = {"id": uuid.uuid4().hex, "origin": str(origin)[:120],
+                 "created": time.time(), "rows": accepted}
+        batches = [*self._auto_batches, batch]
+        self._save_dictionary(path, dict(self._payload(), auto_batches=batches))
+        self._auto_batches = batches
+        self._invalidate()
+        return self._auto_summary(batch)
+
+    def undo_auto_batch(self, path: str, batch_id: str) -> int:
+        batch = next((item for item in self._auto_batches if item["id"] == batch_id), None)
+        if batch is None:
+            return 0
+        batches = [item for item in self._auto_batches if item is not batch]
+        self._save_dictionary(path, dict(self._payload(), auto_batches=batches))
+        self._auto_batches = batches
+        self._invalidate()
+        return sum(self._auto_key(row) not in self._locked_auto_terms for row in batch["rows"])
+
+    def edit_auto_term(self, path: str, batch_id: str, kind: str, effect: str,
+                       parameter: str, en: str, zh: str) -> bool:
+        row = self._auto_row((kind, effect, parameter, en, zh))
+        batch = next((item for item in self._auto_batches if item["id"] == batch_id), None)
+        if row is None or batch is None:
+            return False
+        key = self._auto_key(row)
+        if not any(self._auto_key(original) == key for original in batch["rows"]):
+            return False
+        edited = dict(self._locked_auto_terms)
+        edited[key] = row["zh"]
+        self._save_dictionary(path, dict(self._payload(), locked_auto_terms=edited))
+        self._locked_auto_terms = edited
+        self._invalidate()
+        return True
+
+    def _auto_summary(self, batch: dict) -> dict:
+        rows = []
+        for row in batch["rows"]:
+            key = self._auto_key(row)
+            rows.append(dict(row, zh=self._locked_auto_terms.get(key, row["zh"]),
+                             locked=key in self._locked_auto_terms))
+        return dict(batch, count=len(rows), rows=rows)
+
+    def auto_history(self) -> list[dict]:
+        return [self._auto_summary(batch) for batch in reversed(self._auto_batches)]
+
+    def auto_popup_entries(self) -> dict:
+        entries = {self._auto_key(row): row["zh"] for batch in self._auto_batches
+                   for row in batch["rows"] if row["kind"] == "enum"}
+        entries.update({key: zh for key, zh in self._locked_auto_terms.items()
+                        if key.count("\x1f") == 2})
+        return entries
+
+    def auto_param_entries(self) -> dict:
+        current = self.resolve()
+        result = {}
+        for batch in self._auto_batches:
+            for row in batch["rows"]:
+                if row["kind"] != "enum":
+                    prior = current.get(row["en"])
+                    if prior is None or prior.layer == "auto":
+                        result[self._auto_key(row)] = row["zh"]
+        result.update({key: zh for key, zh in self._locked_auto_terms.items()
+                       if key.startswith("param\x1f")})
+        return result
 
     # ---------- 词典包 ----------
 
@@ -338,12 +485,16 @@ class DictStore:
 
     # ---------- 持久化 ----------
 
-    def save(self, path: str) -> None:
-        obj = {
-            "schema": "aeloc-store/1",
+    def _payload(self) -> dict:
+        return {
+            "schema": _STORE_SCHEMA,
             "builtin": self._layers["builtin"].copy(),
             "user": self._layers["user"].copy(),
             "user_locked": self._layers["user_locked"].copy(),
+            "include_packaged_effect_names": self.include_packaged_effect_names,
+            "auto_batches": self._auto_batches,
+            "locked_auto_terms": self._locked_auto_terms,
+            "scoped_popup_overrides": self.scoped_popup_overrides,
             "packs": [
                 {
                     "id": p.pack_id, "name": p.name, "version": p.version,
@@ -355,21 +506,143 @@ class DictStore:
                 for p in self.packs
             ],
         }
-        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, default=_PackEntry.as_json)
-        os.replace(tmp, path)
+
+    def snapshot(self) -> dict:
+        """Return a JSON-compatible copy of every dictionary layer."""
+        return json.loads(json.dumps(self._payload(), default=_PackEntry.as_json))
+
+    @staticmethod
+    def _save_payload(path: str | Path, obj: dict) -> None:
+        folder = os.path.dirname(os.path.abspath(path))
+        os.makedirs(folder, exist_ok=True)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder,
+                                               prefix="store-", delete=False) as stream:
+                tmp = stream.name
+                json.dump(obj, stream, ensure_ascii=False, default=_PackEntry.as_json)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, path)
+            tmp = None
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
+    def clear_undo_available(self, legacy_path: Path) -> bool:
+        return legacy_path.is_file() if self._clear_undo is _MISSING else self._clear_undo is not None
+
+    def clear_undo_snapshot(self, legacy_path: Path) -> dict:
+        undo = self._clear_undo
+        if undo is _MISSING:
+            undo = json.loads(legacy_path.read_text(encoding="utf-8"))
+        if not _complete_legacy_store(undo):
+            raise ValueError("备份格式不正确")
+        return deepcopy(undo)
+
+    @classmethod
+    def _write_legacy_projection(cls, path: Path, obj: dict, revision: str) -> bool:
+        try:
+            cls._save_payload(path, dict(obj, **{_PROJECTION_REVISION: revision}))
+        except OSError as exc:
+            _LOG.warning("Could not synchronize the legacy dictionary copy: %s", exc)
+            return False
+        return True
+
+    def _save_dictionary(self, path: str, obj: dict, *, clear_undo=_MISSING) -> bool:
+        path = Path(path)
+        state = {
+            "schema": _STATE_SCHEMA,
+            "revision": uuid.uuid4().hex,
+            "legacy_before": _file_digest(_read_file(path)),
+            "dictionary": obj,
+        }
+        undo = self._clear_undo if clear_undo is _MISSING else clear_undo
+        if undo is not _MISSING:
+            state["clear_undo"] = undo
+
+        # The active dictionary and its undo record share one commit. The older
+        # app can rewrite its own copy without discarding the fields in this file.
+        self._save_payload(_state_path(path), state)
+        self._clear_undo = undo
+        return self._write_legacy_projection(path, obj, state["revision"])
+
+    def save(self, path: str, *, clear_undo=_MISSING) -> bool:
+        return self._save_dictionary(path, self._payload(), clear_undo=clear_undo)
 
     @classmethod
     def load(cls, path: str) -> "DictStore":
+        path = Path(path)
+        state_data = _read_file(_state_path(path))
+        if state_data is None:
+            legacy_data = _read_file(path)
+            if legacy_data is None:
+                return cls()
+            obj = json.loads(legacy_data)
+            store = cls.from_snapshot(obj)
+            if _EXTENDED_FIELDS.intersection(obj):
+                # Trial builds saved the added fields inline. Secure the only
+                # copy before an older app can rewrite this file.
+                store.save(path)
+            return store
+
+        state = json.loads(state_data)
+        if (not isinstance(state, dict) or state.get("schema") != _STATE_SCHEMA
+                or not isinstance(state.get("revision"), str) or "legacy_before" not in state
+                or not _complete_legacy_store(state.get("dictionary"))
+                or not _EXTENDED_FIELDS <= state["dictionary"].keys()):
+            raise ValueError("词典状态文件格式不正确")
+        obj = state["dictionary"]
+        store = cls.from_snapshot(obj)
+        try:
+            legacy_data = _read_file(path)
+            if legacy_data is None or _file_digest(legacy_data) == state["legacy_before"]:
+                # A failed or interrupted projection can be rebuilt from the commit.
+                cls._write_legacy_projection(path, obj, state["revision"])
+            elif _complete_legacy_store(legacy := json.loads(legacy_data)):
+                revision = legacy.get(_PROJECTION_REVISION)
+                if revision is None:
+                    # Released older builds only write these four fields and
+                    # do not carry forward the current version's revision.
+                    store = cls.from_snapshot(dict(obj, **{field: legacy[field] for field in _LEGACY_FIELDS}))
+                elif revision != state["revision"]:
+                    cls._write_legacy_projection(path, obj, state["revision"])
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            _LOG.warning("Could not read the legacy dictionary copy: %s", exc)
+
+        store._clear_undo = state.get("clear_undo", _MISSING)
+        return store
+
+    @classmethod
+    def from_snapshot(cls, obj: dict) -> "DictStore":
         st = cls()
-        if not os.path.exists(path):
-            return st
-        with open(path, "r", encoding="utf-8") as f:
-            obj = json.load(f)
         for layer in st._layers:
             st._layers[layer] = obj.get(layer) or {}
+        st.include_packaged_effect_names = obj.get("include_packaged_effect_names") is not False
+        popup = obj.get("scoped_popup_overrides")
+        if isinstance(popup, dict):
+            st.scoped_popup_overrides = {key: value for key, value in popup.items()
+                                         if isinstance(key, str) and isinstance(value, str)}
+        locked = obj.get("locked_auto_terms")
+        if isinstance(locked, dict):
+            for key, zh in locked.items():
+                parts = key.split("\x1f")
+                kind = "enum" if len(parts) == 3 else "param"
+                fields = parts if kind == "enum" else parts[1:] if parts[0] == "param" else []
+                if st._auto_row([kind, *fields, zh]) is not None:
+                    st._locked_auto_terms[key] = zh
+        for batch in obj.get("auto_batches") or []:
+            if not isinstance(batch, dict) or not isinstance(batch.get("id"), str):
+                continue
+            rows = [st._auto_row([row.get(k) for k in ("kind", "effect", "parameter", "en", "zh")])
+                    for row in batch.get("rows") or [] if isinstance(row, dict)]
+            rows = [row for row in rows if row is not None]
+            if rows:
+                st._auto_batches.append({"id": batch["id"], "origin": str(batch.get("origin", ""))[:120],
+                                         "created": batch.get("created", 0), "rows": rows})
         for p in obj.get("packs") or []:
             st._pack_entries[p["id"]] = _compact_pack(p.get("data") or {})
             st.packs.append(

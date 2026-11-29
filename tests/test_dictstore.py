@@ -236,6 +236,73 @@ class TestDictStore(unittest.TestCase):
             saved = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(saved["packs"][0]["data"], entries)
 
+    def test_trial_upgrade_keeps_added_fields_after_legacy_store_is_rewritten(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "store.json")
+            popup_key = "Effect\x1fMode\x1fUnion"
+            param_key = "param\x1fEffect\x1fRadius\x1fSize"
+            trial = dict(DictStore().snapshot(),
+                         user={"Existing": "原词条", "Removed": "待删词条"},
+                         include_packaged_effect_names=False,
+                         scoped_popup_overrides={popup_key: "合并"},
+                         locked_auto_terms={param_key: "锁定尺寸"},
+                         auto_batches=[{"id": "first", "origin": "当前合成", "created": 10, "rows": [
+                             {"kind": "param", "effect": "Effect", "parameter": "Radius", "en": "Size", "zh": "尺寸"},
+                         ]}])
+            path.write_text(json.dumps(trial), encoding="utf-8")
+            loaded = DictStore.load(path)
+            self.assertEqual(loaded.snapshot(), trial)
+
+            # v1.0.38 regenerates these fields when saving a dictionary edit.
+            legacy = {field: trial[field] for field in ("schema", "builtin", "user", "user_locked", "packs")}
+            legacy["user"] = {"Existing": "修改词条"}
+            legacy["user_locked"] = {"Added": "新词条"}
+            path.write_text(json.dumps(legacy), encoding="utf-8")
+            reloaded = DictStore.load(path)
+            self.assertEqual(reloaded.lookup("Existing").zh, "修改词条")
+            self.assertIsNone(reloaded.lookup("Removed"))
+            self.assertTrue(reloaded.lookup("Added").locked)
+            self.assertFalse(reloaded.include_packaged_effect_names)
+            self.assertEqual(reloaded.scoped_popup_overrides, {popup_key: "合并"})
+            self.assertEqual(reloaded.auto_param_entries(), {param_key: "锁定尺寸"})
+            self.assertEqual(reloaded.auto_history()[0]["id"], "first")
+            self.assertTrue(reloaded.auto_history()[0]["rows"][0]["locked"])
+
+            reloaded.save(path)
+            self.assertEqual(DictStore.load(path).snapshot(), reloaded.snapshot())
+
+    def test_incomplete_legacy_copy_keeps_committed_layers_and_can_be_rebuilt(self):
+        st = DictStore()
+        st.upsert_user("Before", "旧词条")
+        st.scoped_popup_overrides = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "store.json")
+            st.save(path)
+            previous = path.read_bytes()
+            st.upsert_user("After", "新词条")
+            replace = os.replace
+
+            def fail_legacy_write(source, dest):
+                if Path(dest) == path:
+                    raise OSError("simulated legacy file in use")
+                replace(source, dest)
+
+            with self.assertLogs("core.dictstore", level="WARNING"), patch(
+                    "core.dictstore.os.replace", side_effect=fail_legacy_write):
+                self.assertFalse(st.save(path))
+            self.assertEqual(path.read_bytes(), previous)
+
+            reloaded = DictStore.load(path)
+            self.assertEqual(reloaded.lookup("After").zh, "新词条")
+            self.assertEqual(json.loads(path.read_bytes())["user"]["After"], "新词条")
+
+            path.write_text('{"schema": "aeloc-store/1", "user": {}}', encoding="utf-8")
+            self.assertEqual(DictStore.load(path).lookup("After").zh, "新词条")
+
+            path.write_text('{"incomplete":', encoding="utf-8")
+            with self.assertLogs("core.dictstore", level="WARNING"):
+                self.assertEqual(DictStore.load(path).lookup("After").zh, "新词条")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

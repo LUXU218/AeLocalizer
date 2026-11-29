@@ -59,6 +59,7 @@ class EngineSessionState:
     sent_language_command: LanguageCommand | None = None
     reopened_background: dict | None = None
     effect_receipt: tuple | None = None
+    effect_unsupported: tuple | None = None
     operation: EngineOperation = EngineOperation.IDLE
     stop_result: bool | None = None
 
@@ -99,10 +100,14 @@ class EngineSessionState:
         self.effect_request = bool(enabled)
         self.effect_generation += 1
         self.effect_receipt = None
+        self.effect_unsupported = None
         return self.effect_generation
 
     def request_language(self, enabled, now):
         self.language_request = bool(enabled)
+        self.refresh_language(now)
+
+    def refresh_language(self, now):
         self.language_generation = max(now, self.language_generation + 1)
 
     def resume_background(self, session):
@@ -124,6 +129,8 @@ class EngineSessionState:
         if not running:
             return "waiting-engine" if enabled else "idle"
         if confirmed and host is not None:
+            if enabled and self.effect_unsupported == (self.effect_generation, host):
+                return "unsupported"
             if self.effect_receipt == (self.effect_generation, host, enabled):
                 return "ready" if enabled else "paused"
         if not enabled and self.effect_request is None:

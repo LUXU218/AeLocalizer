@@ -58,6 +58,13 @@ class BackgroundSessionPolicyTests(unittest.TestCase):
         self.assertTrue(self.session.remember_background_on_startup())
         self.assertEqual(settings.load(self.root), {"background_on_ae_startup": True})
 
+    def test_automatic_language_startup_can_retain_controller_for_workspace_features(self):
+        with patch.object(engine, "background_on_ae_startup", return_value=True):
+            self.assertIs(self.session.automatic_close(supports_effects_background=True, keep_workspace=True),
+                          AutomaticClose.KEEP_BACKGROUND)
+        self.controller.background_operations_busy.assert_called_once_with()
+        self.controller.shutdown.assert_not_called()
+
     def test_automatic_close_abandons_wait_when_background_setting_is_cleared(self):
         with patch.object(engine, "background_on_ae_startup", return_value=False):
             self.assertIs(self.session.automatic_close(supports_effects_background=True), AutomaticClose.KEEP_OPEN)

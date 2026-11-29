@@ -9,8 +9,11 @@
 """
 from __future__ import annotations
 
+import os
 import struct
+import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from tests.fake_ae import FLT_BASE, HEAP_BASE, PARADE_ADDR, FakeAE
@@ -34,9 +37,7 @@ class EffectNameTableTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="aeloc_effname_")
         self.fake = FakeAE(self.tmp, with_params=True)
         self.p = self.fake.process(write=True)
-        for table in (liveparams._EFFECT_OBJ_MEMO, liveparams._EFFECT_SCAN_AT,
-                      liveparams._EFFECT_DIAG, liveparams._EFFECT_REGIONS_MEMO,
-                      liveparams._NEEDLE_CURSOR, liveparams._PARADES_MEMO,
+        for table in (liveparams._EFFECT_DIAG, liveparams._PARADES_MEMO,
                       liveparams._PARADES_AT, liveparams._ROOTS_MEMO,
                       liveparams._ROOTS_AT):
             table.clear()
@@ -125,9 +126,9 @@ class EffectNameTableTest(unittest.TestCase):
         self.p.write_buffer(address, data)
         return True
 
-    def _table(self, translations):
+    def _table(self, translations, **options):
         nt = liveparams.EffectNameTable(self.p, translations,
-                                        profile=self.fake.profile)
+                                        profile=self.fake.profile, **options)
         # 假模块文件只有 4KB，_in_flt 的区间要手工放大到 FLT 映射大小
         nt._flt_code = [(FLT_BASE, FLT_BASE + 0x10000)]
         patcher = mock.patch.object(liveparams.EffectNameTable, "_write",
@@ -140,6 +141,20 @@ class EffectNameTableTest(unittest.TestCase):
         base, region = self.p._region(obj, 48)
         off = obj - base
         return bytes(region[off:off + 48])
+
+    def _host(self):
+        return self.p.pid, self.p.creation_time, os.path.normcase(self.p.image)
+
+    def _restore_saved_titles(self, hosts, **options):
+        from app import backend
+        from core import proc
+
+        receiver = SimpleNamespace(_live_watch_log=mock.Mock(), _live_win32_redraw=mock.Mock())
+        with mock.patch.object(backend, "DATA_ROOT", self.tmp), \
+                mock.patch.object(proc, "process_alive", return_value=True), \
+                mock.patch.object(proc, "Process", return_value=self.p), \
+                mock.patch.object(liveparams, "profile_of", return_value=self.fake.profile):
+            return backend.AppBackend._restore_stopped_effect_names(receiver, hosts, **options)
 
     # ---- 用例 -----------------------------------------------------
     def test_heap_display_accepts_full_reported_capacity(self):
@@ -201,25 +216,21 @@ class EffectNameTableTest(unittest.TestCase):
         self.assertEqual(self._field(obj), before)
         self.assertEqual(nt.read_display(obj), "辉光")
 
-    def test_remembered_instance_needs_no_rescan(self):
+    def test_apply_refreshes_live_instance_after_ae_overwrites_its_name(self):
         obj = self._put_instance(0, "S_Glow")
         nt = self._table({"S_Glow": "辉光"})
         nt.apply(["S_Glow"])
         self.assertEqual(nt.read_display(obj), "辉光")
-        # 把显示名改回英文（模拟 AE 自己重写），并禁止全量重扫
         self._put_display(obj, "S_Glow")
-        liveparams._EFFECT_SCAN_AT[nt._key] = liveparams.time.monotonic()
-        with mock.patch.object(nt, "scan", side_effect=AssertionError("不该重扫")):
-            res = nt.apply(["S_Glow"])
+        res = nt.apply(["S_Glow"])
         self.assertEqual(res["written"], 1, res)
         self.assertEqual(nt.read_display(obj), "辉光")
 
-    def test_new_instance_found_on_rescan(self):
+    def test_apply_finds_a_new_parade_root(self):
         self._put_instance(0, "S_Glow")
         nt = self._table({"S_Glow": "辉光", "CC Snowfall": "下雪"})
         nt.apply(["S_Glow"])
         obj2 = self._put_instance(1, "CC Snowfall")
-        liveparams._EFFECT_SCAN_AT.pop(nt._key, None)
         res = nt.apply(["S_Glow", "CC Snowfall"])
         self.assertEqual(res["written"], 1, res)
         self.assertEqual(nt.read_display(obj2), "下雪")
@@ -284,6 +295,180 @@ class EffectNameTableTest(unittest.TestCase):
         nt.restore(res["records"])
         self.assertEqual(nt.read_display(obj), "S_Glow")
 
+    def test_saved_title_restores_after_two_toggles_with_a_dictionary_edit(self):
+        obj = self._put_instance(0, "S_Glow 2")
+        other_record = {"stream": 42, "orig": "ab"}
+        for translation in ("旧辉光", "新辉光"):
+            table = self._table({"S_Glow": translation})
+            records = table.apply(["S_Glow"])["records"]
+            self.assertEqual(table.read_display(obj), translation + " 2")
+            liveparams.save_session(self.tmp, self.p.pid, [other_record] + records, host=self._host())
+            self.assertTrue(self._restore_saved_titles({self._host()})[0])
+            self.assertEqual(table.read_display(obj), "S_Glow 2")
+            self.assertEqual(liveparams.load_session(self.tmp)["records"], [other_record])
+
+    def test_saved_title_keeps_the_original_when_rewritten_while_enabled(self):
+        obj = self._put_instance(0, "S_Glow")
+        old = self._table({"S_Glow": "旧辉光"})
+        latest = self._table({"S_Glow": "新辉光"}, reverse_aliases=[("S_Glow", "旧辉光")])
+        for table in (old, latest):
+            records = table.apply()["records"]
+            self.assertEqual(len(records), 1)
+            liveparams.save_session(self.tmp, self.p.pid, records, host=self._host())
+        entry, = liveparams.load_session(self.tmp)["records"]
+        self.assertEqual((entry["original"], entry["zh"]), ("S_Glow", "新辉光"))
+        self.assertTrue(self._restore_saved_titles({self._host()})[0])
+        self.assertEqual(latest.read_display(obj), "S_Glow")
+
+    def test_retired_titles_cover_manual_changes_and_removed_instances(self):
+        changed = self._put_instance(0, "S_Glow")
+        removed = self._put_instance(1, "S_Glow")
+        table = self._table({"S_Glow": "辉光"})
+        records = table.apply()["records"]
+        liveparams.save_session(self.tmp, self.p.pid, records, host=self._host())
+        self.assertTrue(table.write_display(changed, "手工命名", expect="辉光"))
+        vector_end = PARADE_ADDR - HEAP_BASE + self.fake.profile.group_vector + 8
+        struct.pack_into("<Q", self.fake.heap, vector_end, HEAP_BASE + 0x360000 + 8)
+        self.p.write_buffer(removed, struct.pack("<Q", 0))
+        self.assertTrue(self._restore_saved_titles({self._host()})[0])
+        self.assertEqual(table.read_display(changed), "手工命名")
+        self.assertEqual(table.read_display(removed), "辉光")
+        self.assertEqual(liveparams.load_session(self.tmp)["records"], [])
+
+    def _move_to_unseen_parade(self, obj, *, has_backlink):
+        first_vector = HEAP_BASE + 0x360000
+        self.p.write_buffer(PARADE_ADDR + self.fake.profile.group_vector + 8,
+                            struct.pack("<Q", first_vector + 8))
+        new_parade = PARADE_ADDR + 0x1000
+        new_vector = first_vector + 0x1000
+        self.p.write_buffer(new_parade + self.fake.profile.group_vector,
+                            struct.pack("<QQ", new_vector, new_vector + 8))
+        self.p.write_buffer(new_vector, struct.pack("<Q", obj))
+        self.p.write_buffer(obj + 32, struct.pack("<Q", new_parade if has_backlink else obj + 0x100))
+        return new_parade
+
+    def test_restores_a_live_title_on_a_parade_missing_from_initial_discovery(self):
+        first = self._put_instance(0, "S_Glow")
+        second = self._put_instance(1, "S_Glow 2")
+        table = self._table({"S_Glow": "辉光"})
+        records = table.apply()["records"]
+        self._move_to_unseen_parade(second, has_backlink=True)
+        liveparams.save_session(self.tmp, self.p.pid, records, host=self._host())
+
+        self.assertTrue(self._restore_saved_titles({self._host()})[0])
+        self.assertEqual([table.read_display(obj) for obj in (first, second)], ["S_Glow", "S_Glow 2"])
+        self.assertFalse(liveparams.load_session(self.tmp)["records"])
+
+    def test_missing_parade_without_backlink_keeps_still_live_title_pending(self):
+        first = self._put_instance(0, "S_Glow")
+        second = self._put_instance(1, "S_Glow 2")
+        table = self._table({"S_Glow": "辉光"})
+        records = table.apply()["records"]
+        new_parade = self._move_to_unseen_parade(second, has_backlink=False)
+        liveparams.save_session(self.tmp, self.p.pid, records, host=self._host())
+
+        self.assertFalse(self._restore_saved_titles({self._host()})[0])
+        self.assertEqual(table.read_display(first), "S_Glow")
+        self.assertEqual(table.read_display(second), "辉光 2")
+        self.assertEqual(liveparams.load_session(self.tmp)["records"], records[1:])
+
+        table._lp.remember_parades((new_parade,))
+        # The fake DLL file is smaller than the mapped module containing the vtable.
+        with mock.patch.object(liveparams.LiveParams, "_in_code", side_effect=lambda vt: vt == table.root_vt):
+            self.assertTrue(self._restore_saved_titles({self._host()})[0])
+        self.assertEqual(table.read_display(second), "S_Glow 2")
+        self.assertFalse(liveparams.load_session(self.tmp)["records"])
+
+    def test_cancelled_restore_keeps_pending_records_for_retry(self):
+        objects = [self._put_instance(index, "S_Glow") for index in range(2)]
+        table = self._table({"S_Glow": "辉光"})
+        records = table.apply()["records"]
+        liveparams.save_session(self.tmp, self.p.pid, records, host=self._host())
+        cancel = mock.Mock(side_effect=[False, False, True])
+        self.assertEqual(self._restore_saved_titles({self._host()}, cancel=cancel), (False, ""))
+        self.assertEqual([table.read_display(obj) for obj in objects], ["S_Glow", "辉光"])
+        self.assertEqual(liveparams.load_session(self.tmp)["records"], records[1:])
+        self.assertTrue(self._restore_saved_titles({self._host()})[0])
+        self.assertEqual([table.read_display(obj) for obj in objects], ["S_Glow", "S_Glow"])
+
+    def test_failed_restore_keeps_the_saved_title_for_retry(self):
+        obj = self._put_instance(0, "S_Glow")
+        table = self._table({"S_Glow": "辉光"})
+        records = table.apply()["records"]
+        liveparams.save_session(self.tmp, self.p.pid, records, host=self._host())
+        with mock.patch.object(liveparams.EffectNameTable, "_write", return_value=False):
+            self.assertFalse(self._restore_saved_titles({self._host()})[0])
+        self.assertEqual(table.read_display(obj), "辉光")
+        self.assertEqual(liveparams.load_session(self.tmp)["records"], records)
+        self.assertTrue(self._restore_saved_titles({self._host()})[0])
+        self.assertEqual(table.read_display(obj), "S_Glow")
+
+    def test_live_title_read_faults_keep_the_saved_record_for_retry(self):
+        obj = self._put_instance(0, "S_Glow")
+        self._put_instance(1, "Sharpen")
+        table = self._table({"S_Glow": "辉光"})
+        records = table.apply()["records"]
+        liveparams.save_session(self.tmp, self.p.pid, records, host=self._host())
+        real_read = self.p.read
+        for address, fail_on_call in ((obj, 1), (obj, 2), (obj + self.fake.profile.display_cache, 1)):
+            with self.subTest(address=address, fail_on_call=fail_on_call):
+                reads = 0
+
+                def read_with_fault(at, size):
+                    nonlocal reads
+                    if at == address:
+                        reads += 1
+                        if reads == fail_on_call:
+                            raise OSError("temporary AE read failure")
+                    return real_read(at, size)
+
+                with mock.patch.object(self.p, "read", side_effect=read_with_fault):
+                    self.assertFalse(self._restore_saved_titles({self._host()})[0])
+                self.assertEqual(table.read_display(obj), "辉光")
+                self.assertEqual(liveparams.load_session(self.tmp)["records"], records)
+        self.assertTrue(self._restore_saved_titles({self._host()})[0])
+        self.assertEqual(table.read_display(obj), "S_Glow")
+
+    def test_a_title_emptied_by_ae_retires_the_saved_record(self):
+        obj = self._put_instance(0, "S_Glow")
+        table = self._table({"S_Glow": "辉光"})
+        records = table.apply()["records"]
+        liveparams.save_session(self.tmp, self.p.pid, records, host=self._host())
+        self._put_display(obj, "")
+        self.assertTrue(self._restore_saved_titles({self._host()})[0])
+        self.assertEqual(table.read_display(obj), "")
+        self.assertEqual(liveparams.load_session(self.tmp)["records"], [])
+
+    def test_old_ledger_is_adopted_without_a_hook_for_the_same_live_ae(self):
+        obj = self._put_instance(0, "S_Glow")
+        table = self._table({"S_Glow": "辉光"})
+        table.apply()
+        records = [{"obj": obj, "english": "S_Glow", "zh": "辉光"}]
+        liveparams.save_session(self.tmp, self.p.pid, records)
+        other_host = self.p.pid + 1, self.p.creation_time, self.p.image
+        self.assertTrue(self._restore_saved_titles({other_host})[0])
+        self.assertEqual(table.read_display(obj), "辉光")
+        self.assertEqual(liveparams.load_session(self.tmp)["records"], records)
+        self.assertTrue(self._restore_saved_titles(set())[0])
+        self.assertEqual(table.read_display(obj), "S_Glow")
+        self.assertEqual(liveparams.load_session(self.tmp)["records"], [])
+
+    def test_pid_reuse_never_restores_old_titles_or_removes_unrelated_records(self):
+        obj = self._put_instance(0, "辉光")
+        table = self._table({})
+        other_record = {"stream": 42, "orig": "ab"}
+        records = [other_record, {"obj": obj, "english": "S_Glow", "zh": "辉光"}]
+        for tagged in (False, True):
+            with self.subTest(tagged=tagged):
+                liveparams.clear_session(self.tmp)
+                host = self._host()
+                liveparams.save_session(self.tmp, self.p.pid, records, host=host if tagged else None)
+                self.p.creation_time = liveparams._FILETIME_UNIX_EPOCH + (int(time.time()) + 10) * 10_000_000
+                self.assertTrue(self._restore_saved_titles({host, self._host()})[0])
+                self.assertEqual(table.read_display(obj), "辉光")
+                self.assertEqual(liveparams.load_session(self.tmp)["records"], [other_record])
+                self.p.creation_time = host[1]
+
     def test_revert_restores_engine_chinese(self):
         """工程文件带进来的中文标题（不是本会话写的）也要还原成英文。"""
         obj = self._put_instance(0, "辉光")      # 显示名一开始就是中文
@@ -301,6 +486,22 @@ class EffectNameTableTest(unittest.TestCase):
         self.assertEqual(res["restored"], 0, res)
         self.assertEqual(nt.read_display(obj), "S_Glow")
 
+    def test_revert_also_recognizes_the_previous_translation(self):
+        old = self._put_instance(0, "旧辉光")
+        new = self._put_instance(1, "新辉光")
+        nt = self._table({"S_Glow": "新辉光"}, reverse_aliases=[("S_Glow", "旧辉光")])
+        result = nt.revert()
+        self.assertEqual(result["restored"], 2, result)
+        self.assertEqual([nt.read_display(obj) for obj in (old, new)], ["S_Glow", "S_Glow"])
+
+    def test_revert_reports_a_known_title_that_could_not_be_written(self):
+        obj = self._put_instance(0, "辉光")
+        nt = self._table({"S_Glow": "辉光"})
+        with mock.patch.object(nt, "write_display", return_value=False):
+            result = nt.revert()
+        self.assertEqual(result["failed"], 1, result)
+        self.assertEqual(nt.read_display(obj), "辉光")
+
     def test_too_long_translation_is_not_written(self):
         obj = self._put_instance(0, "S_Glow")
         nt = self._table({"S_Glow": "辉" * 30})   # 内联缓存只有 7 字符
@@ -308,18 +509,18 @@ class EffectNameTableTest(unittest.TestCase):
         self.assertEqual(res["written"], 0, res)
         self.assertEqual(nt.read_display(obj), "S_Glow")
 
-    def test_dead_object_is_forgotten(self):
+    def test_freed_instance_is_skipped_by_apply_and_revert(self):
         obj = self._put_instance(0, "S_Glow")
         nt = self._table({"S_Glow": "辉光"})
-        nt.apply(["S_Glow"])
-        memo_before = len(liveparams._EFFECT_OBJ_MEMO[nt._key])
-        self.assertGreaterEqual(memo_before, 1)
+        self.assertEqual(nt.apply()["written"], 1)
         base, region = self.p._region(obj, 8)
         off = obj - base
-        region[off:off + 8] = struct.pack("<Q", 0)   # 虚表被清 → 对象已释放
-        nt.apply(["S_Glow"])
-        left = {obj for obj, _r in liveparams._EFFECT_OBJ_MEMO.get(nt._key, ())}
-        self.assertNotIn(obj, left)
+        region[off:off + 8] = struct.pack("<Q", 0)
+        display = obj + self.fake.profile.display_cache
+        old_cache = self.p.read(display, 32)
+        self.assertEqual(nt.apply()["written"], 0)
+        self.assertEqual(nt.revert()["restored"], 0)
+        self.assertEqual(self.p.read(display, 32), old_cache)
 
 
 if __name__ == "__main__":

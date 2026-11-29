@@ -13,11 +13,11 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, Optional
+from typing import Callable, Dict, Iterable, List, Mapping, Optional
 
 from .client import AIError, ChatClient
 from .gates import GateReport, gates_from_text, run_gates
-from .prompt import build_messages, PROMPT_VERSION
+from .prompt import build_messages, PROMPT_VERSION, TermContext
 from .providers import AIConfig
 
 #: 粗略单价（美元 / 1M tokens），仅用于预算提示，不追求精确
@@ -92,9 +92,13 @@ class Cache:
                 self._data = {}
 
     @staticmethod
-    def key(en: str, plugin: str, glossary_version: str, model: str) -> str:
+    def key(
+        en: str, plugin: str, glossary_version: str, model: str, *,
+        effect: str = "", context: Optional[TermContext] = None,
+    ) -> str:
         h = hashlib.sha256()
-        for part in (en, plugin, glossary_version, model, PROMPT_VERSION):
+        context_key = json.dumps(context or {}, ensure_ascii=False, sort_keys=True)
+        for part in (en, plugin, glossary_version, model, PROMPT_VERSION, effect, context_key):
             h.update(part.encode("utf-8"))
             h.update(b"\x00")
         return h.hexdigest()[:32]
@@ -162,8 +166,11 @@ class Translator:
     def _glossary_version(self) -> str:
         h = hashlib.sha256()
         for k in sorted(self.glossary):
+            term = self.glossary[k]
             h.update(k.encode("utf-8"))
-            h.update(str(self.glossary[k].get("zh", "")).encode("utf-8"))
+            h.update(b"\x00")
+            h.update(str(term.get("zh", "")).encode("utf-8"))
+            h.update(b"\x01" if term.get("strict") else b"\x00")
         return h.hexdigest()[:16]
 
     def translate(
@@ -172,6 +179,7 @@ class Translator:
         *,
         plugin: str = "",
         effect: str = "",
+        contexts: Optional[Mapping[str, TermContext]] = None,
         on_progress: Optional[Callable[[Progress], None]] = None,
     ) -> TranslateResult:
         names = [n for n in dict.fromkeys(names) if n]
@@ -181,25 +189,16 @@ class Translator:
         t0 = time.time()
 
         gver = self._glossary_version()
-        # ---- 先过缓存 ----
-        #
-        # 缓存命中后必须将译文带入结果，否则无网络请求时也会返回空草稿。
-        #   原逻辑：命中缓存只把计数 +1，把译文【丢掉】，
-        #   然后 if not pending: return result —— 返回的 result 里
-        #   reports 是空的，accepted_entries 也就是空的，
-        #   后端 done() 拿到 0 条草稿，界面显示「还没有草稿」。
-        #
-        #   用户真实处境：之前翻译过一批（已进 ai-cache.json），
-        #   但那些译文从没写进词典（草稿被丢弃/没点接受），
-        #   所以编辑器里仍显示「未翻译」；
-        #   再点翻译 -> 全部命中缓存 -> 一条都不给 -> 像「没得翻了」。
-        #
-        #   修复：命中缓存的条目也要走完六道闸门并进 reports，
-        #   草稿区就能照常拿到它们，点「全部接受」才真的写进词典。
+        contexts = contexts or {}
+        cache_keys = {
+            n: Cache.key(n, plugin, gver, self.config.model, effect=effect, context=contexts.get(n))
+            for n in names
+        }
+        # 缓存译文仍需校验并返回到草稿，保留无网络请求时的结果。
         pending: List[str] = []
         cached_items: List[dict] = []
         for n in names:
-            k = Cache.key(n, plugin, gver, self.config.model)
+            k = cache_keys[n]
             hit = self.cache.get(k)
             if hit is not None:
                 # ★ 2026-10-23：缓存里可能存着垃圾（实测 1064 条里 102 条是 "BC"，
@@ -249,12 +248,10 @@ class Translator:
                 on_progress(prog)
 
             messages = build_messages(
-                batch, plugin=plugin, effect=effect, glossary=self.glossary
+                batch, plugin=plugin, effect=effect, contexts=contexts, glossary=self.glossary
             )
 
-            # ★★ 2026-10-23 治本改造：条数校验 + 自动重试一次。
-            # 模型可能漏掉或合并条目，例如只返回 48 项。数量不符时重试一次，
-            # 仍然缺失的条目记入 errors，保持缺词可追踪。
+            # 重复或改写原文也会造成缺词。识别后重试一次并报告剩余缺项。
             report = None
             for attempt in range(2):
                 try:
@@ -276,11 +273,11 @@ class Translator:
                     )
 
                 report = gates_from_text(
-                    res.text, world=self.world, glossary=self.glossary)
+                    res.text, world=self.world, glossary=self.glossary, expected=batch)
                 if report.total == len(batch):
                     break
                 if attempt == 0:
-                    prog.message = ("第 %d/%d 批只返回 %d/%d 条，重试一次"
+                    prog.message = ("第 %d/%d 批只匹配 %d/%d 条原文，重试一次"
                                     % (bi, len(batches), report.total, len(batch)))
                     if on_progress:
                         on_progress(prog)
@@ -289,7 +286,7 @@ class Translator:
                 continue
             if report.total != len(batch):
                 result.errors.append(
-                    "第 %d 批只返回 %d/%d 条（已重试）" % (
+                    "第 %d 批只匹配 %d/%d 条原文（可能有漏项、重复项或原文被改写，已重试）" % (
                         bi, report.total, len(batch)))
             result.reports.append(report)
 
@@ -301,8 +298,7 @@ class Translator:
 
             # 通过闸门的写缓存
             for e in report.accepted:
-                k = Cache.key(e.en, plugin, gver, self.config.model)
-                self.cache.put(k, e.zh)
+                self.cache.put(cache_keys[e.en], e.zh)
 
             if on_progress:
                 on_progress(prog)

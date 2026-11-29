@@ -28,10 +28,11 @@ from app.groupmodel import GroupListModel
 from app.namemodel import NameListModel
 
 from core.ai.client import ChatClient
+from core.ai.gates import check_blacklist
 from core.ai.pipeline import Cache, Translator
+from core.ai.prompt import TermContext
 from core.ai.providers import AIConfig, PRESETS, mask_key
-from core import attrib, engine
-from core import guardruntime, paramledger
+from core import engine, enginedict, guardruntime
 from core.dictpack import PackError
 from core.dictstore import DictStore
 from core.encoder import WORLD_ANSI, describe
@@ -42,6 +43,8 @@ from core.inventory import (
 )
 from core.pipl import find_ae_installs
 from core.workflow import preflight
+from app.backend_parts.auto_translation import AutoTranslationMixin
+from app.backend_parts.dictionary_tools import DictionaryToolsMixin
 from app.backend_parts.worker import Worker
 from app.backend_parts.panel_ui import PanelController
 from app.backend_parts.settings_ui import SettingsUiMixin
@@ -161,12 +164,11 @@ def _collect_merged_layers(dirpath: str):
 
 
 def _parse_batch_lines(text: str, known_ens=None):
-    """解析批量写入的多行文本（各写入入口共用）。
+    """解析双栏批量写入的译文列。
 
-    返回 (pairs, ordered_zh, name_list, unknown)：
+    返回 (pairs, ordered_zh, unknown)：
       · pairs      [(en, zh)]      自带英文名的行，见下面三种写法
       · ordered_zh [str]           纯中文行（按出现顺序写进勾选的效果名）
-      · name_list  [str]           纯英文行 —— 不当译文，按名单勾选对应行
       · unknown    int             解析失败的行数
 
     pairs 认三种写法（★ 从 QQ/微信中转时 TAB 常被换成空格，所以
@@ -179,7 +181,6 @@ def _parse_batch_lines(text: str, known_ens=None):
     known_set = set(known)
     pairs: List[tuple] = []
     ordered_zh: List[str] = []
-    name_list: List[str] = []
     unknown = 0
     for raw in (text or "").splitlines():
         line = raw.strip()
@@ -193,8 +194,7 @@ def _parse_batch_lines(text: str, known_ens=None):
                 unknown += 1
             continue
         if not _CJK_RE.search(line):
-            # 没有中文、没有 TAB -> 英文名单行
-            name_list.append(line)
+            unknown += 1
             continue
 
         # 有中文的行：先试显式分隔符，再试「已知英文名 + 空格 + 中文」
@@ -220,7 +220,7 @@ def _parse_batch_lines(text: str, known_ens=None):
                         break
         if not placed:
             ordered_zh.append(line)
-    return pairs, ordered_zh, name_list, unknown
+    return pairs, ordered_zh, unknown
 
 
 def _pick_saved_version(installs) -> tuple:
@@ -253,10 +253,6 @@ def _pick_saved_version(installs) -> tuple:
     return installs[0][0], installs[0][1]
 
 #: 归属索引缓存（每个 AE 版本一份）
-def _attrib_cache(ae_version: str) -> str:
-    return attrib.cache_path(DATA_ROOT, ae_version)
-
-
 def _adaptation_warning(version, result):
     issues = []
     if reason := result.get("parameter_draw_error"):
@@ -266,7 +262,7 @@ def _adaptation_warning(version, result):
     return f"AE {version} " + "；".join(issues) if issues else ""
 
 
-class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
+class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, SettingsUiMixin, QObject):
     """QML 的唯一入口对象。"""
 
     #: 后台 Python 线程不能直接创建/连接 QThread；统一排队回 owner 线程。
@@ -278,6 +274,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
     #: 请求 QML 弹出效果名表文件选择框
     effectsPickRequested = Signal()
     inventoryChanged = Signal()
+    selectionChanged = Signal()
     versionsChanged = Signal()
     stateChanged = Signal()
     engineSessionChanged = Signal()
@@ -296,22 +293,15 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         self._panelLocalization = PanelController(self, os.path.join(DATA_ROOT, "panels"))
         self._inv: Optional[Inventory] = None
         self._store = DictStore.load(os.path.join(DATA_ROOT, "store.json"))
-        self._paramBaseline = paramledger.ParamBaseline(DATA_ROOT)
         self._busy = False
         self._busyText = ""
         self._engineAutoTried = False
         self._engineAutoTriedAt = 0.0
-        self._engineRestoreQuiet = False
         self._engineStopQuiet = False
-        self._paramCatchupBusy = False
-        self._paramCatchupAt = 0.0
-        self._paramRestoreBusy = False
-        self._paramIntentGen = 0
         #: AE 启动任务是否在跑（后台线程，防止重复点「启动 AE」）
         self._aeLaunching = False
-        #: AE 重启任务是否在跑（切换汉化后自动重启，防止并发关两个 AE）
-        self._aeRestarting = False
         self._workers: List[Worker] = []
+        self.inventoryChanged.connect(self.selectionChanged.emit)
         # ★ 背景 Python 线程发起的 _run 统一排队回 owner Qt 线程创建 Worker。
         self._runDispatch.connect(self._run_on_main, Qt.QueuedConnection)
 
@@ -332,14 +322,13 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         self._status = "就绪"
 
         # ---- 运行时引擎状态 ----
+        from core import settings as _settings
+
         self._engine = engine.EngineStatus()
         self._engineSession = EngineSessionState()
+        self._effectWritesSuspended = _settings.get(DATA_ROOT, self._ENGINE_INTENT_KEY) is False
         self._windowResizing = False
         self.stateChanged.connect(self.engineSessionChanged)
-        self._attrib: Dict[str, List[str]] = {}
-        self._attribLoaded = False
-        self._keepUnowned = True
-        self._engineDictInfo = ""
         self._engineDictReason = ""
         self._langPayloadSig = None
         # 运行 host 探测缓存：QML 绑定可能高频求值，避免反复枚举进程。
@@ -425,9 +414,6 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         # 启动时同步一次引擎状态（引擎/修复层/词典是否就绪）
         try:
             self._engine = engine.check(self._root, self._version)
-            if self._engine.engine_dict_entries:
-                self._engineDictInfo = "引擎词典已就绪：%d 条（按上次勾选生成）" % (
-                    self._engine.engine_dict_entries)
         except Exception:
             pass
 
@@ -439,25 +425,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             QTimer.singleShot(2500, lambda: self._auto_adapt_async(
                 self._running_ae_version()))
 
-        # ★ 效果名通道常驻换名（2026-11-01 起，2026-11-06 改成「只改显示名缓存」）：
-        #   开关状态持久（存选区文件），而内存里的效果标题是一次性的 —— AE
-        #   新建一个实例、重建一个效果控件，标题都是英文原名。参数名/下拉值有
-        #   守护常驻补写，效果名在这里补上对等的一环：**每一拍**把当前内存里
-        #   的实例标题换成中文。不用会话记账：注册表不写了之后，新实例出生
-        #   就是英文，一次性记账会让之后新加的每个效果永远停在英文名上。
-        #   ★ 沙盒（环境变量 / DATA_ROOT 被测试换掉）绝不启动，见 TestLiveWatch。
-        self._liveAutoNoisy: set = set()     # 已为该会话报过一次错的错
-        self._liveAutoInflight = False       # 自动换名在飞(防止 tick 重叠)
-        self._liveRevertBusy = False         # 关通道自愈扫在飞
-        self._liveRevertAt = 0.0             # 上一次关通道自愈时刻(2 秒节流)
-        self._liveSeen: dict = {}            # AE 会话首见时刻(稳定窗用)
-        # ★ 2026-11-09 开关竞态修复：效果名通道的唯一意图/代号 + 串行锁。
-        #   旧实现每个 400ms 看护拍都在 OFF 分支新建一个 _live_hook_stop 线程，
-        #   旧线程可能在新一轮 ON 之后才拿到 GIL/锁，把 PAUSED 又置回 true 并
-        #   写回英文；这就是「第一遍正常，反复开关两下后第二遍不汉化」的根因。
-        #   _effGen 每次点击 +1；所有 pause/resume/revert/apply 前后都必须用它
-        #   校验，晚到的旧操作一律放弃。_liveOpLock 把 frida 同步 RPC 串行化，
-        #   杜绝 pause 与 resume 并发。
+        # Serialize native title commands so an old toggle cannot overwrite a newer one.
         try:
             from core import settings as _settings
             _lv = _settings.get(DATA_ROOT, "language_intent", None)
@@ -467,10 +435,11 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             pass
         self._liveIntentLock = threading.Lock()
         self._liveOpLock = threading.RLock()
+        self._liveWriteLock = threading.Lock()
+        self._liveLegacyRestoredHost = None
         self._liveHookStopBusy = False       # 同一时刻只允许一个 OFF 收尾线程
         self._liveHookStopped = False        # 已完整停用（避免 OFF 期间每拍重跑）
         self._liveHookResumedGen = None      # 已按哪个意图代号 resume 成功
-        self._liveHookCatchupGen = None      # resume 后已排过哪一代补写
         self._liveFirstRefreshGen = None     # 首次 ON 已排过哪一代 Win32 无鼠标刷新
         self._liveHookSession = None         # (pid, creation_time, image) 当前 hook 所属 AE
         self._liveSessionEpoch = 0           # AE 会话变化即 +1，旧线程结果作废
@@ -479,15 +448,17 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         #   AttributeError。全部在 __init__ 显式初始化。
         self._liveHook = None                # 唯一 DisplayHook 实例
         self._liveShutdown = False           # 普通 App 关闭后禁止再建 effect hook
-        self._liveRealNamesCache = None      # (pid, ts, frozenset(注册表真实显示名))
-        self._liveRealNamesSig = None        # 已推给当前 JS 的 REAL 指纹
+        self._liveRegistryCache = None
+        self._liveRegistrySig = None
+        self._liveHookRevision = None
         self._liveHookAt = 0.0               # 1 秒节流
         self._liveHookTickBusy = False       # 看护拍挂钩线程在飞
         self._liveHookStatsAt = 0.0          # 统计 5 秒节流
-        self._liveNudgeAt = 0.0              # 轻推 0.6 秒节流
         self._liveHostProbe = None
         self._liveHostProbeAt = 0.0
         self._liveHostSnapshot = None
+        self._init_auto_translation(DATA_ROOT)
+        self._init_dictionary_tools(DATA_ROOT)
         self.background_session = BackgroundSession(self, DATA_ROOT)
         self._engineSession.resume_background(engine.background_language_session())
         self._liveAutoEnabled = self._live_auto_allowed()
@@ -572,17 +543,17 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
     def statusText(self):
         return self._status
 
-    @Property(int, notify=inventoryChanged)
+    @Property(int, notify=selectionChanged)
     def selectedCount(self):
         return len(self._inv.selected()) if self._inv else 0
 
-    @Property(int, notify=inventoryChanged)
+    @Property(int, notify=selectionChanged)
     def selectedFiles(self):
         return sum(g.file_count for g in self._inv.selected()) if self._inv else 0
 
     @Property(int, notify=stateChanged)
     def dictCount(self):
-        return len(self._store.resolve())
+        return len(self._store.resolve()) + len(self._store.auto_param_entries()) + len(self._store.auto_popup_entries())
 
     @Property(QObject, constant=True)
     def groupModel(self):
@@ -723,8 +694,17 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             self.toast.emit("warn", "配置不完整：" + problems[0])
             return
 
-        tr = Translator(cfg, cache=self._aiCache,
-                        glossary=self._terms_for_ai())
+        contexts: Dict[str, TermContext] = {en: {"kind": "effect"} for en in names}
+        for row in self._nameRows:
+            if row.en in contexts:
+                context = contexts[row.en]
+                context["plugin"] = row.suite
+                if row.slot:
+                    context["gbk_bytes"] = row.slot
+        glossary = self._terms_for_ai()
+        for en in names:
+            glossary.pop(en, None)
+        tr = Translator(cfg, cache=self._aiCache, glossary=glossary)
         self._translator = tr
         self._aiProgress = 0
         self._aiCost = 0.0
@@ -739,7 +719,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                 self._aiProgressText = "%d/%d · %s" % (p.done, p.total, p.message[:40])
                 self.aiProgressChanged.emit()
 
-            return tr.translate(names, on_progress=on_prog)
+            return tr.translate(names, contexts=contexts, on_progress=on_prog)
 
         def done(res):
             if res is None:
@@ -962,23 +942,6 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         return text
 
     @Slot(result=str)
-    def copySelectedNamePairs(self):
-        """把勾选的效果名复制成「英文<TAB>中文」两列（可整块贴进表格）。"""
-        ens = self._nameModel.selectedEnOrdered()
-        if not ens:
-            self.toast.emit("warn", "请先勾选要复制的效果名")
-            return ""
-        try:
-            zhmap = self._nameModel.zhMap()
-        except Exception:
-            zhmap = {}
-        lines = ["%s\t%s" % (en, zhmap.get(en, "")) for en in ens]
-        text = "\n".join(lines)
-        QGuiApplication.clipboard().setText(text)
-        self.toast.emit("info", "已复制 %d 条（英文+译文）到剪贴板" % len(ens))
-        return text
-
-    @Slot(result=str)
     def copySelectedTranslations(self):
         """把勾选行的中文译文复制到剪贴板（一行一个，顺序 = 列表显示顺序）。
 
@@ -1070,15 +1033,6 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         except Exception:
             return []
 
-    @Slot(int, int, bool)
-    def sweepNameRange(self, i0: int, i1: int, on: bool):
-        """列表拖选：把 [i0, i1] 的行统一勾上/取消（QML 按住左键拖动用）。"""
-        try:
-            if self._nameModel.setRangeByIndex(int(i0), int(i1), bool(on)):
-                self.nameSelectionChanged.emit()
-        except Exception:
-            pass
-
     @Slot(int, int)
     def sweepNameReplace(self, anchor: int, cur: int):
         """框选拖动专用：勾选恰好 = [anchor..cur]，替换式（2026-10-27）。
@@ -1101,9 +1055,8 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         「英文名 中文」连在一行）则按行内英文名写，行数可与左栏不同。
         """
         left = [l.strip() for l in (en_text or "").splitlines() if l.strip()]
-        pairs, ordered_zh, name_list, unknown = _parse_batch_lines(
+        pairs, ordered_zh, unknown = _parse_batch_lines(
             zh_text, known_ens=self._nameModel.allEn())
-        unknown += len(name_list)      # 右栏里的纯英文行没有意义
         targets: List[tuple] = list(pairs)
         skipped = 0
         for i, zh in enumerate(ordered_zh):
@@ -1131,84 +1084,12 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         self.toast.emit("info", msg)
         return msg
 
-    @Slot(str, result=str)
-    def batchWriteNames(self, text: str):
-        """单框批量写入（保留：复制中英整块粘回 / 纯英文名单转勾选）。
-
-        支持三种行格式（可混用）：
-          · 英文<TAB>中文 —— 按英文名写入（不需要勾选）；
-          · 纯中文行 —— 按列表从上到下的顺序，依次写进当前勾选的效果名；
-          · 纯英文行 —— 不当译文（会把英文写进中文），转成【按名单勾选】。
-        ★ 执行顺序：名单先勾选，纯中文行再按【勾选后的顺序】映射。
-        """
-        pairs, ordered_zh, name_list, unknown = _parse_batch_lines(
-            text, known_ens=self._nameModel.allEn())
-
-        # ① 名单勾选（先勾，纯中文行才能按新勾选顺序映射）
-        names_matched = 0
-        sel_msg = ""
-        if name_list:
-            matched, missing = self._nameModel.selectByEnList(name_list)
-            self.nameSelectionChanged.emit()
-            names_matched = matched
-            sel_msg = " · 按名单勾选 %d 行" % matched
-            if missing:
-                sel_msg += "（名单 %d 条没找到）" % len(missing)
-
-        # ② 纯中文行 -> 勾选顺序
-        targets: List[tuple] = list(pairs)
-        skipped_zh = 0
-        if ordered_zh:
-            sel = self._nameModel.selectedEnOrdered()
-            if not sel:
-                self.toast.emit(
-                    "warn", "粘的是纯中文行 —— 请先勾选效果名"
-                            "（或粘「英文<Tab>中文」对，不用勾选）")
-                return "请先勾选要写入的效果名"
-            for en, zh in zip(sel, ordered_zh):
-                targets.append((en, zh))
-            skipped_zh = max(0, len(ordered_zh) - len(sel))
-
-        if not targets:
-            if not name_list:
-                msg = ("没有可写入的内容（未识别 %d 行）—— 支持"
-                       "「英文<Tab>中文」对 / 纯中文行（先勾选）/"
-                       "纯英文名单（转为勾选）" % unknown)
-                self.toast.emit("warn", msg)
-                return msg
-            if names_matched:
-                # 只有名单：这次操作的结果就是勾选本身
-                body = sel_msg[3:]          # 去掉前导 " · "
-                self.toast.emit("info", body)
-                return body
-            msg = ("名单里没有能在效果名编辑器中匹配的行"
-                   "（共 %d 条，要写译文请粘「英文<Tab>中文」对）" % len(name_list))
-            self.toast.emit("warn", msg)
-            return msg
-
-        # ③ 写入
-        err = self._write_batch_targets(targets)
-        if err:
-            self.toast.emit("error", err)
-            return err
-
-        msg = "已写入 %d 条" % len(targets)
-        if skipped_zh:
-            msg += "（勾选不够，还有 %d 行没写）" % skipped_zh
-        if sel_msg:
-            msg += sel_msg
-        if unknown:
-            msg += " · 未识别 %d 行" % unknown
-        self.toast.emit("info", msg)
-        return msg
-
     @Slot(str, str, result="QVariantMap")
     def previewBatchWrite(self, en_text: str, zh_text: str):
         """两栏批量写入弹层的实时预览（点写入前告诉用户会发生什么）。"""
         left = [l.strip() for l in (en_text or "").splitlines() if l.strip()]
-        pairs, ordered_zh, name_list, unknown = _parse_batch_lines(
+        pairs, ordered_zh, unknown = _parse_batch_lines(
             zh_text, known_ens=self._nameModel.allEn())
-        unknown += len(name_list)
         try:
             alive = set(self._nameModel.allEn())
         except Exception:
@@ -1350,9 +1231,10 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                                             host=host_identity(status.get("host")))
         effect_text = {
             "waiting-engine": "效果名通道：设置为开，等待引擎",
-            "waiting-receipt": "效果名通道：已请求%s，等待确认" % ("开启" if effect else "停用"),
+            "waiting-receipt": "效果名通道正在开启" if effect else "正在恢复效果原名",
             "ready": "效果名通道已就绪",
-            "paused": "效果名通道已确认暂停",
+            "paused": "效果名通道已停用，已恢复原名",
+            "unsupported": "当前 AE 构建不支持效果名汉化，已保留原名",
         }.get(effect_phase, "")
         if session.operation is EngineOperation.STOPPING or session.stop_result is not None:
             effect_text = language_text = ""
@@ -1379,63 +1261,22 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
     def engineRunning(self):
         return self._engine.running
 
-    @Property(bool, notify=stateChanged)
-    def engineProfileConfirmed(self):
-        return self._engine.profile_confirmed
-
-    @Property(str, notify=stateChanged)
-    def engineProfileStatus(self):
-        if not self._engine.running:
-            return "引擎未运行"
-        if not self._engine.profile_confirmed:
-            return "已检测引擎，当前配置未确认"
-        return "当前配置引擎已就绪"
-
     @Property(str, constant=True)
     def engineProfileDirectory(self):
         return os.path.join(DATA_ROOT, "engine_dict")
 
     @Property(bool, notify=stateChanged)
-    def guardAvailable(self):
-        return self._engine.guard_available
-
-    @Property(bool, notify=stateChanged)
     def fixerInstalled(self):
         return self._engine.fixer_installed
 
-    @Property(bool, notify=stateChanged)
-    def fixerNeeded(self):
-        return self._engine.fixer_needed
-
     @Property(int, notify=stateChanged)
     def engineDictEntries(self):
-        return self._engine.engine_dict_entries
-
-    @Property(str, notify=stateChanged)
-    def engineDictInfo(self):
-        return self._engineDictInfo
+        return enginedict.engine_dict_ready(engine.ENGINE_DICT_DIR)
 
     @Property(str, notify=stateChanged)
     def engineDictDiag(self):
         """Empty-dictionary真实原因；与摘要分开，避免把“空原因”当成成功。"""
         return self._engineDictReason
-
-    @Property(bool, notify=stateChanged)
-    def keepUnowned(self):
-        return self._keepUnowned
-
-    @Slot(bool)
-    def setKeepUnowned(self, v: bool):
-        self._keepUnowned = bool(v)
-        self.stateChanged.emit()
-
-    @Property(str, notify=stateChanged)
-    def attribInfo(self):
-        if not self._attribLoaded:
-            return "尚未建立归属索引（参数名通道按插件过滤需要它）"
-        st = attrib.index_stats(self._attrib)
-        return "归属索引 %d 个名字（独占 %d / 共享 %d）" % (
-            st["names"], st["exclusive"], st["shared"])
 
     # ---------------------------------------------------------- 内部
 
@@ -1554,12 +1395,70 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         for g in self._inv.groups:
             if g.group_id == group_id:
                 g.selected = not g.selected
-                break
-        # ★ 只更新这一行（dataChanged），不发全局 inventoryChanged，
-        #   否则 QML 的 model 重算 -> 列表滚动条弹回顶部
+                self._plugin_selection_changed()
+                return
+
+    def _plugin_selection_changed(self):
         self._invalidateAiDraft()
+        self._pluginScopeCache = None
+        self._autoPollAt = 0.0
+        self._saveSelectionNow()
+        self._liveSessionEpoch += 1
+        if self._live_intent()[0]:
+            self._live_intent_set(True)
+        if not self._engineBusy and engine.engine_running():
+            if guardruntime.managed_code_outdated(engine.DATA_ROOT):
+                self._restart_for_scope_runtime()
+            elif not self._reload_engine_channels(allow_empty=True):
+                self.toast.emit("warn", "插件选择已保存，运行中的引擎暂未切换范围")
         self._syncGroupModel(reset=False)
+        self.selectionChanged.emit()
         self.stateChanged.emit()
+
+    def _restart_for_scope_runtime(self):
+        def after_restore(restored):
+            if restored and self._inv and self._inv.selected():
+                self.startEngine()
+        self._stop_engine(on_finished=after_restore)
+
+    def _effect_scope(self, channel, *, selected_only=False):
+        """Use exact PiPL match names for automatic translation, even with all groups checked."""
+        inv = self._inv
+        if inv is None:
+            return frozenset()
+        snapshot = tuple((g.selected, g.channels) for g in inv.groups)
+        cache = getattr(self, "_pluginScopeCache", None)
+        if cache is None or cache[0] is not inv or cache[1] != snapshot:
+            cache = self._pluginScopeCache = (inv, snapshot, {})
+        key = (channel, selected_only)
+        if key in cache[2]:
+            return cache[2][key]
+        eligible = [g for g in inv.groups if g.selected and channel in g.channels]
+        if not eligible:
+            result = frozenset()
+        elif not selected_only and len(eligible) == len(inv.groups):
+            result = None
+        else:
+            selected_ids = {id(g) for g in eligible}
+            def match_names(groups):
+                files = [plugin for group in groups for plugin in group.files]
+                names = {plugin.match_name for plugin in files}
+                names.update(item.text() for plugin in files for item in plugin.strings
+                             if item.key == "matchName")
+                return names - {""}
+
+            included = match_names(eligible)
+            excluded = match_names(g for g in inv.groups if id(g) not in selected_ids)
+            result = frozenset(included - excluded)
+        cache[2][key] = result
+        return result
+
+    def _effect_in_scope(self, effect_match_name, channel, *, selected_only=False):
+        scope = self._effect_scope(channel, selected_only=selected_only)
+        return scope is None or effect_match_name in scope
+
+    def _selection_file(self) -> str:
+        return os.path.join(DATA_ROOT, "selection-%s.json" % self._version)
 
     def _saveSelectionNow(self) -> None:
         """把当前勾选 + 通道状态立刻落盘。
@@ -1569,22 +1468,12 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         """
         try:
             if self._inv:
-                save_selection(
-                    os.path.join(DATA_ROOT, "selection-%s.json" % self._version),
-                    self._inv)
+                save_selection(self._selection_file(), self._inv)
         except Exception:
             pass
 
     def _restore_plugin_selection(self, inv) -> None:
-        selection = os.path.join(DATA_ROOT, "selection-%s.json" % self._version)
-        if os.path.exists(selection):
-            load_selection(selection, inv)
-        elif self._store.resolve():
-            # Match the scope of the explicit third-party selection button.
-            for group in inv.groups:
-                group.selected = not group.builtin_adobe
-            if inv.selected():
-                self._saveSelectionNow()
+        load_selection(self._selection_file(), inv)
 
     @Slot(bool, bool, bool, result=int)
     def setAllChannels(self, effect: bool, param: bool, enum: bool) -> int:
@@ -1614,8 +1503,8 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         """记录用户对效果名通道的最新明确意图，返回新的意图代号。"""
         with self._liveIntentLock:
             gen = self._engineSession.request_effect(on)
-        if on:
             self._liveHookStopped = False
+        if on:
             self._liveHookResumedGen = None
         return gen
 
@@ -1638,6 +1527,18 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             if self._effGen == generation and not self._liveShutdown:
                 self._engineSession.effect_receipt = (
                     generation, (host[0], host[1], os.path.normcase(host[2])), enabled)
+                self._engineSession.effect_unsupported = None
+        self.engineSessionChanged.emit()
+
+    def _remember_unsupported_effect_layout(self, generation, host):
+        if host is None:
+            return
+        with self._liveIntentLock:
+            if self._effGen != generation or self._liveShutdown:
+                return
+            self._engineSession.effect_receipt = None
+            self._engineSession.effect_unsupported = (generation, host)
+        self.engineSessionChanged.emit()
 
     def _live_intent_ok(self, gen: int, on: bool) -> bool:
         """代号和意图都还没变 → 这个操作仍然有效。
@@ -1647,6 +1548,8 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         """
         with self._liveIntentLock:
             if getattr(self, "_liveShutdown", False):
+                return False
+            if on and self._effectWritesSuspended:
                 return False
             if self._effGen != gen:
                 return False
@@ -1711,10 +1614,9 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         ch = {"effect": CH_EFFECT, "lang": CH_PARAM}.get(kind)
         if not ch:
             return
-        _gen = None
         if kind == "effect":
             # 先记意图（后面即使清单没就绪也不能把这次点击丢掉）。
-            _gen = self._live_intent_set(on)
+            self._live_intent_set(on)
         elif kind == "lang":
             with self._liveIntentLock:
                 # 跨 GUI 重启也可排序：本机 monotonic_ns，而不是从小整数重来。
@@ -1742,43 +1644,23 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             self.setAllChannels(bool(on), st[1], st[2])
 
         if kind == "lang":
-            self._paramIntentGen = int(getattr(self, "_paramIntentGen", 0)) + 1
             from core import engine as _eng
             need = any(CH_PARAM in g.channels or CH_ENUM in g.channels
                        for g in self._inv.selected())
             if not _eng.engine_running():
                 # 引擎不在时只有 ON 才需要拉起；OFF 不启动。
                 if need and on:
-                    self._engineRestoreQuiet = True
-                    try:
-                        self.startEngine()
-                    finally:
-                        if not self._engineBusy:
-                            self._engineRestoreQuiet = False
+                    self.startEngine()
                 return
-            # 合并语言通道即使全部 OFF 也保持 guard 运行，热换为空语言
-            # 词典；不能 stopEngine，否则就不是实时切换。
-            # managed runtime 是语言唯一写者；旧 WPM display catchup/restore
-            # 不再从 GUI 触发，避免并行第二写者。
-            if self._reload_engine_channels(allow_empty=True):
-                pass
+            # 保留受控守护以支持实时切换，由它应用或还原参数名和下拉值。
+            self._reload_engine_channels(allow_empty=True)
         elif kind == "effect":
             if on and not engine.engine_running():
                 # effect 现在由 managed runtime 的单 Frida host 承载；没有
                 # guard 时先拉起 host（参数词典可为空），不在 GUI 直接 attach。
-                self._engineRestoreQuiet = True
-                try:
-                    self.startEngine()
-                finally:
-                    if not self._engineBusy:
-                        self._engineRestoreQuiet = False
-            if on:
-                # 挂钩恢复由 400ms 看护拍完成；这里只补写既有实例。
-                # ★ 带 intent_gen：若这次点击后立刻又点了关，apply 会在
-                #   每个写入点前发现代号变了并放弃，不会把中文留到关通道后。
-                self._live_apply(auto_rename=True, intent_gen=_gen)
-            else:
-                self._live_restore(intent_gen=_gen)
+                self.startEngine()
+            if not on:
+                self._live_hook_stop("restore")
 
     @Property(str, notify=stateChanged)
     def languageStatusText(self):
@@ -1929,15 +1811,10 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         if not self._inv:
             self.toast.emit("warn", "请先扫描插件")
             return
-        n = 0
         for g in self._inv.groups:
-            if not g.builtin_adobe:
-                g.selected = True
-                n += 1
-        self._invalidateAiDraft()
-        self._syncGroupModel(reset=False)
-        self.stateChanged.emit()
-        self.toast.emit("info", "已全选 %d 组插件" % n)
+            g.selected = not g.builtin_adobe
+        self._plugin_selection_changed()
+        self.toast.emit("info", "已选 %d 组第三方插件" % len(self._inv.selected()))
 
     @Slot()
     def selectNone(self):
@@ -1946,14 +1823,12 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             return
         for g in self._inv.groups:
             g.selected = False
-        self._invalidateAiDraft()
-        self._syncGroupModel(reset=False)
-        self.stateChanged.emit()
+        self._plugin_selection_changed()
         self.toast.emit("info", "已取消全部勾选")
 
     @Slot()
     def enableRuntimeSelection(self):
-        if not self._inv or self._engineBusy or not self._store.resolve():
+        if not self._inv or self._engineBusy:
             return
         self.selectAll()
         if not self._inv.selected():
@@ -2100,112 +1975,27 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
     # ---------------------------------------------------------- 引擎槽
 
     def refreshEngine(self):
-        """重新检查引擎/Fixer/词典状态（轻量;内部方法,QML 直接绑 engineReport）。"""
+        """重新检查引擎、修复层和词典状态。"""
         self._engine = engine.check(self._root, self._version)
-        # ★ refreshEngine 已经拿到新状态，必须同步更新 engineReport 的
-        #   短 TTL 缓存；否则 QML 紧接着调用 engineReport 会把旧 _engine
-        #   覆盖回来（自动恢复后仍显示“未启动”）。
-        self._engineReportCache = (time.time(), self._engine)
         self.stateChanged.emit()
 
-    @Slot(result="QVariantList")
-    def engineReport(self):
-        """引擎页的检查清单。
-
-        ★ 性能（2026-10-21）：engine.check() 要读 2 万条词典，实测 1.44s。
-          而 QML 每次刷新都会调用 -> 点击按钮时明显卡顿。
-          用短 TTL 缓存（2 秒），连续调用只算一次。
-        """
-        now = time.time()
-        cache = getattr(self, "_engineReportCache", None)
-        if cache and (now - cache[0]) < 30.0:
-            self._engine = cache[1]
-        else:
-            self._engine = engine.check(self._root, self._version)
-            self._engineReportCache = (now, self._engine)
-        e = self._engine
-        items = [
-            {
-                "ok": e.guard_available,
-                "warn": False,
-                "label": "汉化引擎",
-                "detail": e.guard_path if e.guard_available else e.guard_reason,
-            },
-            {
-                "ok": e.dict_available,
-                "warn": False,
-                "label": "译名词典",
-                "detail": "%d 条" % e.dict_entries if e.dict_available else "未找到 dict.bin",
-            },
-            {
-                "ok": e.engine_dict_entries > 0,
-                "warn": True,
-                "label": "参数名词典",
-                "detail": "%d 条（按当前勾选生成）" % e.engine_dict_entries
-                          if e.engine_dict_entries else "尚未生成，点「生成并启动」",
-            },
-            {
-                "ok": e.enum_dict_entries > 0,
-                "warn": True,
-                "label": "下拉值词典",
-                "detail": "%d 条" % e.enum_dict_entries
-                          if e.enum_dict_entries else "缺失（下拉值会显示英文）",
-            },
-            {
-                "ok": (not e.fixer_needed) or e.fixer_installed,
-                "warn": True,
-                "label": "UTF-8 修复层",
-                "detail": e.fixer_reason or "未知",
-            },
-            {
-                "ok": True,
-                "warn": e.running,
-                "label": "引擎进程",
-                "detail": "运行中" if e.running else "未运行",
-            },
-        ]
-        return items
-
     def _hot_reload_notify(self) -> None:
-        """词典有变:按当前勾选重建引擎词典,并通知守护热换(不重启引擎)。
+        """Publish dictionary edits through the same scoped path as channel changes."""
+        self._invalidate_lang_payload_cache()
+        if self._inv and not self._effectWritesSuspended:
+            self._reload_engine_channels(allow_empty=True)
 
-        守护(2026-10-28 热换补丁)轮询 <hook>/out/RELOAD_DICT.flag 的 mtime,
-        发现变化就重跑 build_dict() 并把增量推给运行中的 JS。任何失败都静默
-        ——守护侧下次「重启引擎」仍会拿到全量新词典,这里只是快路径。
-        """
-        try:
-            gp, _why = engine.find_guard()
-            if not gp:
-                return
-            entries = {k: r.zh for k, r in self._store.resolve().items() if r.zh}
-            if not entries:
-                return
-            if self._inv is not None:
-                need = [g for g in self._inv.selected()
-                        if CH_PARAM in g.channels or CH_ENUM in g.channels]
-                if not need:
-                    return
-                selected = {g.group_id for g in need}
-            else:
-                selected = None
-            attrib_idx = self._attrib if self._attribLoaded else None
-            engine.prepare_dict(
-                entries,
-                attribution=attrib_idx,
-                selected_groups=selected if attrib_idx else None,
-                keep_unowned=self._keepUnowned,
-            )
-            self._invalidate_lang_payload_cache()
-            flag = os.path.join(os.path.dirname(gp), "out", "RELOAD_DICT.flag")
-            os.makedirs(os.path.dirname(flag), exist_ok=True)
-            with open(flag, "w", encoding="utf-8") as f:
-                f.write(time.strftime("%Y-%m-%dT%H:%M:%S"))
-        except Exception:
-            pass
+    def _language_dictionary_entries(self) -> dict:
+        entries = {k: r.zh for k, r in self._store.resolve().items() if r.zh}
+        entries.update(self._store.auto_param_entries())
+        entries.update(self._store.auto_popup_entries())
+        entries.update(self._read_scoped_popup())
+        return entries
 
     _ENGINE_INTENT_KEY = "engine_master_intent"
 
     def _engine_intent_set(self, on: bool) -> None:
+        self._effectWritesSuspended = not on
         try:
             from core import settings as _settings
 
@@ -2232,271 +2022,11 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             pass
         return bool(self._reopenedBackground)
 
-    def _param_catchup_async(self, reason: str = "") -> None:
-        """引擎恢复后，把已存在参数 stream 的显示名缓存补成中文。
-
-        只写参数实例 +display_off wstring，不写序列化名字槽/效果名/注册表。
-        走 paramcatalog 的真实参数树，后台有界执行，不重启 AE、不动鼠标。
-        """
-        if not self._live_auto_allowed():
-            return
-        if getattr(self, "_paramCatchupBusy", False):
-            return
-        now = time.monotonic()
-        if now - float(getattr(self, "_paramCatchupAt", 0.0)) < 3.0:
-            return
-        if not self._inv:
-            return
-        if not any(CH_PARAM in g.channels for g in self._inv.selected()):
-            return
-        try:
-            from core import aelaunch as _al
-
-            pid, _exe = _al.live_ae_target()
-        except Exception:
-            pid = 0
-        if not pid:
-            return
-        self._paramCatchupBusy = True
-        self._paramCatchupAt = now
-        _epoch = int(getattr(self, "_liveSessionEpoch", 0))
-        _pgen = int(getattr(self, "_paramIntentGen", 0))
-        _skey = self._live_session_key(int(pid))
-
-        def work():
-            from core import liveparams
-            from core.export import collect_layers
-            from core.paramdiscovery import parameter_rows
-            from core.proc import Process
-
-            merged, _counts = collect_layers(engine.ENGINE_DICT_DIR)
-            table = {k: v["zh"] for k, v in merged.items() if v.get("zh")}
-            if not table:
-                return {"written": 0, "reason": "engine dict empty"}
-            allowed = set()
-            for g in self._inv.selected() if self._inv else ():
-                if CH_PARAM not in g.channels:
-                    continue
-                for f in getattr(g, "files", ()):
-                    if getattr(f, "match_name", ""):
-                        allowed.add(f.match_name)
-            if not allowed:
-                return {"written": 0, "reason": "no param plugins selected"}
-            with Process(int(pid), True) as p:
-                try:
-                    profile, rows, parades, pending = parameter_rows(
-                        p, DATA_ROOT,
-                        deadline=time.monotonic() + 4.0,
-                        cancel=lambda: (int(getattr(self, "_liveSessionEpoch", 0)) != _epoch
-                                        or int(getattr(self, "_paramIntentGen", 0)) != _pgen),
-                        with_state=True)
-                except Exception as exc:
-                    return {"written": 0, "reason": "discovery unavailable:%s" % str(exc)[:120]}
-                ident = {"version": str(getattr(profile, "version", "")),
-                         "flt": str(getattr(profile, "flt_sha", "")),
-                         "tdb": str(getattr(profile, "tdb_sha", "")),
-                         "plugins": self._param_plugin_hashes()}
-                if not self._paramBaseline.identity_ok(ident):
-                    return {"written": 0, "reason": "baseline identity changed"}
-                self._paramBaseline.set_identity(ident)
-                self._paramBaseline.capture_rows(
-                    [r for r in rows
-                     if (r.get("effectMatchName") or "") in allowed])
-                lp = liveparams.LiveParams(p, table, profile=profile,
-                                           data_root=DATA_ROOT)
-                written = 0
-                for _i, row in enumerate(rows):
-                    if (int(getattr(self, "_liveSessionEpoch", 0)) != _epoch
-                            or int(getattr(self, "_paramIntentGen", 0)) != _pgen
-                            or (_i % 64 == 0
-                                and self._live_session_key(int(pid)) != _skey)):
-                        return {"written": written, "reason": "session/intent changed"}
-                    # 按真实 effectMatchName 严格限定选中的 CH_PARAM 插件。
-                    if (row.get("effectMatchName") or "") not in allowed:
-                        continue
-                    display = (row.get("name") or "").strip()
-                    pf = (row.get("pfName") or "").strip()
-                    if not display:
-                        continue
-                    effect = str(row.get("effectMatchName") or "")
-                    param = str(row.get("matchName") or "")
-                    if any("\u3400" <= c <= "\u9fff" for c in display):
-                        base = self._paramBaseline.get(effect, param)
-                        name = str((base or {}).get("english") or "").strip()
-                        if not name:
-                            # 没有干净 baseline 的旧中文实例：不猜、不覆盖。
-                            continue
-                    else:
-                        name = display
-                    address = int(row.get("address") or 0)
-                    # 写入前复核参数流身份/父子/显示缓存，防止过期行。
-                    try:
-                        if row.get("guid") and p.read(address + 8, 16).hex() != row["guid"]:
-                            continue
-                        if row.get("parent") and p.u64(address + 32) != int(row["parent"]):
-                            continue
-                    except Exception:
-                        continue
-                    slot = lp._slot_from_stream(address)
-                    if slot is None or slot.kind != "param":
-                        continue
-                    # 旧行可能已被新标签覆盖；只写当前显示名仍等于行值的槽。
-                    if getattr(slot, "english", "") != display:
-                        continue
-                    try:
-                        pf_raw = p.read(address + liveparams.PF_NAME_OFF, 32)
-                        pf_raw = pf_raw.split(b"\x00", 1)[0]
-                        pf_real = pf_raw.decode(
-                            getattr(lp.profile, "encoding", "mbcs") or "mbcs")
-                    except Exception:
-                        continue
-                    zh = (table.get(name) or table.get(name.strip())
-                          or table.get(name.lstrip()))
-                    # PF 字段只读用于确认同一参数；不写回 PF。slot.pf_name
-                    # 是 latin-1 视图，不能用它和中文 pfName 比较。
-                    if (not zh and pf and pf_real == pf
-                            and any("\u3400" <= c <= "\u9fff" for c in pf)):
-                        zh = pf
-                    if not zh or zh == name:
-                        continue
-                    if lp.write_display(slot, zh):
-                        written += 1
-                        self._paramBaseline.mark_chinese(effect, param, zh)
-                self._paramBaseline.flush()
-                return {"written": written, "reason": reason,
-                        "roots": len(parades), "rows": len(rows),
-                        "pending": bool(pending)}
-        def done(res):
-            self._paramCatchupBusy = False
-            if (int(getattr(self, "_liveSessionEpoch", 0)) != _epoch
-                    or int(getattr(self, "_paramIntentGen", 0)) != _pgen
-                    or self._live_session_key(int(pid)) != _skey):
-                return
-            n = int((res or {}).get("written") or 0)
-            if n:
-                try:
-                    self._live_win32_redraw(int(pid))
-                except Exception:
-                    pass
-                self.toast.emit("info", "已补写 %d 个已有参数名" % n)
-            why = str((res or {}).get("reason") or "")
-            self._live_watch_log("参数实例补写%s:written=%s reason=%s"
-                                 % (reason, n, why))
-            if (why == "roots pending"
-                    or why.startswith("discovery unavailable")
-                    or bool((res or {}).get("pending"))):
-                # 预算内只扫到部分 parade：让下一拍从 cursor 继续，不能把
-                # “已有 rows/写 0 条”当成完成。
-                self._paramCatchupAt = 0.0
-                QTimer.singleShot(500, self._param_catchup_async)
-
-        def fail(msg):
-            self._paramCatchupBusy = False
-            self._live_watch_log("参数实例补写失败:%s" % str(msg)[:120])
-
-        self._run(work, done, _busy_text="正在补写已有参数名…",
-                  _silent=True, _on_fail=fail, _toast_fail=False)
-
-    def _param_restore_async(self) -> None:
-        """param OFF：按 typed baseline 恢复当前参数显示为英文。
-
-        不使用历史地址、不做全局中文反查；只有 baseline 的 effect/param
-        身份和当前文本吻合时才写。guard 不停止，enum/effect 不受影响。
-        """
-        if not self._live_auto_allowed():
-            return
-        if getattr(self, "_paramRestoreBusy", False):
-            return
-        if not self._inv:
-            return
-        try:
-            from core import aelaunch as _al
-
-            pid, _exe = _al.live_ae_target()
-        except Exception:
-            return
-        if not pid:
-            return
-        self._paramRestoreBusy = True
-        _epoch = int(getattr(self, "_liveSessionEpoch", 0))
-        _pgen = int(getattr(self, "_paramIntentGen", 0))
-        _skey = self._live_session_key(int(pid))
-
-        def work():
-            from core import liveparams
-            from core.paramdiscovery import parameter_rows
-            from core.proc import Process
-
-            with Process(int(pid), True) as p:
-                try:
-                    profile, rows, parades, pending = parameter_rows(
-                        p, DATA_ROOT,
-                        deadline=time.monotonic() + 4.0,
-                        cancel=lambda: (int(getattr(self, "_liveSessionEpoch", 0)) != _epoch
-                                        or int(getattr(self, "_paramIntentGen", 0)) != _pgen),
-                        with_state=True)
-                except Exception as exc:
-                    return {"restored": 0, "reason": str(exc)[:120], "pending": False}
-                ident = {"version": str(getattr(profile, "version", "")),
-                         "flt": str(getattr(profile, "flt_sha", "")),
-                         "tdb": str(getattr(profile, "tdb_sha", "")),
-                         "plugins": self._param_plugin_hashes()}
-                if not self._paramBaseline.identity_ok(ident):
-                    return {"restored": 0, "reason": "baseline identity changed"}
-                lp = liveparams.LiveParams(p, {}, profile=profile,
-                                           data_root=DATA_ROOT)
-                restored = 0
-                for _i, row in enumerate(rows):
-                    if (int(getattr(self, "_liveSessionEpoch", 0)) != _epoch
-                            or int(getattr(self, "_paramIntentGen", 0)) != _pgen
-                            or (_i % 64 == 0
-                                and self._live_session_key(int(pid)) != _skey)):
-                        return {"restored": restored, "reason": "cancelled"}
-                    effect = str(row.get("effectMatchName") or "")
-                    param = str(row.get("matchName") or "")
-                    current = str(row.get("name") or "").strip()
-                    en = self._paramBaseline.english_for(effect, param, current)
-                    if not en or en == current:
-                        continue
-                    address = int(row.get("address") or 0)
-                    try:
-                        if row.get("guid") and p.read(address + 8, 16).hex() != row["guid"]:
-                            continue
-                        if row.get("parent") and p.u64(address + 32) != int(row["parent"]):
-                            continue
-                    except Exception:
-                        continue
-                    slot = lp._slot_from_stream(address)
-                    if slot is None or slot.kind != "param":
-                        continue
-                    if getattr(slot, "english", "") != current:
-                        continue
-                    if lp.write_display(slot, en):
-                        restored += 1
-                return {"restored": restored, "pending": bool(pending),
-                        "reason": "ok"}
-
-        def done(res):
-            self._paramRestoreBusy = False
-            if (int(getattr(self, "_liveSessionEpoch", 0)) != _epoch
-                    or int(getattr(self, "_paramIntentGen", 0)) != _pgen
-                    or self._live_session_key(int(pid)) != _skey):
-                return
-            if int((res or {}).get("restored") or 0):
-                try:
-                    self._live_win32_redraw(int(pid))
-                except Exception:
-                    pass
-            self._live_watch_log("参数 OFF 恢复:%s" % str(res or {})[:160])
-            if bool((res or {}).get("pending")):
-                QTimer.singleShot(500, self._param_restore_async)
-
-        def fail(msg):
-            self._paramRestoreBusy = False
-            self._live_watch_log("参数 OFF 恢复失败:%s" % str(msg)[:120])
-
-        self._run(work, done, _busy_text="正在恢复已有参数名…",
-                  _silent=True, _on_fail=fail, _toast_fail=False)
+    def _enable_auto_translation_engine(self) -> None:
+        self._engine_intent_set(True)
+        self._engineAutoTriedAt = 0.0
+        if self._inv and self._inv.selected():
+            self._auto_restore_engine_async()
 
     def _param_plugin_hashes(self) -> dict:
         """选中插件的文件 hash，进入 baseline identity；按 (path,mtime) 缓存。"""
@@ -2577,7 +2107,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         if not self._live_auto_allowed():
             return
         now = time.monotonic()
-        if getattr(self, "_engineBusy", False):
+        if getattr(self, "_engineBusy", False) or self._busy:
             return
         if not refresh_runtime and (now - float(getattr(self, "_engineAutoTriedAt", 0.0))) < 30.0:
             return
@@ -2587,10 +2117,10 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             return
         need = [g for g in self._inv.selected()
                 if CH_PARAM in g.channels or CH_ENUM in g.channels]
-        if not need:
-            return
         reopened = getattr(self, "_reopenedBackground", None)
-        if reopened and self._langWant and engine.active_language_session() == reopened:
+        old_runtime = guardruntime.managed_code_outdated(engine.DATA_ROOT)
+        if (reopened and self._langWant and not old_runtime
+                and engine.active_language_session() == reopened):
             # Opening the settings window alone must leave the current user's session in place.
             return
         self._reopenedBackground = None
@@ -2599,34 +2129,37 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                 # managed runtime 已存活：即便 guard 已有旧 host，也必须把
                 # 当前唯一 AE 的新 host + 最后语言 intent 送到控制面，不能
                 # 仅因 engine_running 就跳过重连。
-                old_runtime = refresh_runtime and guardruntime.managed_code_outdated(engine.DATA_ROOT)
                 popup_disabled = refresh_popup and bool(engine.control_status().get("popup_error"))
                 if not (old_runtime or popup_disabled):
-                    self._send_language_control()
+                    self._reload_engine_channels(allow_empty=True)
+                    return
+                if old_runtime:
+                    self._restart_for_scope_runtime()
                     return
         except Exception:
+            return
+        if not need:
             return
         gp, _why = engine.find_guard()
         if not gp:
             return
         self._engineAutoTried = True
         self._engineAutoTriedAt = now
-        self._engineRestoreQuiet = True
         self.toast.emit("info", "检测到参数名/下拉值通道已开启，正在恢复引擎…")
         try:
             self.startEngine()
         except Exception:
             self._engineAutoTried = False
-            self._engineRestoreQuiet = False
             return
         if not self._engineBusy:
             # startEngine 早退（词典未 ready/无勾选等）：保留 backoff，下一次
             # 扫描/ready 再试，但不永久吞掉。
             self._engineAutoTried = False
-            self._engineRestoreQuiet = False
 
     def _send_language_control(self, procs=None) -> bool:
         """把当前唯一 AE host + 持久/最后 intent 发给 managed control。"""
+        if self._engineSession.operation is not EngineOperation.IDLE:
+            return False
         try:
             from core import proc as _proc
 
@@ -2688,14 +2221,26 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         return {
             "rev": int(getattr(self._store, "revision", 0)),
             "ids": ids,
-            "attrib_id": id(self._attrib) if self._attribLoaded else 0,
-            "keep": bool(self._keepUnowned),
+            "scope": self._effect_scope(CH_PARAM),
+            "scoped_in_payload": getattr(self._store, "scoped_popup_overrides", None) is not None,
+            "fallback_terms": getattr(self._store, "include_packaged_effect_names", True),
         }
 
     def _lang_inputs_signature(self, snap, fingerprint):
         return (int(snap.get("rev") or 0), tuple(snap.get("ids") or ()),
-                int(snap.get("attrib_id") or 0), bool(snap.get("keep")),
-                str(fingerprint or ""))
+                snap.get("scope"), bool(snap.get("scoped_in_payload")),
+                snap.get("fallback_terms", True), str(fingerprint or ""))
+
+    @staticmethod
+    def _prepare_language_payload(entries, snapshot):
+        options = {}
+        if snapshot["scope"] is not None:
+            options["effect_scope"] = snapshot["scope"]
+        if snapshot.get("scoped_in_payload"):
+            options["scoped_in_payload"] = True
+        if not snapshot.get("fallback_terms", True):
+            options["fallback_terms"] = False
+        return engine.prepare_dict(entries, **options)
 
     def _lang_current_inputs(self, need=None):
         if need is None:
@@ -2706,10 +2251,6 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                 need = []
         return self._lang_inputs_signature(
             self._lang_capture_inputs(need), self._lang_file_fingerprint())
-
-    def _lang_payload_signature(self, need):
-        """Inputs that determine the selected full language payload."""
-        return self._lang_current_inputs(need)
 
     def _invalidate_lang_payload_cache(self):
         try:
@@ -2738,21 +2279,15 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             except Exception as exc:
                 self._live_watch_log("语言 OFF 控制失败: %s" % str(exc)[:120])
                 return False
-        sig = self._lang_payload_signature(need)
+        sig = self._lang_current_inputs(need)
         cached = (getattr(self, "_langPayloadSig", None) == sig)
-        selected = {g.group_id for g in need}
-        attrib_idx = self._attrib if self._attribLoaded else None
         try:
             if not cached:
                 # Always publish the FULL selected language map; OFF does not
                 # clear it. Actual empty selection publishes an empty map.
                 snap0 = self._lang_capture_inputs(need)
-                entries = ({k: r.zh for k, r in self._store.resolve().items()
-                            if r.zh} if need else {})
-                res = engine.prepare_dict(
-                    entries, attribution=attrib_idx,
-                    selected_groups=selected if attrib_idx else None,
-                    keep_unowned=self._keepUnowned)
+                entries = self._language_dictionary_entries() if need else {}
+                res = self._prepare_language_payload(entries, snap0)
                 # Never claim a merely current file as this builder's output:
                 # another publisher may have replaced it between JSON/DAT and
                 # prime. Verify the builder's exact published bytes and the
@@ -2768,6 +2303,8 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                     self._langPayloadSig = None
                 if lang_on:
                     engine.request_reload()
+                    with self._liveIntentLock:
+                        self._engineSession.refresh_language(time.monotonic_ns())
             # ON with unchanged inputs: no resolve, no DAT rebuild, no reload
             # flag, no map RPC churn. Control still delivers the intent.
             self._send_language_control()
@@ -2840,7 +2377,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         # DisplayHook；参数词典可以合法为空（不启动语言替换）。
         need = [g for g in self._inv.selected()
                 if CH_PARAM in g.channels or CH_ENUM in g.channels]
-        need_effect = bool(self.channelState()[0])
+        need_effect = bool(self.channelState()[0]) and self._effect_scope(CH_EFFECT) != frozenset()
         if not need and not need_effect:
             self._engineDictReason = "引擎词典未生成：勾选组未开参数名/下拉值/效果名通道"
             self.toast.emit("warn", "勾选的插件都没开参数名/下拉值/效果名通道，无需启动引擎")
@@ -2849,28 +2386,11 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         # Capture the complete input snapshot BEFORE resolve. The worker must
         # never derive its cache key from newer current values.
         snap0 = self._lang_capture_inputs(need)
-        selected = {g.group_id for g in need}
-        attrib_idx = self._attrib if self._attribLoaded else None
-        keep_unowned = bool(snap0["keep"])
-        entries = ({k: r.zh for k, r in self._store.resolve().items()
-                    if r.zh} if need else {})
-        if not entries and need:
-            # 真实原因：选中组在词典库中匹配到 0 条（导入缺失/归属不符/被勾选剔除），
-            # 不是"引擎没启动"或"权限不足"。
-            try:
-                total = len(self._store.resolve())
-            except Exception:
-                total = -1
-            self._engineDictReason = (
-                "引擎词典为空：选中的 %d 个插件组解析出 0 条中文（词典库总条目 %s；"
-                "请检查词典包是否导入、插件组归属与勾选过滤）"
-                % (len(selected), total if total >= 0 else "未知"))
-            self.toast.emit("warn", "词典为空，请先导入词典包")
-            return
+        entries = self._language_dictionary_entries() if need else {}
+        # An empty payload lets the engine observe new effects and receive the
+        # first automatic translation through the regular reload path.
         # Full selected payload is retained even while language is OFF, so a
         # later ON is a control-only switch. The runtime mode prevents writes.
-        _drop = None
-
         self._engine_intent_set(True)
         if self._engineSession.stop_result is not None:
             self._status = "就绪"
@@ -2878,13 +2398,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         self.stateChanged.emit()
 
         def work():
-            res = engine.prepare_dict(
-                entries,
-                attribution=attrib_idx,
-                selected_groups=selected if attrib_idx else None,
-                keep_unowned=keep_unowned,
-                drop_keys=_drop,
-            )
+            res = self._prepare_language_payload(entries, snap0)
             try:
                 with self._liveIntentLock:
                     expected = str(getattr(res, "payload_sha256", "") or "")
@@ -2903,26 +2417,22 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             # ★ 模块哈希钉死：AE 被补丁/精简版替换过就拒绝写入
             ok, msg = engine.start_engine(
                 gp, engine.ENGINE_DICT_DIR, hold_seconds=3600,
-                ae_root=self._aeRoot(), data_root=engine.DATA_ROOT)
+                ae_root=self._aeRoot(), data_root=engine.DATA_ROOT,
+                fallback_terms=snap0["fallback_terms"])
             return res, ok, msg
 
         def done(payload):
             res, ok, msg = payload
             self._engineSession.finish()
             self._engineAutoTried = False
-            _quiet_restore = bool(getattr(self, "_engineRestoreQuiet", False))
-            self._engineRestoreQuiet = False
             if ok:
-                self._engineDictInfo = res.summary()
                 self._engineDictReason = ""
                 if not self._engine_intent_allowed():
                     # 启动过程中用户明确 stop：最后意图优先，不留下引擎。
                     self.stopEngine()
                     return
                 self.toast.emit("info", "%s · %s" % (res.summary(), "已启动"))
-                # ★ 引擎启停绝不再调用旧 _liveNamesAsync：它会写
-                # EffectNameTable/NameTable 并在 0 写入时 _restart_ae_async。
-                # 参数语言由 managed runtime 唯一写者负责，effect 走独立 hook。
+                # 参数由受控后台引擎处理，效果名由显示名钩子处理。
                 # 启动期间 UI 可能已从选区 A 改到 B。不要拿启动时缓存直接
                 # 发最新 ON；走缓存校验，miss 时重建当前选区，再发最终 control。
                 try:
@@ -2940,7 +2450,6 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             self._engineSession.finish()
             self._engineAutoTried = False
             self._engineAutoTriedAt = time.monotonic()
-            self._engineRestoreQuiet = False
             self._engineDictReason = "引擎启动异常：%s" % (
                 str(msg).splitlines()[0][:120] if msg else "未知")
             self.toast.emit("error", msg.splitlines()[0][:200])
@@ -2957,25 +2466,34 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
     def stop_for_exit(self):
         self._stop_engine(exit_when_stopped=True)
 
-    def _stop_engine(self, *, exit_when_stopped=False):
-        """Request native restoration and wait for the guard to exit."""
-        self._engine_intent_set(False)
-        self._reopenedBackground = None
-        engine.request_foreground_window()
-        self._paramIntentGen = int(getattr(self, "_paramIntentGen", 0)) + 1
+    def _stop_engine(self, *, exit_when_stopped=False, on_finished=None):
+        """Wait for all native text to be restored before confirming stop."""
         if self._engineBusy:
             self.toast.emit("warn", "引擎正在处理中，请稍候")
             self.engineSessionChanged.emit()
+            if on_finished:
+                on_finished(False)
             return
-        if not exit_when_stopped and not engine.engine_running():
-            self._engineSession.finish(stop_result=True)
-            self._status = "引擎未运行"
-            self.toast.emit("info", "引擎本来就没在运行")
-            self.refreshEngine()
-            return
+        self._engine_intent_set(False)
+        self._reopenedBackground = None
+        engine.request_foreground_window()
+        self._liveSessionEpoch += 1
+        self._engineSession.effect_receipt = None
         self._engineSession.begin(EngineOperation.STOPPING)
+        self._invalidate_auto_translation(
+            pause=False, message=self._autoMessage if self._dictionaryClearing else None)
         self._status = self._engineSession.stop_status
         self.stateChanged.emit()
+
+        def work():
+            # Stop the native hook before restoring a previous format's title cache.
+            with self._liveOpLock, self._liveWriteLock:
+                hosts = {self._liveHookSession,
+                         host_identity(engine.control_status().get("host"))}
+                ok, msg = engine.stop_engine()
+                if ok:
+                    return self._restore_stopped_effect_names(hosts - {None})
+                return ok, msg
 
         def done(payload):
             ok, msg = payload
@@ -2985,14 +2503,12 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             self.toast.emit("info" if ok else "warn", msg)
             # managed host 已退出：effect proxy 一并失效，下一次 effect ON
             # 必须新建 proxy/session，不能复用本地 running 缓存。
-            if ok and getattr(self, "_liveHook", None) is not None:
-                try:
-                    self._liveHook.stop()
-                except Exception:
-                    pass
+            if ok:
                 self._liveHook = None
                 self._liveHookSession = None
+                self._liveLegacyRestoredHost = None
                 self._liveHookResumedGen = None
+                self._liveFirstRefreshGen = None
                 self._liveHookStopped = True
             if ok and exit_when_stopped:
                 from core.windows_startup import cancel_standby
@@ -3000,147 +2516,68 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                 cancel_standby(DATA_ROOT)
                 self.exitReady.emit()
                 return
-            # 引擎启停不再调用旧 _liveNamesAsync（不写 name slot、不重启 AE）。
             self.refreshEngine()
+            if on_finished:
+                on_finished(bool(ok))
 
         def stop_fail(msg):
             self._engineSession.finish(stop_result=False)
             self._status = self._engineSession.stop_status
             self._engineStopQuiet = False
             self.refreshEngine()
+            if on_finished:
+                on_finished(False)
 
-        self._run(engine.stop_engine, done,
+        self._run(work, done,
                   _busy_text="正在恢复原文并退出…" if exit_when_stopped else "正在停止引擎…",
                   _on_fail=stop_fail)
 
-    def _liveNamesAsync(self, mode: str, reason: str = "",
-                        allow_restart: bool = True):
-        """不重启 AE 就把工程里已有的名字换成中文/还原英文。
+    def _restore_stopped_effect_names(self, hosts, *, cancel=None):
+        """Restore saved effect titles on the verified AE session that owns them."""
+        from core import liveparams, proc
 
-        ★ 原理(2026-10-30 Ghidra 定案): TDB_StreamBase::GetDisplayName 直接把
-          this+0xE8 的 std::wstring 缓存返回给界面, _Mysize(this+0xF8) 为 0 时才
-          现场生成。所以改写 +0xE8 并同步 _Mysize, 正在运行、已经建好的效果会立即
-          换名, 不用重启 AE。
-        ★ 只在恰好一个 AE 时动手; 扫不到名字就退回「自动重启 AE」。
-        ★ allow_restart=False（2026-11-01）: 效果名开关/常驻补写的自动路径用 ——
-          一个名字都没写成时**不**重启用户的 AE（后台路径绝不擅动进程），
-          引擎启停路径保持原语义（True）。
-        """
-        try:
-            from core import aelaunch as _al
+        stopped = True, "引擎已停止"
+        retry = False, "部分效果名未能恢复原文，请稍候重试。"
+        if cancel is not None and cancel():
+            return False, ""
+        session = liveparams.load_session(DATA_ROOT)
+        pid = session.get("pid")
+        records = liveparams.effect_session_records(session.get("records"))
+        if not records or type(pid) is not int or pid <= 0:
+            return stopped
+        allowed = {(pid, created, os.path.normcase(image))
+                   for candidate, created, image in hosts if candidate == pid and created and image}
+        if hosts and not allowed:
+            return stopped
 
-            pid, exe = _al.live_ae_target()
-        except Exception:
-            pid, exe = 0, ""
-        if not pid:
-            if mode == "on" and allow_restart:
-                self._restart_ae_async(reason)
-            return
-
-        def work():
-            from core import liveparams
-            from core.export import collect_layers
-            from core.proc import Process
-
-            if mode == "off":
-                session = liveparams.load_session(engine.DATA_ROOT)
-                records = session.get("records") or []
-                if not records:
-                    return {"restored": 0, "skipped": 0, "oldProcess": False}
-                if int(session.get("pid") or 0) != pid:
-                    liveparams.clear_session(engine.DATA_ROOT)
-                    return {"restored": 0, "oldProcess": True}
-                eff = [r for r in records if r.get("obj")]
-                tab = [r for r in records if r.get("addr")]
-                with Process(pid, True) as p:
-                    a = liveparams.EffectNameTable(
-                        p, data_root=engine.DATA_ROOT).restore(eff)
-                    b = liveparams.NameTable(p, {}).restore(tab)
-                liveparams.clear_session(engine.DATA_ROOT)
-                return {"restored": int(a.get("restored") or 0) + int(b.get("restored") or 0),
-                        "skipped": int(a.get("skipped") or 0) + int(b.get("skipped") or 0)}
-
-            # ★★ 2026-11-06:不再走 aejsx.project_names(AfterFX.exe -r 脚本转发,
-            #   超时 25 秒;用户 AE 2025 的 Pref_SCRIPTING_FILE_NETWORK_SECURITY=0
-            #   时必败,整条通道静默空转)。名字锚点改成「内存里真实存在的效果流」:
-            #   LiveParams.walk() 用 FLT vtable needle 锚定,一遍就把所有实例拿到。
-            merged, _counts = collect_layers(engine.ENGINE_DICT_DIR)
-            table = {k: v["zh"] for k, v in merged.items()}
-            with Process(pid, True) as p:
-                # ★★ 2026-11-07 IG5 定案:要写的是**效果实例自己** +0x10 的 48
-                #   字节 MBCS 效果名(「效果控件」面板标题读 GetEffectName →
-                #   this+0x10)。注册表条目(vtable=flt+fc_vtable)只读不写,
-                #   所以顶部「效果」菜单保持英文。
-                nt = liveparams.EffectNameTable(p, table, data_root=engine.DATA_ROOT)
-                res = nt.apply(sorted(table))
-                disp = res.get("records") or []
-                # EffectNameTable.apply 返回的是 records（每条 {obj,english,zh}），
-                # 没有 applied 字典 —— 拿真写成功的英文原名去喂参数名槽通道。
-                names = sorted({str(r.get("english") or "") for r in disp} - {""})
-                # ★ 参数名的「实例名字槽」通道(ExtendScript fx.name 读它):
-                #   只写「内存里真实出现的英文原名」,不去猜词典里的键。
-                if names:
-                    tab = liveparams.NameTable(p, table).apply(names)
-                else:
-                    tab = {"records": [], "written": 0, "candidates": 0}
-            records = disp + (tab.get("records") or [])
-            if records:
-                liveparams.save_session(engine.DATA_ROOT, pid, records)
-            res["written"] = len(disp) + int(tab.get("written") or 0)
-            res["candidates"] = int(res.get("candidates") or 0) + int(tab.get("candidates") or 0)
-            res["names"] = len(names)
-            return res
-
-        def done(res):
-            written = int(res.get("written") or 0)
-            restored = int(res.get("restored") or 0)
-            if mode == "on":
-                if written:
-                    self.toast.emit("info", "已把 %d 个名字换成中文（AE 不用重启）" % written)
-                elif allow_restart:
-                    self._restart_ae_async(reason)
-            else:
-                if restored:
-                    self.toast.emit("info", "已把 %d 个名字还原成英文（AE 不用重启）" % restored)
-                elif allow_restart and not res.get("oldProcess"):
-                    self._restart_ae_async(reason)
-
-        self._run(work, done, _busy_text="正在实时切换名称…")
-
-    def _restart_ae_async(self, reason: str = ""):
-        """切换汉化后自动重启正在运行的 AE，让译名立刻生效。
-
-        ★ 现在的定位是**兜底**：正常路径走 _liveNamesAsync 的就地改名（§14），
-          只有一条名字都没写成（写 0 条）时才退回这里重启进程。
-        ★ 为什么要重启：实测（2026-10-30）效果名与参数名是 AE 在「加载工程」时
-          按当时的插件状态解析并缓存在进程里的，同会话里重开工程、重绘、选中图层
-          都不会重新解析（docs/兼容性-AE2021-2023.md §12）—— 但名字槽本身可以在
-          运行中精确改写（§14），所以重启不再是唯一手段。
-        ★ 安全闸：工程有未保存改动（窗口标题带 *）时只提示、不动用户的工作。
-        """
-        try:
-            from core.aelaunch import ae_running, restart_running_ae
-        except Exception:
-            return
-        if self._aeRestarting or self._aeLaunching:
-            return
-        try:
-            if not ae_running():
-                return
-        except Exception:
-            return
-        self._aeRestarting = True
-        self.toast.emit("info", "正在重启 AE 让新译名生效…（约 15 秒，工程会自动重开）")
-
-        def work():
-            return restart_running_ae(timeout=90.0, verbose=False)
-
-        def done(res):
-            self._aeRestarting = False
-            ok, msg = res if isinstance(res, tuple) else (bool(res), str(res))
-            self.toast.emit("info" if ok else "warn", msg)
-
-        self._run(work, done, _busy_text="正在重启 AE…")
+        process = None
+        if proc.process_alive(pid):
+            try:
+                process = proc.Process(pid, True)
+            except ValueError:
+                pass  # 旧 PID 已由非 AE 进程使用。
+        result = {"retired": records}
+        if process is not None:
+            with process as target:
+                actual = pid, target.creation_time, os.path.normcase(target.image)
+                if liveparams.session_matches_host(session, actual):
+                    if allowed and actual not in allowed:
+                        return stopped
+                    names = {r["english"]: r["zh"] for r in records}
+                    native = liveparams.EffectNameTable(target, names, data_root=DATA_ROOT)
+                    result = native.restore(records, cancel=cancel)
+        if not liveparams.retire_effect_session_records(DATA_ROOT, session, result["retired"]):
+            return retry
+        if result.get("cancelled") or (cancel is not None and cancel()):
+            return False, ""
+        count = int(result.get("restored") or 0)
+        failed = int(result.get("failed") or 0)
+        self._live_watch_log("还原效果名(pid=%d): restored=%d failed=%d" % (pid, count, failed))
+        if count:
+            self._live_win32_redraw(pid)
+        if failed:
+            return retry
+        return (True, "引擎已停止，已还原 %d 个效果名" % count) if count else stopped
 
     @Slot(result=str)
     def installFixer(self):
@@ -3568,6 +3005,9 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             self.toast.emit("info", "没有缺词 —— 词典已覆盖采集到的全部参数/下拉词")
             return
         names = [it["en"] for it in items]
+        contexts: Dict[str, TermContext] = {
+            it["en"]: {"kind": it["kind"]} for it in items if it.get("kind")
+        }
         cfg = self._ai_config()
         problems = cfg.validate()
         if problems:
@@ -3579,7 +3019,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         self.stateChanged.emit()
 
         def work():
-            return tr.translate(names, plugin="补词")
+            return tr.translate(names, contexts=contexts)
 
         def done(res):
             self._busy = False
@@ -3639,6 +3079,9 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         return os.path.join(DATA_ROOT, "engine_dict", "scoped_popup.json")
 
     def _read_scoped_popup(self):
+        saved = self._store.scoped_popup_overrides
+        if saved is not None:
+            return saved.copy()
         try:
             with open(self._scoped_popup_file(), encoding="utf-8") as handle:
                 value = json.load(handle)
@@ -3708,7 +3151,6 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
 
     @Slot(str, str, str, str, result=bool)
     def saveEffectOption(self, effect, parameter, en, zh):
-        import tempfile
         source = (effect, parameter, en)
         zh = zh.strip()
         if (not all(v and len(v) <= 256 and not any(c in v for c in "\x1f\x00\n\r") for v in source)
@@ -3720,8 +3162,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                 for row in self.captureEffectOptions()):
             self.toast.emit("warn", "未能确认此选项所属参数；请在 AE 展开该下拉再提取。")
             return False
-        path = self._scoped_popup_file()
-        temp = None
+        stored = self._store.scoped_popup_overrides
         try:
             data = self._read_scoped_popup()
             key = "\x1f".join(source)
@@ -3731,22 +3172,13 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                 data[key] = zh
             else:
                 data.pop(key, None)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
-                    dir=os.path.dirname(path), prefix="scoped-popup-", delete=False) as handle:
-                temp = handle.name
-                json.dump(data, handle, ensure_ascii=False)
-            os.replace(temp, path)
-            temp = None
+            self._store.scoped_popup_overrides = data
+            self._store.save(str(self._dictionaryPath))
         except (OSError, ValueError) as exc:
+            self._store.scoped_popup_overrides = stored
             self.toast.emit("error", "保存按效果译名失败：" + str(exc)[:80])
             return False
-        finally:
-            if temp:
-                try:
-                    os.unlink(temp)
-                except OSError:
-                    pass
+        self._hot_reload_notify()
         self.toast.emit("info", "已保存到当前配置。菜单显示需在 AE 中核验。" if engine.profile_runtime_confirmed()
                         else "已保存到当前配置，尚未确认引擎读取。")
         return True
@@ -3893,15 +3325,16 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
 
     @Slot(result=str)
     def openEngineLog(self):
-        """用系统默认编辑器打开引擎日志(自检建议"看日志"时的入口)。"""
+        """用系统默认编辑器打开可用的引擎日志。"""
         p = engine.engine_log_path()
-        if not os.path.exists(p):
-            self.toast.emit("warn", "还没有引擎日志（先启动一次引擎）")
+        if not p:
+            self.toast.emit("warn", "暂时没有可查看的引擎日志")
             return ""
         try:
             os.startfile(p)
         except Exception as exc:
             self.toast.emit("error", "打开失败：%s" % exc)
+            return ""
         return p
 
     @Slot(str, result=str)
@@ -4180,20 +3613,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         return len(self._aiDraft)
 
     def _terms_for_ai(self) -> Dict[str, Dict[str, object]]:
-        """把词典里已有的译文整理成 AI 术语表。
-
-        ★ 2026-10-23：之前 Translator 创建时压根没传 glossary，
-          AI 完全不知道我们已有的译法，同一个词在不同插件里译得五花八门
-          （"Swish Pan" 有"快速摇摄"也有"嗖嗖摇摄"）。
-
-          传进去之后，build_messages -> _pick_glossary 会按本批名字
-          做精确 + 词级匹配，只摘相关的几十条，不会撑爆 prompt。
-
-        只收「短而有术语价值」的条目：
-          · 译文非空
-          · 原文不超过 4 个词（长句子不适合做术语）
-          · 译文不超过 12 字
-        """
+        """从当前词典选出短术语供 AI 参考，排除已知错译。"""
         try:
             res = self._store.resolve()
         except Exception:
@@ -4206,8 +3626,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             en = (k or "").strip()
             if not en or len(en.split()) > 4:
                 continue
-            # 译文跟原文一样的没术语价值
-            if zh.lower() == en.lower():
+            if zh.lower() == en.lower() or check_blacklist(en, zh)[0]:
                 continue
             out[en] = {"zh": zh}
         return out
@@ -4280,20 +3699,26 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
 
         def collect_names():
             """后台：收集待译名（效果名 + 属于勾选插件的参数名）。"""
-            out: List[str] = []
+            from core.nameeditor import suite_of
+
+            contexts: Dict[str, TermContext] = {}
 
             def _already_zh(s: str) -> bool:
                 return any("\u4e00" <= ch <= "\u9fff" for ch in s)
 
             for g in sel_groups:
+                suite = suite_of(g)
                 for f in g.files:
                     dn = f.display_name.strip()
                     if not f.name_editable or not dn:
                         continue
                     if dn in resolved or _already_zh(dn):
                         continue
-                    out.append(dn)
-            n_effect = len(set(out))
+                    context = contexts.setdefault(dn, {"kind": "effect", "plugin": suite})
+                    slot = next((s.length for s in (f.strings or ()) if s.key == "name"), 0)
+                    if slot:
+                        context["gbk_bytes"] = min(slot, context.get("gbk_bytes", slot))
+            n_effect = len(contexts)
 
             n_param = 0
             n_other = 0
@@ -4306,13 +3731,13 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                     hit, miss, _trunc = paramfilter.filter_for_groups(
                         sel_groups, cand)
                     for pname in sorted(hit):
-                        out.append(pname)
+                        contexts.setdefault(pname, {"kind": "enum" if "|" in pname else "param"})
                     n_param = len(hit)
                     n_other = len(miss)
             except Exception:
                 pass
 
-            return [x for x in dict.fromkeys(out) if x], n_effect, n_param, n_other
+            return contexts, n_effect, n_param, n_other
 
         # 向 Translator 传入词典术语。缺少词表时，模型曾将表示甩镜或扫掠的
         # Swish 译成拟声词。_pick_glossary 通过整名和词级匹配只选本批相关术语。
@@ -4324,8 +3749,8 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         self.aiProgressChanged.emit()
 
         def work():
-            names, n_effect, n_param, n_other = collect_names()
-            if not names:
+            contexts, n_effect, n_param, n_other = collect_names()
+            if not contexts:
                 return None
             if n_param or n_other:
                 txt = "待译：效果名 %d 条 + 参数名 %d 条（属于勾选的插件）" % (
@@ -4333,7 +3758,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                 if n_other:
                     txt += "；另有 %d 条属于未勾选的插件，已跳过" % n_other
                 self.toast.emit("info", txt)
-            self._aiProgressText = "准备翻译 %d 条…" % len(names)
+            self._aiProgressText = "准备翻译 %d 条…" % len(contexts)
             self.aiProgressChanged.emit()
 
             def on_prog(p):
@@ -4342,7 +3767,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                 self._aiProgressText = "%d/%d · %s" % (p.done, p.total, p.message[:40])
                 self.aiProgressChanged.emit()
 
-            return tr.translate(names, on_progress=on_prog)
+            return tr.translate(contexts.keys(), contexts=contexts, on_progress=on_prog)
 
         def done(res):
             if res is None:
@@ -4500,7 +3925,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
 
     # ============================================================
     # 实时写入(2026-10-27,A/B/C 三方案):
-    #   效果名运行时写 core/livenames.py · 面板消息刷新 core/palette.py
+    #   效果目录读取 core/livenames.py · 原生面板标题 core/live_hook.py
     #   · 参数全量枚举 core/paramcatalog.py · 版本适配 core/adapter.py
     # 布局与安全配方移植自 After-Effects-Plugin-Localizer(MIT)。
     # ============================================================
@@ -4509,11 +3934,8 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
     _catalogItems: list = []
     _catalogSeen: int = 0
 
-    # ★ 2026-11-06:core/livenames.py(NameSession,写 FLT_FCSpec+0x10)已从
-    #   效果名通道链路彻底摘掉 —— 那个字段是「效果」菜单的数据源(IG5:
-    #   FLT_FCSpec::GetEffectName_MB @0x180066b90 = return this+0x10)。
-    #   现在只保留「只读快照」用它的 Registry,以及写参数名实例槽的
-    #   liveparams.NameTable。
+    # Registry 只读取效果目录。效果汉化写入实例的显示缓存，
+    # 保留 FLT_FCSpec+0x10 的效果菜单原名。
 
     def _live_mapping(self) -> dict:
         """{英文: 中文} 词典映射 —— 按 store.revision 缓存,每拍不重算。
@@ -4532,100 +3954,47 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         self._liveMapCache = (rev, mapping)
         return mapping
 
-    def _live_real_names(self, pid: int) -> set:
-        """AE 注册表里真实存在的完整显示名（只读，按 pid 缓存）。
-
-        ★ 给 JS lookup 区分「重复实例后缀」与「本身就叫 BCC Noise Map 2」：
-          前者 REAL 里没有，才允许拆后缀；后者 REAL 里有，绝不拆。
-        """
+    def _live_registry(self, host):
+        """Read the registered display names and exact match IDs as one snapshot."""
         now = time.monotonic()
-        cache = getattr(self, "_liveRealNamesCache", None)
-        if cache is not None and cache[0] == int(pid):
-            # 启动期注册表会继续增长；不能把首次非空（可能只有内置项）
-            # 永久冻结。稳态 2s 才重读一次，避免每拍全目录解析。
-            if now - float(cache[1]) < 2.0:
-                return set(cache[2])
+        cache = self._liveRegistryCache
+        cached = cache[2] if cache is not None and cache[0] == host else None
+        if cached is not None and now - cache[1] < 2.0:
+            return cached
         names = set()
+        titles = {}
+        ambiguous = set()
         try:
             from core import livenames
             from core.proc import Process
 
-            with Process(int(pid), False) as p:
-                reg = livenames.Registry(p, data_root=DATA_ROOT)
-                for r in reg.records():
-                    disp = (r.get("displayName") or "").strip()
-                    if disp:
-                        names.add(disp)
+            with Process(host[0], False) as process:
+                for row in livenames.Registry(process, data_root=DATA_ROOT).records():
+                    display = (row.get("displayName") or "").strip()
+                    match = row.get("matchName") or ""
+                    if display:
+                        names.add(display)
+                        if match and titles.setdefault(match, display) != display:
+                            ambiguous.add(match)
         except Exception:
-            # 临时 Registry 失败不能把已确认的有效名单清空推给 JS。
-            if cache is not None and cache[0] == int(pid) and cache[2]:
-                return set(cache[2])
-            names = set()
-        self._liveRealNamesCache = (int(pid), now, frozenset(names))
-        return names
+            return cached
+        for match in ambiguous:
+            del titles[match]
+        if not titles:
+            return cached
+        snapshot = (frozenset(names), titles)
+        self._liveRegistryCache = (host, now, snapshot)
+        return snapshot
 
-    def _live_ui_title_ret(self, pid: int) -> int:
-        """仅 25.5.0.4 已知的 Effect Controls 标题绘制 callsite。
-
-        其它版本返回 0，JS 不做标题绘制替换；显示缓存链仍然有效，不会把
-        一个版本的 RVA 盲目用到所有 AE。
-        """
-        try:
-            from core import proc as _proc
-
-            for p in _proc.list_ae_processes():
-                if int(p.get("pid") or 0) == int(pid):
-                    ver = str(p.get("fileVersion") or "")
-                    return 0xA90C3F if ver.startswith("25.5.0.4") else 0
-        except Exception:
-            pass
-        return 0
-
-    def _live_sync_real_names(self, hook, pid: int) -> bool:
-        """注册表启动期增长时把新 REAL 推给已挂 JS，不重挂会话。
-
-        ★ 只有 setreal 真正成功后才提交指纹；失败/异常必须下拍重试，
-          否则首次空目录会把 JS 的 REAL 永久冻结在空集。
-        """
-        real = self._live_real_names(int(pid))
-        sig = frozenset(real)
-        if sig == getattr(self, "_liveRealNamesSig", None):
+    def _live_sync_registry(self, hook, host):
+        snapshot = self._live_registry(host)
+        if snapshot is None or snapshot == self._liveRegistrySig:
             return False
-        try:
-            ok = bool(hook.set_real_names(real))
-        except Exception:
-            ok = False
-        if not ok:
+        names, titles = snapshot
+        if not hook.set_real_names(names, title_names=titles):
             return False
-        self._liveRealNamesSig = sig
+        self._liveRegistrySig = snapshot
         return True
-
-    def _live_plugin_names(self, allowed: set) -> list:
-        """勾了「效果名」通道的插件 → 磁盘上的英文显示名(PiPL)。
-
-        ★ 为什么不用运行时注册表快照当锚点:那一份读出来的是**内存此刻的
-          显示名**,写完中文之后它就变中文了 —— 下一拍再拿去查词典必然
-          查不到,整条通道从此认不出自己改过什么(旧版就是这样把同一个
-          名字反复重写几百遍的)。PiPL 显示名在 .aex 里恒为英文,读一次
-          缓存住就永远是对的。
-        ★ 纯内存读取(库存已在 self._inv 里),毫秒级,不碰 AE 进程。
-        """
-        names = []
-        inv = self._inv
-        if not inv:
-            return names
-        for g in inv.selected():
-            if CH_EFFECT not in g.channels:
-                continue
-            for f in g.files:
-                if not f.name_editable or not f.match_name:
-                    continue
-                if allowed and f.match_name not in allowed:
-                    continue
-                disp = (f.display_name or "").strip()
-                if disp:
-                    names.append(disp)
-        return names
 
     def _live_one_ae(self):
         """恰好一个运行中的 AE → 它的进程信息字典;否则 None。"""
@@ -4640,28 +4009,6 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         if len(procs) > 1:
             return None
         return procs[0]
-
-    def _live_allowed_matchnames(self) -> set:
-        """勾了「效果名」通道且可写的插件 → matchName 集合(protect 黑名单排除)。"""
-        from core.protect import blocked
-
-        allowed = set()
-        if self._inv:
-            for g in self._inv.selected():
-                if CH_EFFECT not in g.channels:
-                    continue
-                for f in g.files:
-                    if not f.name_editable or not f.match_name:
-                        continue
-                    try:
-                        if f.path and blocked(f.path):
-                            continue
-                    except Exception:
-                        pass
-                    allowed.add(f.match_name)
-        return allowed
-
-    # ---------------------------------------------------------- 效果名常驻补写
 
     def _live_auto_allowed(self) -> bool:
         """常驻自动行为(效果名补写/启动预扫)的沙盒闸。
@@ -4731,21 +4078,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             self._liveWatchTick(snapshot[1])
 
     def _liveWatchTick(self, procs=None) -> None:
-        """效果名通道的常驻换名（0.4 秒一拍，只在真实环境启动）。
-
-        语义：开关开着 = 持续生效。每一拍都把「内存里现在有哪些效果实例」与
-        词典对照一遍，把「效果控件」面板标题就地改成中文。
-        ★★ 2026-11-06 起不再写 FLT_FCSpec 注册表（顶部「效果」菜单因此保持
-        英文），也**不再「本会话已写过就永久跳过」**：注册表不写之后，新建的
-        实例出生时是英文标题，必须靠每一拍就地换名 —— 上一版的一次性记账
-        会让之后新加的每个效果永远停在英文名上。
-        ★ 稳态是毫秒级、且**不靠猜**：liveparams 读 parade 对象自己的效果流
-        向量（那才是工程里现存效果的权威清单），每个 parade 两次跨进程小读
-        就能枚举全部效果流 —— 不读 1.5GB，也不写任何字节。新加的效果直接
-        出现在这个向量里，下一拍（0.4 秒）就换名；只有「新图层/新合成」这种
-        新建 parade 的情况才需要一次私有堆增量差分。
-        ★ 失败下一拍重试并至少出声一次（自动路径绝不重启用户的 AE）。
-        """
+        """Keep the managed native effect-title hook in sync with the selected AE host."""
         if getattr(self, "_windowResizing", False):
             return
         # ★ 这里在 Qt 主线程：应用后台线程写下的频率意图，绝不在 worker
@@ -4763,14 +4096,17 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                 self._liveTickDiagAt = _td
                 with open(os.path.join(DATA_ROOT, "tick_diag.log"), "a",
                           encoding="utf-8") as _f:
-                    _f.write("%s tick busy=%s eng=%s inv=%s inflight=%s want=%r\n"
+                    _f.write("%s tick busy=%s eng=%s inv=%s want=%r\n"
                              % (time.strftime("%H:%M:%S"), bool(self._busy),
                                 bool(self._engineBusy), bool(self._inv),
-                                bool(getattr(self, "_liveAutoInflight", False)),
                                 getattr(self, "_effWant", None)))
         except Exception:
             pass
         if not self._live_auto_allowed():
+            return
+        if procs is not None:
+            self._poll_auto_translation(procs)
+        if self._effectWritesSuspended:
             return
         # 语言控制面独立于 effect：即使 effect OFF，也要检测 AE 新 host 并
         # 发送最后 language intent；同 host 不递增 gen。
@@ -4791,47 +4127,12 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                 "等待应用空闲/清单就绪(%s) %s"
                 % (_why, time.strftime("%H:%M:%S")))
             return
-        # 未选中的组仍可能带有 CH_EFFECT。判断自动补写时只检查选中的组，
-        # 避免关闭效果名通道后还给新实例写入译名。
-        from core.inventory import CH_EFFECT as _CH_EFF
-        # 优先使用由 setChannelAuto 记录的显式开关意图。没有记录时读取
-        # channelState()。清单重建期间的瞬时 False 可能让再次启用失败。
-        _want = getattr(self, "_effWant", None)
-        if _want is not None:
-            _eff_on = bool(_want)
-        else:
-            try:
-                _cs = self.channelState()
-                _eff_on = bool(_cs[0]) if _cs else True
-            except Exception:
-                _eff_on = True
-        if not _eff_on:                     # 效果名通道没开
-            self._liveAutoInflight = False  # 清掉可能卡住的在飞标记
-            self._live_hook_stop("tick-off want=%r" % (getattr(self, "_effWant", None),))
-            self._liveSeen.clear()
-            # 旧版将 +0x10 写进工程，重开工程时可能加载已保存的中文标题。
-            # 效果名通道关闭时也执行还原。
-            self._live_revert_tick()
+        enabled, _ = self._live_intent()
+        if not enabled:
+            self._live_hook_stop()
             return
-        # 通道开着才进入写入流程；在飞检查放在这里，关通道不受它阻挡。
-        if (self._liveAutoInflight
-                and time.monotonic() - getattr(self, "_liveAutoInflightAt", 0.0) < 3.0):
+        if self._liveHook is None and self._effect_scope(CH_EFFECT) == frozenset():
             return
-        if self._liveAutoInflight:
-            # ★ 2026-11-08：在飞标记卡住时不能一直静默 return —— 用户开关
-            #   通道后看护拍全被它挡住，表现为「第二遍死活不恢复」。
-            self._liveAutoInflight = False
-            self._live_watch_log("清掉卡住的在飞标记(%s)"
-                                 % (getattr(self, "_liveApplyNote", "") or "-",))
-
-        from core.inventory import CH_EFFECT
-
-        if not any(CH_EFFECT in g.channels for g in self._inv.groups):
-            self._live_watch_log("没有勾选的效果名插件")
-            return                          # 没有可写的插件，无从补写
-        # ★ 每一拍都真的去做:0.4 秒拍只是「节奏」,不是「这一拍跳过」。
-        #   稳态下 liveparams 走 parade 根向量(每个 parade 两次小读)+ 根流
-        #   缓存,实测毫秒级,不做会话记账也能扛住。
         from core import proc as _proc
 
         try:
@@ -4841,21 +4142,11 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             return
         if not procs:
             self._live_watch_log("AE 未运行")
-            self._liveSeen.clear()
             return
         if len(procs) != 1:
             self._live_watch_log("AE 进程数 %d,不唯一" % len(procs))
             return
         p = procs[0]
-        key = (p["pid"], p["creation_time"])
-        # ★ 2026-11-01 的 45 秒稳定窗(批量写名段有堆竞争嫌疑)随 frida 崩溃修复
-        #   一并取消：AE 主窗口就绪就写，宁可让布局校准在目录变动时失败
-        #   (下一拍重试)，也不让用户等。
-        first = self._liveSeen.setdefault(key, time.monotonic())
-        if time.monotonic() - first < self._LIVE_STABLE_SECS:
-            self._live_watch_log("等待 AE 稳定窗(%ss,pid=%s)"
-                                 % (int(self._LIVE_STABLE_SECS), p["pid"]))
-            return
         try:
             _proc.main_window(p["pid"])     # AE 还没起好/有对话框 → 下一拍再试
         except Exception:
@@ -4880,31 +4171,6 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                 threading.Thread(target=_ht, daemon=True).start()
             except Exception:
                 self._liveHookTickBusy = False
-        if (self._liveHook is not None and self._liveHook.running()
-                and not self._liveHook.paused()):
-            # ★ 2026-11-07 晚：挂钩已接管全部写入（读取端 GetDisplayName 负责
-            #   已有实例，写入端 SetDisplayName 负责新加效果）。不再轮询扫内存，
-            #   既省 CPU，也避免分片 discover 每拍几十 MB 的读取拖慢界面。
-            self._liveAutoInflight = False
-            return
-        self._liveAutoInflight = True
-        self._liveAutoInflightAt = time.monotonic()
-        self._live_watch_log("开始自动补写(pid=%s)" % p["pid"])
-        # ★ 2026-11-08：apply 里可能跑几秒（枚举 9000 个区间 + 扫 20MB，实测
-        #   4.9~23.5 秒）。以前是同步跑在 Qt 定时器回调里 → 主线程被占住，
-        #   看护拍整段停摆，用户点开关后几十秒都没反应（表现为「第二遍开
-        #   通道死活不生效」）。改成后台线程，主线程只负责调度。
-        try:
-            # 默认选区恢复的 ON（_effWant is None）也属于当前 generation 0；
-            # 用户随后 OFF（gen1）必须能取消它。真正手动未绑定意图才传 None。
-            _igen = int(getattr(self, "_effGen", 0))
-            threading.Thread(target=self._live_apply, daemon=True,
-                             kwargs={"auto_rename": True, "quiet": True,
-                                     "memo_key": key, "intent_gen": _igen}).start()
-        except Exception as _e:
-            self._liveAutoInflight = False
-            self._live_watch_log("自动补写线程启动失败: %r" % (_e,))
-
     def _live_win32_redraw(self, pid: int) -> int:
         """只发 Win32 重绘消息，绝不移动鼠标/键盘/改选择。"""
         try:
@@ -4951,14 +4217,14 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         def work():
             n = 0
             for _i in range(3):
-                if int(getattr(self, "_liveSessionEpoch", 0)) != _epoch:
+                if self._liveSessionEpoch != _epoch or not self._live_intent_ok(gen, True):
                     return
                 try:
                     self._live_win32_redraw(int(pid))
                 except Exception:
                     pass
                 time.sleep(0.15)
-                if int(getattr(self, "_liveSessionEpoch", 0)) != _epoch:
+                if self._liveSessionEpoch != _epoch or not self._live_intent_ok(gen, True):
                     return
                 try:
                     n = int(hook.invalidate() or 0)
@@ -4973,24 +4239,6 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             threading.Thread(target=work, daemon=True).start()
         except Exception:
             pass
-
-    def _live_hook_catchup(self, gen: int) -> None:
-        """resume 成功后，对「暂停窗口内出生的当前 parade 实例」补一次汉化。
-
-        ★ 不能只把 Python 的 paused 置 False 就算完成：SetDisplayName 已经错过
-          的实例不会因 getter 再被读一次就必然重写。这里排一次后台 _live_apply，
-          它走已修好的 parade 最新根向量，只写显示名缓存，不扫全堆。
-          同一代只排一次；旧代号由 intent_gen 校验自动放弃。
-        """
-        if getattr(self, "_liveHookCatchupGen", None) == gen:
-            return
-        self._liveHookCatchupGen = gen
-        try:
-            self._live_watch_log("挂钩恢复后补写(gen=%s)" % gen)
-            self._live_apply(auto_rename=True, quiet=True, intent_gen=gen)
-        except Exception as exc:
-            self._liveHookCatchupGen = None
-            self._live_watch_log("挂钩恢复后补写失败: %s" % exc)
 
     def _effects_need_window(self):
         hook = getattr(self, "_liveHook", None)
@@ -5031,9 +4279,6 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
     def closeToBackground(self):
         return self.background_session.prepare_language_handoff()
 
-    def rememberBackgroundOnStartup(self):
-        return self.background_session.remember_background_on_startup()
-
     @Slot(result=bool)
     def requestWindowClose(self):
         return self.background_session.request_close()
@@ -5047,6 +4292,7 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                 ev.wait(2.0)
             return
         self._liveShutdown = True
+        self._invalidate_auto_translation(pause=False)
         self._liveSessionEpoch = int(getattr(self, "_liveSessionEpoch", 0)) + 1
         self._effGen = int(getattr(self, "_effGen", 0)) + 1
         self._shutdownEvent = threading.Event()
@@ -5063,16 +4309,13 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
                         return
                     hook = getattr(self, "_liveHook", None)
                     if hook is not None:
-                        try:
-                            ok_stop = hook.stop(
-                                gen=int(getattr(self, "_effGen", 0)))
-                        except TypeError:
-                            ok_stop = hook.stop()
-                        if not ok_stop:
-                            self._live_watch_log(
-                                "shutdown effect stop failed: %s"
-                                % (getattr(hook, "last_error", "") or ""))
-                            return
+                        deadline = time.monotonic() + 1.8
+                        while not hook.stop(gen=self._effGen):
+                            if (hook.last_error not in ("titles", "attaching")
+                                    or time.monotonic() >= deadline):
+                                self._live_watch_log("关闭挂钩未确认: %s" % hook.last_error)
+                                return
+                            time.sleep(0.1)
                     self._liveHook = None
                     self._liveHookSession = None
                     self._liveHookResumedGen = None
@@ -5101,315 +4344,123 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
             pass
         return None
 
-    def _live_session_key(self, pid: int):
-        """AE 身份键：同一 pid 重启也不能沿用旧 hook 的 gen 标记。"""
-        try:
-            from core import proc as _proc
-
-            for p in _proc.list_ae_processes():
-                if int(p.get("pid") or 0) == int(pid):
-                    return (int(pid), int(p.get("creation_time") or 0),
-                            str(p.get("image") or ""))
-        except Exception:
-            pass
-        return (int(pid), 0, "")
-
     def _live_hook_tick(self, pid: int) -> None:
-        """确保 frida「显示名就地汉化」挂钩已挂上（通道开着时）。
-
-        ★ 2026-11-07 真机定案：面板标题读实例显示名缓存，AE 通过导出函数
-          SetDisplayName 填它。挂钩在填充前把英文换成中文 → 加效果瞬间即中文，
-          不再依赖轮询发现新实例。
-        ★ 1 秒节流 + 后台线程；挂不上就静默回退到原来的轮询换名。
-        """
-        if getattr(self, "_liveShutdown", False):
+        """Attach or refresh the managed hook for the current AE and intent."""
+        if self._liveShutdown or self._effectWritesSuspended:
             return
         now = time.monotonic()
-        _hook0 = getattr(self, "_liveHook", None)
-        if (not self._engineBusy
-                and not engine.engine_running()
+        hook = self._liveHook
+        if (not self._engineBusy and not engine.engine_running()
                 and self._engine_intent_allowed()
                 and now - getattr(self, "_effectHostAttempt", 0.0) >= 5.0):
-            # runtime 崩溃/正常 STOP 后即使旧 proxy 对象还在，也不能被
-            # _hook0 is not None 永久挡住 effect-only host 恢复。
             self._effectHostAttempt = now
-            if _hook0 is not None:
-                try:
-                    _hook0.stop()
-                except Exception:
-                    pass
-                self._liveHook = None
-                self._liveHookSession = None
-                self._liveHookStopped = False
+            self._liveHook = None
+            self._liveHookSession = None
+            self._liveHookStopped = False
+            self._liveSessionEpoch += 1
             QTimer.singleShot(0, self.startEngine)
             return
-        _want0, _gen0 = self._live_intent()
-        # ★ 2026-11-09：新 ON / paused 会话必须越过 1 秒节流。否则用户在第 3 轮
-        #   ON 时新增的效果落在「上次 tick 还没满 1 秒」的窗口里，resume 被推迟，
-        #   SetDisplayName 已经错过，之后 running() 又让 tick 早退 → 永久英文。
-        _priority = bool(_want0) and (
-            getattr(self, "_liveHookResumedGen", None) != _gen0
-            or (_hook0 is not None and _hook0.paused())
-            or getattr(self, "_liveHookSession", None) != self._live_session_key(pid))
-        if not _priority and now - getattr(self, "_liveHookAt", 0.0) < 1.0:
+
+        host = self._live_host(pid)
+        session = host_identity(host)
+        if session is None:
+            return
+        want, gen = self._live_intent()
+        if not want:
+            return
+        if self._engineSession.effect_unsupported == (gen, session):
+            return
+        revision = getattr(self._store, "revision", 0)
+        scope = self._effect_scope(CH_EFFECT)
+        needs_ensure = (hook is None or not hook.running()
+                        or self._liveHookSession != session
+                        or self._liveHookRevision != revision
+                        or getattr(self, "_liveHookScope", None) != scope)
+        if (not needs_ensure and self._liveHookResumedGen == gen and not hook.paused()
+                and now - self._liveHookAt < 1.0):
+            return
+        if needs_ensure and self._liveHookSession != session and now - self._liveHookAt < 1.0:
             return
         self._liveHookAt = now
-        # ★ 测试沙盒保护：unittest 里的假 pid（111/77/4242…）绝不能真的
-        #   frida.attach。TestLiveWatch 会 patch _live_auto_allowed 来测
-        #   补写链，但那不代表允许测试进程去挂真实 AE。
-        if "unittest" in sys.modules and getattr(self, "_liveHook", None) is None:
+        if "unittest" in sys.modules and hook is None:
             return
-        # ★ 独立诊断文件（绕开 live_watch.log 的去重/过滤），确认本函数真的被调用
-        try:
-            with open(os.path.join(DATA_ROOT, "hook_diag.log"), "a",
-                      encoding="utf-8") as _f:
-                _f.write("%s tick pid=%s hook=%s\n" % (
-                    time.strftime("%H:%M:%S"), pid,
-                    getattr(getattr(self, "_liveHook", None), "_pid", None)))
-        except Exception:
-            pass
-        # ★★ 2026-11-09：本函数由 _liveWatchTick 的后台线程调用，**自己不再
-        #   另起 work 线程**。旧版外层 _liveHookTickBusy 在 work 线程启动后
-        #   立即复位，下一次看护拍又能进来，于是同一个 hook 上会同时跑
-        #   resume / stats / ensure；和 OFF 分支的 pause/revert 撞在一起时，
-        #   旧线程会在新 ON 之后把 PAUSED 置回 true。现在整段拿 _liveOpLock，
-        #   和 _live_hook_stop 严格串行，且每个 RPC 前后校验意图代号。
+
         with self._liveOpLock:
-            if getattr(self, "_liveShutdown", False):
+            if self._effectWritesSuspended or not self._live_intent_ok(gen, True):
                 return
-            _want, _gen = self._live_intent()
-            if not _want:
-                return
-            _skey = self._live_session_key(pid)
-            # ★ AE 退出重开（PID/creation/image 变化）时，_effGen 仍是同值，
-            #   不能复用旧会话的 resumed/catchup/firstRefresh 标记；否则新 hook
-            #   已 ensure 却被这些 gen 标记跳过，现有/新增效果都永远不补写。
-            if (self._liveHookSession is not None
-                    and self._liveHookSession != _skey):
-                hook_old = getattr(self, "_liveHook", None)
-                if hook_old is not None:
-                    try:
-                        hook_old.stop()
-                    except Exception:
-                        pass
-                self._liveHookResumedGen = None
-                self._liveHookCatchupGen = None
-                self._liveFirstRefreshGen = None
-                self._liveHookStopped = False
+            if self._liveHookSession is not None and self._liveHookSession != session:
                 self._liveHookSession = None
-                self._liveRealNamesSig = None
-                self._liveRealNamesCache = None
-                self._liveTableCache = None
-                self._liveSessionEpoch = int(getattr(self, "_liveSessionEpoch", 0)) + 1
-                self._live_watch_log(
-                    "AE 会话变化，重置 hook 代次标记 pid=%s" % pid)
-            # 先恢复已有的同名会话（即使词典表一时为空，也必须先 resume；
-            # 旧版「表为空就 return」会让第二次 ON 永远恢复不了）。
-            hook = getattr(self, "_liveHook", None)
-            if (self._liveHookSession is None and hook is not None
-                    and hook.running() and hook.pid() == int(pid)):
-                # 兼容已存在 hook 但 session 标记尚未初始化的首拍（迁移/测试）。
-                self._liveHookSession = _skey
-            if hook is not None:
-                try:
-                    if (hook.running() and hook.pid() == int(pid)
-                            and self._liveHookSession == _skey):
-                        need_resume = (hook.paused()
-                                       or getattr(self, "_liveHookResumedGen", None) != _gen)
-                        if need_resume:
-                            ok_re = self._live_hook_resume(
-                                hook, int(getattr(self, "_effGen", 0)))
-                            if ok_re:
-                                self._liveHookResumedGen = _gen
-                                self._remember_effect_receipt(_gen, _skey, True)
-                                self._live_watch_log("挂钩恢复成功(gen=%s)" % _gen)
-                            else:
-                                self._live_watch_log(
-                                    "挂钩恢复失败(将重挂):%s"
-                                    % (getattr(hook, "last_error", "") or "unknown"))
-                        else:
-                            ok_re = True
-                        if ok_re:
-                            _sync_ok = self._live_sync_real_names(hook, pid)
-                            if _sync_ok:
-                                # 注册表从空/部分变成完整：重新排 catchup 和
-                                # 首帧 pane 刷新，不要求用户再拨开关。
-                                self._liveHookCatchupGen = None
-                                self._liveFirstRefreshGen = None
-                            # REAL 没有成功同步时不要用空白名单做一次“成功”补写。
-                            if getattr(self, "_liveRealNamesSig", None):
-                                self._live_hook_catchup(_gen)
-                                self._live_first_refresh(int(pid), _gen)
-                            self._live_hook_stats()
-                            return
-                except Exception as _e:
-                    self._live_watch_log("挂钩恢复异常: %r" % (_e,))
-            try:
-                mapping = self._live_mapping() or {}
-            except Exception:
-                return
-            table = {k: v for k, v in mapping.items()
-                     if k and v and v != k and "|" not in k
-                     and len(k) <= 47 and len(v) <= 47}
-            if not table:
-                return
-            if hook is None:
-                try:
-                    from core.effect_proxy import DisplayHookProxy as DisplayHook
-                except Exception:
-                    return
-                hook = DisplayHook(engine.DATA_ROOT)
-                hook.on_patch = self._live_nudge_after_patch
-                hook.on_ra = self._live_ra_log
-                self._liveHook = hook
-                self._liveHookStopped = False
-            try:
-                _real = self._live_real_names(int(pid))
-                _ui = self._live_ui_title_ret(int(pid))
-                _hsig = (int(getattr(self._store, "revision", 0)),
-                         len(table), hash(frozenset(table.items())),
-                         len(_real), hash(frozenset(_real)),
-                         int(_ui or 0))
-                ok = self._live_hook_ensure(
-                    hook, int(pid), table, _real, _ui,
-                    self._live_host(int(pid)), _hsig,
-                    int(getattr(self, "_effGen", 0)))
-            except Exception as exc:
-                self._live_watch_log("显示名挂钩异常: %s" % exc)
-                return
-            if not ok:
-                self._live_watch_log("显示名挂钩启用失败: %s"
-                                     % (getattr(hook, "last_error", "") or "unknown"))
-                return
-            self._liveHookStopped = False
-            try:
-                self._liveRealNamesSig = frozenset(_real)
-            except Exception:
-                pass
-            if self._liveHookSession != _skey:
-                self._liveHookSession = _skey
                 self._liveHookResumedGen = None
-                self._liveHookCatchupGen = None
                 self._liveFirstRefreshGen = None
-            # attach/ensure 可能耗时；如果这期间用户已经点了关，别再把
-            # 「已启用」写成最终状态，交给 OFF 收尾线程 pause。
-            _want2, _gen2 = self._live_intent()
-            if not _want2 or _gen2 != _gen:
-                return
-            # ensure 只保证 attach + load；再用 resume 明确把 JS 侧 PAUSED
-            # 置 false（也会把 WANT_ZH 置 true），避免脚本里残留暂停态。
-            try:
-                if not self._live_hook_resume(
-                        hook, int(getattr(self, "_effGen", 0))):
-                    self._live_watch_log(
-                        "显示名挂钩恢复失败(将重挂):%s"
-                        % (getattr(hook, "last_error", "") or "unknown"))
+                self._liveRegistrySig = None
+                self._liveSessionEpoch += 1
+            if self._liveLegacyRestoredHost != session:
+                with self._liveWriteLock:
+                    restored, detail = self._restore_stopped_effect_names(
+                        {session}, cancel=lambda: not self._live_intent_ok(gen, True))
+                if not restored:
+                    if detail:
+                        self._live_watch_log(detail)
                     return
-            except Exception as _e:
-                self._live_watch_log("显示名挂钩恢复异常: %r" % (_e,))
+                self._liveLegacyRestoredHost = session
+            if not self._live_intent_ok(gen, True):
                 return
-            _want3, _gen3 = self._live_intent()
-            if not _want3 or _gen3 != _gen:
-                return
-            self._liveHookResumedGen = _gen
-            self._remember_effect_receipt(_gen, _skey, True)
-            self._live_hook_catchup(_gen)
-            self._live_first_refresh(int(pid), _gen)
-            self._live_watch_log("显示名挂钩已启用(pid=%s,gen=%s)" % (pid, _gen))
-            # ★ 冷 parade 发现统一由 _live_hook_catchup -> _live_apply ->
-            #   EffectNameTable._current_roots -> _roots_for_walk 的
-            #   _WALK_BUSY 单 flight 完成（walk(expand=False)）。这里不要再开
-            #   第二条 walk，否则会展开参数树并与统一发现并发。
-            # 挂上后立刻轻推一次重绘：面板重绘会调用 GetDisplayName，
-            # 读取端钩子借此把「已有实例」的英文缓存就地改成中文——
-            # 不需要用户切图层，也不需要全量内存扫描。
-            try:
-                self._live_nudge_after_patch()
-            except Exception:
-                pass
-            # 只写意图；下一次 _liveWatchTick 在 Qt 主线程应用。
-            self._liveWatchWantInterval = 400
-
-    def _live_ra_log(self, d) -> None:
-        """记录 GetDisplayName 的调用点（诊断用：找面板重建入口）。
-
-        ★ 2026-11-07：面板控件持有自己的字符串副本，只有「选择变化」时重建
-          才会重新读 GetDisplayName。要无感触发重建，必须先知道是哪个函数
-          在调 GetDisplayName —— 这里把 hook 采到的调用点写进日志。
-        """
-        try:
-            items = sorted(d.items(), key=lambda kv: -kv[1])[:8]
-            txt = ", ".join("%s x%d" % (k, v) for k, v in items)
-            self._live_watch_log("GetDisplayName 调用点: " + txt)
-        except Exception:
-            pass
-
-    def _live_nudge_after_patch(self, force: bool = False) -> None:
-        """效果名写入/OFF 后，让 AE 真实重绘当前窗口。
-
-        RPC/JS 侧不再调历史 pane 的 UpdateNow/InvalTopic；必须由 Python 发
-        无输入 Win32 RedrawWindow/InvalidateRect（异步，不发 WM_PAINT 同步等待），
-        否则 AE 自绘 Effect Controls 的纹理/缓存不会重画。3 次有界，后台线程。
-        """
-        now = time.monotonic()
-        if not force and now - getattr(self, "_liveNudgeAt", 0.0) < 0.6:
-            return
-        self._liveNudgeAt = now
-        hook = getattr(self, "_liveHook", None)
-        if hook is None or not hook.running():
-            return
-        try:
-            pid = int(hook.pid() or 0)
-        except Exception:
-            pid = 0
-        if not pid:
-            return
-        epoch = int(getattr(self, "_liveSessionEpoch", 0))
-
-        def work():
-            # 2~3 次有界异步标脏：AE 自己下一帧处理，不 UpdateWindow，
-            # 不 RDW_UPDATENOW，不阻塞 Qt，也不重入 frida/UI。
-            for i in range(3):
-                if int(getattr(self, "_liveSessionEpoch", 0)) != epoch:
+            if needs_ensure:
+                with self._liveIntentLock:
+                    was_ready = self._engineSession.effect_receipt == (gen, session, True)
+                    if was_ready:
+                        self._engineSession.effect_receipt = None
+                if was_ready:
+                    self.engineSessionChanged.emit()
+                table = {key: value for key, value in (self._live_mapping() or {}).items()
+                         if key and value and value != key and "|" not in key
+                         and len(key) <= 47 and len(value) <= 47}
+                if not self._live_intent_ok(gen, True):
                     return
-                try:
-                    hook.invalidate()
-                except Exception:
-                    pass
-                try:
-                    self._live_win32_redraw(pid)
-                except Exception:
-                    pass
-                if i < 2:
-                    time.sleep(0.12)
+                if hook is None:
+                    from core.effect_proxy import DisplayHookProxy
 
-        threading.Thread(target=work, daemon=True).start()
+                    hook = DisplayHookProxy(engine.DATA_ROOT)
+                    self._liveHook = hook
+                snapshot = self._live_registry(session)
+                names, titles = snapshot if snapshot is not None else ((), None)
+                if not self._live_intent_ok(gen, True):
+                    return
+                sig = (len(table), hash(frozenset(table.items())), scope)
+                if not hook.ensure(pid, table, names, host=host, sig=sig, gen=gen,
+                                   effect_scope=scope, title_names=titles):
+                    self._live_watch_log("显示名挂钩启用失败: %s"
+                                         % (hook.last_error or "unknown"))
+                    if hook.last_error_code == "title-layout-unsupported":
+                        self._remember_unsupported_effect_layout(gen, session)
+                    return
+                self._liveHookStopped = False
+                self._liveHookScope = scope
+                self._liveHookRevision = revision
+                self._liveHookSession = session
+                # Cached ensure can reuse the script for an unchanged dictionary.
+                # Confirm its catalogue even when ensure did not recreate it.
+                self._liveRegistrySig = None
+                self._liveHookResumedGen = None
 
-    @staticmethod
-    def _live_hook_ensure(hook, pid, table, real, ui, host, sig, gen):
-        try:
-            return bool(hook.ensure(pid, table, real, ui, host=host,
-                                    sig=sig, gen=gen))
-        except TypeError:
-            # Legacy/fake DisplayHook contract used by older tests.
-            try:
-                return bool(hook.ensure(pid, table, real, ui))
-            except TypeError:
-                return bool(hook.ensure(pid, table))
-
-    @staticmethod
-    def _live_hook_pause(hook, gen):
-        try:
-            return bool(hook.pause(gen=gen))
-        except TypeError:
-            return bool(hook.pause())
-
-    @staticmethod
-    def _live_hook_resume(hook, gen):
-        try:
-            return bool(hook.resume(gen=gen))
-        except TypeError:
-            return bool(hook.resume())
+            if not self._live_intent_ok(gen, True):
+                return
+            resume = hook.paused() or self._liveHookResumedGen != gen
+            if resume:
+                if not hook.resume(gen=gen):
+                    self._liveHookRevision = None
+                    self._live_watch_log("显示名挂钩恢复失败: %s" % hook.last_error)
+                    return
+                if not self._live_intent_ok(gen, True):
+                    return
+                self._liveHookResumedGen = gen
+                self._remember_effect_receipt(gen, session, True)
+            changed = (self._live_intent_ok(gen, True)
+                       and self._live_sync_registry(hook, session))
+            if resume or changed:
+                self._liveFirstRefreshGen = None
+                self._live_first_refresh(pid, gen)
+            self._live_hook_stats()
 
     def _live_hook_stats(self) -> None:
         """每 5 秒把挂钩统计写一行日志：哪些名字没被换、哪些容量不够。"""
@@ -5434,214 +4485,74 @@ class AppBackend(WallpaperUiMixin, SettingsUiMixin, QObject):
         if not st:
             self._live_watch_log("挂钩统计为空(脚本未就绪)")
             return
-        try:
-            miss = "、".join((st.get("miss") or [])[:6])
-            caps = "、".join((st.get("caps") or [])[:4])
-            bt = " | ".join(" ".join((f or [])[:4])
-                            for f in (st.get("edbBt") or [])[:2])
-            # 统计行必须每 5 秒落盘（去重会把它当重复吞掉）
-            self._liveWatchLastNote = None
-            self._live_watch_log(
-                "挂钩统计 calls=%s hit=%s patched=%s skip_cap=%s fill=%s/%s topic=%s/%s draw=%s/%s dname=%s panes=%s edb=%s/%s/%s/%s/%s/%s nameErr=%s scriptErr=%s edbBt=%s pauseFix=%s%s%s%s"
-                % (st.get("calls"), st.get("hit"), st.get("patched"),
-                   st.get("skip_cap"), st.get("fillCalls"), st.get("fillPatched"),
-                   st.get("nameCalls"), st.get("namePatched"),
-                   st.get("slotCalls"), st.get("slotPatched"),
-                   st.get("dn"), st.get("panes"),
-                   st.get("edbCalls"), st.get("edbCandidates"),
-                   st.get("edbTitles"), st.get("edbPatched"),
-                   st.get("edbReadFail"), st.get("edbWriteFail"),
-                   st.get("nameErrors"),
-                   str(st.get("script_error") or "")[:80],
-                   bt[:160], st.get("pauseFix"),
-                   (" | 名字样本: " + "、".join((st.get("nameSample") or [])[:3]))
-                   if st.get("nameSample") else "",
-                   (" | 未命中: " + miss) if miss else "",
-                   (" | 容量不足: " + caps) if caps else ""))
-        except Exception:
-            pass
+        self._liveWatchLastNote = None
+        self._live_watch_log(
+            "效果名挂钩：读取=%s 替换=%s 错误=%s 面板=%s 已恢复=%s %s"
+            % (st.get("nameCalls"), st.get("namePatched"), st.get("nameErrors"),
+               st.get("panes"), st.get("pauseSetName"),
+               str(st.get("script_error") or "")[:80]))
 
-    def _live_panel_refresh_jsx(self, pid: int) -> None:
-        """用 ExtendScript 让 AE 重建「效果控件」面板（一次性，后台线程）。
-
-        ★ 2026-11-07 晚：内存里的显示名已写回英文，但面板控件持有一份自己的
-          字符串副本，只有面板重建/切图层才会重读。这里用 AfterFX.exe -r 转交
-          一段脚本「先选另一个图层、再选回来」，AE 自己会重建面板 —— 不靠鼠标、
-          不抢焦点。只在关通道时跑一次（以前每拍都跑，把程序卡死过）。
-        """
-        try:
-            from core import aejsx
-            exe = aejsx.exe_of_pid(int(pid))
-            if not exe:
-                return
-            body = """
-var c = app.project ? app.project.activeItem : null;
-var r = 'no';
-if (c && c.selectedLayers && c.selectedLayers.length > 0) {
-  var L = c.layers, sel = c.selectedLayers[0], other = null;
-  for (var i = 0; i < L.length; i++) {
-    if (L[i] !== sel) { other = L[i]; break; }
-  }
-  if (other) { other.selected = true; sel.selected = true; }
-  else { sel.selected = false; sel.selected = true; }
-  r = 'ok';
-}
-var f = new File('__OUT__');
-if (f) { f.open('w'); f.write(r); f.close(); }
-"""
-            out = aejsx.run_script(exe, body, timeout=12.0,
-                                   out_dir=os.path.join(DATA_ROOT, "out"))
-            self._live_watch_log("关通道后重建面板: %r" % (out,))
-        except Exception as exc:
-            self._live_watch_log("关通道后重建面板失败: %s" % exc)
-
-    def _live_hook_stop(self, reason: str = "", force: bool = False) -> None:
-        """暂停显示名挂钩并还原英文。**幂等 + 串行 + 带意图代号**。
-
-        ★ 2026-11-09 根因修复：旧版每次看护拍（400ms）都新建一个 _bg 线程，
-          每个线程都 pause/revert；用户快速 OFF→ON 时，旧的 OFF 线程可能在
-          新 ON 的 resume 之后才执行，于是 PAUSED 又被置 true、中文又被写回
-          英文 —— 这就是「第一遍正常，反复开关两下后第二遍不汉化」。现在：
-            · _liveHookStopBusy：同一时刻最多一个收尾线程；
-            · _liveHookStopped：完整停过一次就不再每拍重复 RPC；
-            · _liveOpLock：和 _live_hook_tick 的 resume/stats 严格互斥；
-            · 每个阻塞点后都复查 _live_intent()，新 ON 一到立刻放弃，让
-              ON 路径去 resume，绝不把旧意图写回。
-        """
+    def _live_hook_stop(self, reason: str = "") -> None:
+        """Wait for the current OFF request to restore the effect titles."""
         if getattr(self, "_liveShutdown", False):
             return
         _want, _gen = self._live_intent()
-        if _want and not force:
+        if _want or self._liveHookStopBusy:
             return
-        if getattr(self, "_liveHookStopped", False) and not force:
+        control_host = engine.control_status().get("host")
+        current_host = host_identity(control_host)
+        if self._liveHookStopped and (current_host is None or
+                self._engineSession.effect_receipt == (_gen, current_host, False)):
             return
-        # 还没有任何挂钩：不需要为「停」启动线程。之前这里仍会每拍起线程，
-        # 既浪费也让测试/首次启动多出无意义的并发。
-        if getattr(self, "_liveHook", None) is None and not force:
-            _w2, _g2 = self._live_intent()
-            if (not _w2) and _g2 == _gen:
-                self._liveHookStopped = True
-            return
-        if getattr(self, "_liveHookStopBusy", False):
-            return
+        self._liveHookStopped = False
         self._liveHookStopBusy = True
         if reason:
             self._live_watch_log("停止挂钩(%s, gen=%s)" % (reason, _gen))
 
-        def _superseded() -> bool:
-            # 新 ON 已到达或 App 正在退出：后面的还原不能再 resume/重建。
-            return getattr(self, "_liveShutdown", False) or (
-                (not force) and self._live_intent()[0])
-
-        def _mark_stopped(host=None) -> None:
-            # 只有「代号仍是本次 OFF」才记已停用；否则旧线程可能在新 ON 之后
-            # 写脏 _liveHookStopped，让下一轮 OFF 直接早退、根本不去 pause。
-            _w2, _g2 = self._live_intent()
-            if (not _w2) and _g2 == _gen:
-                self._liveHookResumedGen = None
-                self._liveHookStopped = True
-                self._remember_effect_receipt(_gen, host, False)
+        def cancelled() -> bool:
+            return not self._live_intent_ok(_gen, False)
 
         def _bg():
+            complete = False
             try:
                 with self._liveOpLock:
-                    if _superseded():
+                    if cancelled():
                         return
-                    hook = getattr(self, "_liveHook", None)
-                    if hook is None:
-                        _mark_stopped()
+                    hook = self._liveHook
+                    if hook is None and current_host is not None:
+                        from core.effect_proxy import DisplayHookProxy
+
+                        hook = self._liveHook = DisplayHookProxy(engine.DATA_ROOT)
+                    if hook is not None and not hook.restore_titles(
+                            gen=_gen, host=control_host if current_host is not None else None):
+                        self._live_watch_log("等待效果名还原(gen=%s): %s" % (
+                            _gen, getattr(hook, "last_error", "")))
                         return
-                    _pid = 0
-                    try:
-                        _pid = int(hook.pid() or 0)
-                    except Exception:
-                        _pid = 0
-                    # 顺序很重要：先 pause 再还原。还原走 AE 自己的
-                    # SetDisplayName（可能要重新分配缓冲），不先 pause 的话
-                    # 钩子会把英文入参又改成中文。
-                    try:
-                        if not self._live_hook_pause(hook, _gen):
-                            self._live_watch_log(
-                                "OFF pause 未确认(gen=%s): %s"
-                                % (_gen, getattr(hook, "last_error", "")))
-                            return
-                    except Exception as exc:
-                        self._live_watch_log(
-                            "OFF pause 异常(gen=%s): %r" % (_gen, exc))
+                    restored_host = host_identity(hook.restored_host) if hook is not None else None
+                    off_host = host_identity(hook.off_host) if hook is not None else None
+                # Restore caches left by earlier versions after native writes stop.
+                with self._liveWriteLock:
+                    if cancelled():
                         return
-                    if _superseded():
-                        # ON 在我们 pause 期间到达：把刚按下的 PAUSED 立刻恢复，
-                        # 不让「旧的关」成为最终状态。
-                        try:
-                            self._live_hook_resume(
-                                hook, int(getattr(self, "_effGen", 0)))
-                        except Exception:
-                            pass
-                        self._liveHookResumedGen = None
+                    hosts = {restored_host, off_host} - {None}
+                    restored, detail = self._restore_stopped_effect_names(hosts, cancel=cancelled)
+                    if not restored:
+                        if detail:
+                            self._live_watch_log(detail)
                         return
-                    n_rev = 0
-                    try:
-                        n_rev = int(hook.revert_now() or 0)
-                    except Exception:
-                        pass
-                    if _superseded():
-                        try:
-                            self._live_hook_resume(
-                                hook, int(getattr(self, "_effGen", 0)))
-                        except Exception:
-                            pass
-                        self._liveHookResumedGen = None
-                        return
-                    _addrs = []
-                    try:
-                        from core import liveparams as _lp
-                        _addrs = list(((_lp._WALK_CACHE.get(_pid) or {})
-                                       .get("streams") or []))
-                    except Exception:
-                        _addrs = []
-                    n_addr = 0
-                    if _addrs:
-                        # 分块还原并逐块复查意图：单块最多 256 个地址，
-                        # 避免一次 RPC 长时间占着控制锁、把新 ON 的 resume
-                        # 堵到几秒以上。
-                        for _i in range(0, len(_addrs), 256):
-                            if _superseded():
-                                break
-                            try:
-                                _r = hook.revert_addrs(_addrs[_i:_i + 256]) or {}
-                                n_addr += int(_r.get("written") or 0)
-                            except Exception:
-                                pass
-                    if _superseded():
-                        try:
-                            self._live_hook_resume(
-                                hook, int(getattr(self, "_effGen", 0)))
-                        except Exception:
-                            pass
-                        self._liveHookResumedGen = None
-                        return
-                    self._live_watch_log(
-                        "显示名挂钩已暂停(快还原: 账本 %d, 地址 %d, 面板实例 %d 个)"
-                        % (n_rev, n_addr,
-                           hook.panes() if hasattr(hook, "panes")
-                           else getattr(hook, "_panes", 0)))
-                    try:
-                        self._live_nudge_after_patch(force=True)
-                    except Exception:
-                        pass
-                    # ★ 2026-11-09：旧版在 op 锁内现场 walk（15~45 秒）再按
-                    #   地址还原，会把紧随其后的 ON 的 resume 一起堵住，导致
-                    #   「第二遍开通道 30 秒不生效」。walk 缓存为空时不再在
-                    #   OFF 收尾里做慢扫描：pause 后读取端 GetDisplayName 已经
-                    #   按 ZH2EN 返回英文，nudge 一次就能刷新；漏掉的实例由
-                    #   _live_revert_tick 的后台自愈拍补，不再占开关关键路径。
-                    # 只有仍是最新 OFF 意图才记账为「已停用」。若期间变成 ON，
-                    # 不设 _liveHookStopped，下一拍会走 resume 分支。
-                    _mark_stopped(self._liveHookSession)
-            except Exception:
-                pass
+                if cancelled():
+                    return
+                self._remember_effect_receipt(_gen, off_host, False)
+                self._live_watch_log("效果名已还原(gen=%s)" % _gen)
+                complete = True
+            except Exception as exc:
+                self._live_watch_log("效果名还原失败(gen=%s): %r" % (_gen, exc))
             finally:
-                self._liveHookStopBusy = False
+                with self._liveIntentLock:
+                    self._liveHookStopBusy = False
+                    if complete and self._effGen == _gen and not self._liveShutdown:
+                        self._liveHookResumedGen = None
+                        self._liveHookStopped = True
 
         try:
             threading.Thread(target=_bg, daemon=True).start()
@@ -5650,93 +4561,8 @@ if (f) { f.open('w'); f.write(r); f.close(); }
         # 只写意图；不要在 worker 线程直接 setInterval。
         self._liveWatchWantInterval = 400
 
-    def _live_revert_tick(self) -> None:
-        """通道关着时的自愈拍：把内存里已经是中文的标题写回英文。
-
-        ★ 只写实例 +display_off 的显示名缓存（不写 +0x10），所以既不会再把
-          工程写脏，也能清掉历史上写脏的那批。
-        ★ 2 秒节流 + 后台线程：每一拍只是虚表 needle 扫 12MB（约 50ms），
-          不占 UI 线程。
-        """
-        if self._liveRevertBusy:
-            return
-        _want, _gen = self._live_intent()
-        if _want:
-            return
-        now = time.monotonic()
-        # ★ 2026-11-07 晚：挂钩接管后，关通道的还原已由 frida 在卸载前
-        #   原地完成（对象地址都在内存里，不用扫）。这里的扫描只兜底
-        #   「历史遗留/挂钩没挂上」的情况，因此放宽到 10 秒一拍，避免
-        #   每 2 秒读几十 MB 拖慢界面。
-        if now - self._liveRevertAt < 3.0:
-            return
-        from core import proc as _proc
-
-        try:
-            procs = _proc.list_ae_processes()
-        except Exception:
-            return
-        # JSX 转发可能留下额外进程。选用第一个有主窗口的 AE 执行还原。
-        p = None
-        for q in procs:
-            try:
-                if _proc.main_window(q["pid"]):
-                    p = q
-                    break
-            except Exception:
-                continue
-        if p is None:
-            return
-        mapping = self._live_mapping() or {}
-        table = {k: v for k, v in mapping.items() if k and v and v != k}
-        if not table:
-            return
-        self._liveRevertAt = now
-        self._liveRevertBusy = True
-
-        def _cancelled() -> bool:
-            # 新一轮 ON 已到达：旧 OFF 扫描不能再往内存里写英文。
-            return (not self._live_intent_ok(_gen, False))
-
-        def work():
-            from core import liveparams
-            from core.proc import Process
-
-            try:
-                if _cancelled():
-                    return {"cancelled": True, "restored": 0}
-                with Process(int(p["pid"]), True) as proc:
-                    return liveparams.EffectNameTable(
-                        proc, table, data_root=DATA_ROOT).revert(cancel=_cancelled)
-            except Exception as exc:
-                return {"error": "%s: %s" % (type(exc).__name__, exc)}
-
-        def done(res):
-            self._liveRevertBusy = False
-            res = res or {}
-            if res.get("error"):
-                self._live_watch_log("关通道自愈异常:%s" % res["error"][:80])
-                return
-            if res.get("cancelled"):
-                self._live_watch_log("关通道自愈已取消(新意图已到)")
-                return
-            self._live_watch_log(
-                "关通道自愈 %s:restored=%s skipped=%s walked=%s ents=%s"
-                % (__import__("time").strftime("%H:%M:%S"),
-                   res.get("restored"), res.get("skipped"),
-                   res.get("walked"), res.get("ents")))
-
-        self._run(work, done, _silent=True, _toast_fail=False)
-
-    # AE 主窗口就绪后立即补写。早期用 45 秒稳定窗规避崩溃循环，
-    # 后来定位到 Frida trampoline 的 NOP 填充（见 guard_uni）。
-    _LIVE_STABLE_SECS = 0.0
-
     def _live_watch_log(self, note: str) -> None:
-        """效果名常驻补写的诊断日志(状态变化才写一行,<数据根>/live_watch.log)。
-
-        记录每个跳过步骤的原因，便于定位常驻补写在哪个条件等待或失败。
-        """
+        """Log effect-title state changes without repeating identical messages."""
         if note == getattr(self, "_liveWatchLastNote", None):
             return
         self._liveWatchLastNote = note
@@ -5746,466 +4572,6 @@ if (f) { f.open('w'); f.write(r); f.close(); }
                 f.write("%s  %s\n" % (time.strftime("%m-%d %H:%M:%S"), note))
         except Exception:
             pass
-
-    def _live_apply(self, auto_rename: bool = False, quiet: bool = False,
-                    memo_key=None, intent_gen=None):
-        """效果名就地换名:只改「效果控件」面板的效果标题,让顶部「效果」菜单保持英文。
-
-        ★★ 2026-11-06 通道重构(用户硬标准:菜单一定是英文,控件标题是中文):
-          · 只写 TDB_StreamBase 的显示名缓存(效果名流 + display_off:25.x 是
-            0xF0、22.x 是 0xE8),那份 wstring 是「效果控件」标题与界面绘制读的;
-          · **绝不写 FLT_FCSpec+0x10**(原 livenames.NameSession)。IG5 反编译
-            FLT_FCSpec::GetEffectName_MB @0x180066b90 就是 `return this+0x10`,
-            顶部「效果」菜单与新建实例的初始标题全从这儿读 —— 上一版写它,
-            所以菜单跟着一起变中文。现在对它只读不写。
-          · 不再调 aejsx.project_names(AfterFX.exe -r 脚本转发,25 秒超时;
-            用户 AE 2025 的 Pref_SCRIPTING_FILE_NETWORK_SECURITY=0 时必败),
-            名字锚点改用「注册表快照里属于选区插件的英文名」。
-        · auto_rename: 调用方标记「自动路径」,用于日志/记账,不再串跑脚本换名。
-        · quiet: 自动路径 —— 「已经全部是中文」这类无事可做保持安静,
-          硬失败(异常)仍会报错(同会话只报第一次)。
-        · memo_key: 自动补写的会话账本键 (pid, creation_time)。
-          ★ 成功(含「无事可做」)才记账;失败不记,下一拍重试 ——
-          2026-11-01 事故:原版先记账后写入,一次瞬时失败就永久放弃该会话。
-        · intent_gen: 用户点击产生的意图代号。OFF 一到，apply 在每个写入点
-          前都会发现代号变了并停止，避免旧 ON 线程在新 OFF 之后把中文写回。
-          手动路径不传（None）时保持旧语义。
-        """
-        if getattr(self, "_liveShutdown", False):
-            return
-        _epoch = int(getattr(self, "_liveSessionEpoch", 0))
-
-        def table_for(allowed):
-            """{英文原名: 中文} —— 只含选区里勾了「效果名」通道的插件。
-
-            ★ 两个名字来源,合并成一张表:
-              1. 运行时效果注册表的显示名(只读 !)。本版起 +0x10 一个字节都不写,
-                 所以它**永远是英文原名**,和内存里的流名字一字不差(重复实例的
-                 " 2" 后缀由 LiveParams.translate 兜)。
-              2. 磁盘上这些插件的 PiPL 显示名(库存里已缓存的字段,毫秒级)。
-                 注册表读不到时(构建没适配、AE 正在切换状态)靠它兜住,
-                 绝不因为这一步失败就让整条通道罢工。
-            """
-            from core.effects import resolve_effect_name_instance
-
-            mapping = self._live_mapping()
-            if not mapping:
-                return {}
-            names = []
-            complete = False
-            try:
-                from core import livenames
-
-                snap = livenames.read_live(DATA_ROOT)
-                for r in snap.get("effects") or []:
-                    if allowed and r.get("matchName") not in allowed:
-                        continue
-                    disp = (r.get("displayName") or "").strip()
-                    if disp:
-                        names.append(disp)
-                complete = True
-            except Exception:
-                pass                            # 读不到就只用 PiPL 名,不影响主流程
-            names.extend(self._live_plugin_names(allowed))
-            table = {}
-            for disp in names:
-                if not disp or disp in table:
-                    continue
-                zh = resolve_effect_name_instance(disp, "", mapping)
-                if not zh:
-                    zh = mapping.get(disp)
-                if zh and zh != disp:
-                    table[disp] = zh
-            # 「这一份表是不是完整的」——注册表没读到(首个拍 AE 还没加载完)
-            # 时只算半份,不能缓存给整个会话用,否则那些只在注册表里出现的
-            # 名字会一直缺译。
-            return table, complete
-
-        def _cancelled() -> bool:
-            # AE 会话变化后，旧任务的地址/结果一律作废；intent_gen 只在
-            # 自动路径存在时再做最后意图校验（手动 None 保持旧语义）。
-            if int(getattr(self, "_liveSessionEpoch", 0)) != _epoch:
-                return True
-            return (intent_gen is not None
-                    and not self._live_intent_ok(intent_gen, True))
-
-        def work():
-            from core import liveparams
-            from core.proc import Process
-
-            _t0 = time.monotonic()
-            if _cancelled():
-                return {"cancelled": True, "written": 0, "records": []}
-            # ★ 自愈(2026-10-28):构建没适配就先自动适配,再写入 —— 用户
-            #   不需要先去引擎卡点「自动识别与适配」
-            if intent_gen is None:
-                self._ensure_adapted()
-            if _cancelled():
-                return {"cancelled": True, "written": 0, "records": []}
-            _t1 = time.monotonic()
-            allowed = self._live_allowed_matchnames()
-            if not allowed:
-                raise RuntimeError("还没有勾选开了「效果名」通道的插件(翻译页左栏)")
-            procs = self._live_one_ae()
-            if procs is None:
-                raise RuntimeError("没有唯一的运行中 AE,等 AE 启动完成再试")
-            pid = int(procs["pid"])
-            # ★ 名字表按 (AE 会话, 词典版本, 选区) 缓存:注册表 + PiPL 名在一个
-            #   AE 会话里都不会变(本版一个字节都不往注册表写),0.4 秒一拍没必要
-            #   每拍把 AE 的注册表再读一遍。
-            key_t = (pid, getattr(self._store, "revision", 0),
-                     tuple(sorted(allowed)))
-            cache = getattr(self, "_liveTableCache", None)
-            if cache is not None and cache[0] == key_t:
-                table = cache[1]
-            else:
-                table, complete = table_for(allowed)
-                if complete:
-                    # 只在拿到注册表快照时缓存:半份表缓存住会让缺译的名字
-                    # 一直缺到下次改词典。
-                    self._liveTableCache = (key_t, table)
-                else:
-                    self._liveTableCache = None
-            if not table:
-                return {"applied": {}, "unchanged": [], "skipped": [],
-                        "noopReason": "选区里没有可写入的译名(词典没命中,或已经全部是中文)"}
-            if _cancelled():
-                return {"cancelled": True, "written": 0, "records": []}
-            _t2 = time.monotonic()
-            if _cancelled():
-                return {"cancelled": True, "written": 0, "records": []}
-            with Process(pid, True) as p:
-                # ★ data_root 必须给:profile(25.x 的 display_cache=0xF0 /
-                #   root_vtable=0xC5A70)在本机适配文件里,不给就退回 2022 的
-                #   0xE8/0x978F8,一个流都扫不到 —— 这正是「2025 上整条通道
-                #   静默空转」的根因。
-                # ★★ 2026-11-07 真机定案（截屏 + 内存普查双证）：写的是**效果
-                #   实例**的 +display_off 显示名 wstring 缓存（25.5 = 0xF0）。
-                #   ① 实例的 +0x10 根本不是名字（普查 40 条实例全是乱码），
-                #      旧版拿 +0x10 当判据 → 一个实例都认不出（日志 inst=0）；
-                #   ② AE 会将 +0x10 序列化到工程的 fnma chunk，重开工程会保留译名。
-                #      +0xF0 只保留在运行时，适合临时更改标题。
-                #   ③ 面板标题实测跟着 +0xF0 变（2026-11-07 13:2x 截屏）。
-                #   注册表条目（vtable = flt+fc_vtable）只读不写 → 顶部菜单英文。
-                _t3 = time.monotonic()
-                nt = liveparams.EffectNameTable(p, table, data_root=DATA_ROOT)
-                _t4 = time.monotonic()
-                res = nt.apply(sorted(table), cancel=_cancelled)
-                _t5 = time.monotonic()
-                _cost = (_t1 - _t0, _t2 - _t1, _t3 - _t2, _t4 - _t3, _t5 - _t4)
-                if max(_cost) > 0.5:
-                    self._live_watch_log(
-                        "耗时拆解: 适配=%.1fs 名字表=%.1fs 开进程=%.1fs 建表=%.1fs 写入=%.1fs"
-                        % _cost)
-                diag = liveparams.effect_diag()
-            if res.get("cancelled"):
-                return {"cancelled": True, "written": int(res.get("written") or 0),
-                        "records": res.get("records") or [], "diag": ""}
-            if res.get("noopReason"):
-                return {"cancelled": False, "written": 0, "records": [],
-                        "noopReason": res.get("noopReason"), "diag": ""}
-            records = res.get("records") or []
-            if records:
-                # 还原账本(本程序数据目录,不含任何 AE 文件):关通道时按它写回英文
-                liveparams.save_session(DATA_ROOT, pid, records)
-            written = int(res.get("written") or 0)
-            # 启动时的注册表快照会漏掉新实例的名称。用完整词典查找本轮未译名称，
-            # 同一轮重新写入。实测延迟从约一分钟降到一轮（0.4 秒）。
-            _un0 = [n for n in (res.get("untranslated") or []) if n]
-            if _un0 and not _cancelled():
-                try:
-                    _mapping = self._live_mapping() or {}
-                    _extra = {}
-                    for _n in set(_un0):
-                        _zh = _mapping.get(_n)
-                        if not _zh:
-                            try:
-                                from core.effects import resolve_effect_name_instance as _r
-                                _zh = _r(_n, "", _mapping)
-                            except Exception:
-                                _zh = ""
-                        if _zh and _zh != _n:
-                            _extra[_n] = _zh
-                    if _extra:
-                        table.update(_extra)
-                        self._liveTableCache = None
-                        if _cancelled():
-                            return {"cancelled": True, "written": written,
-                                    "records": res.get("records") or [], "diag": ""}
-                        with Process(pid, True) as _p2:
-                            _nt2 = liveparams.EffectNameTable(
-                                _p2, table, data_root=DATA_ROOT)
-                            _r2 = _nt2.apply(sorted(table), cancel=_cancelled)
-                        if _r2.get("cancelled"):
-                            return {"cancelled": True, "written": written,
-                                    "records": res.get("records") or [], "diag": ""}
-                        _w2 = int(_r2.get("written") or 0)
-                        written += _w2
-                        _rec2 = _r2.get("records") or []
-                        if _rec2:
-                            res["records"] = (res.get("records") or []) + _rec2
-                            liveparams.save_session(DATA_ROOT, pid, _rec2)
-                        self._live_watch_log(
-                            "补译新效果名(%d):%s"
-                            % (len(_extra), ",".join(sorted(_extra)[:12])))
-                except Exception as _e2:
-                    self._live_watch_log("补译失败:%s" % str(_e2)[:140])
-            # 同时记录本轮实例与无译名效果，便于区分缺词和写入失败。
-            _un = [n for n in (res.get("untranslated") or []) if n]
-            if _un:
-                self._live_watch_log(
-                    "未译效果名(%d):%s" % (len(set(_un)),
-                                          ",".join(sorted(set(_un))[:24])))
-            _uk = [n for n in (res.get("unknown") or []) if n]
-            if _uk:
-                _sig = ",".join(sorted(set(_uk))[:24])
-                if _sig != getattr(self, "_liveUnknownSig", ""):
-                    self._liveUnknownSig = _sig
-                    self._live_watch_log("未识别效果名(%d):%s" % (len(set(_uk)), _sig))
-            _nm = [n for n in (res.get("names") or []) if n]
-            if _nm:
-                # 只在名单变化时写一行（每 0.4 秒刷一次同样的长名单会拖慢磁盘）
-                _sig = ",".join(sorted(set(_nm)))
-                if _sig != getattr(self, "_liveNameSig", ""):
-                    self._liveNameSig = _sig
-                    self._live_watch_log(
-                        "本拍实例(%d):%s"
-                        % (len(set(_nm)), ",".join(sorted(set(_nm))[:24])))
-            if written:
-                # 只对 CECTitle pane 做原生失效重绘，绝不再 SetCursorPos/鼠标。
-                try:
-                    self._live_nudge_after_patch()
-                except Exception as _e:
-                    self._live_watch_log("CECTitle 失效失败:%s" % str(_e)[:120])
-            # ★ 诊断串:没有它,「扫不到流」和「已经是中文」在日志里一模一样,
-            #   2026-11-06 那版就是靠这一条看出「0 个流」的。
-            from core import liveparams as _lp
-            diag_txt = ("|inst=%s reg=%s other=%s disp=%s miss=%s %s cand=%s "
-                        "scan=%.0fMB/%.2fs skip=%.0fMB") % (
-                diag.get("inst") or 0, diag.get("reg") or 0,
-                diag.get("other") or 0, diag.get("disp") or 0,
-                diag.get("dispmiss") or 0,
-                diag.get("scan") or "-", int(res.get("candidates") or 0),
-                float(_lp._LAST_EFFECT_SCAN.get("mb") or 0),
-                float(_lp._LAST_EFFECT_SCAN.get("secs") or 0),
-                float(_lp._LAST_EFFECT_SCAN.get("skip_mb") or 0))
-            if not written:
-                # 已经全是中文(或本拍没有新的实例)—— 自动路径保持安静,
-                # 手动点「应用」时才提示一句。绝不在这里写注册表兜底。
-                return {"applied": {}, "unchanged": [], "skipped": [],
-                        "written": 0,
-                        "already": int(res.get("already") or 0),
-                        "diag": diag_txt,
-                        "noopReason": "效果标题已经是中文(本拍无改动)"}
-            applied = {r["english"]: r["zh"] for r in records}
-            return {"applied": applied, "unchanged": [], "skipped": [],
-                    "written": written, "already": int(res.get("already") or 0),
-                    "diag": diag_txt}
-
-        def note_fail(msg):
-            # 旧 AE 会话/旧 ON 代的失败不能清新会话的 catchup/inflight，
-            # 也不能弹出旧错误。
-            if int(getattr(self, "_liveSessionEpoch", 0)) != _epoch:
-                self._live_watch_log("忽略旧 AE 会话的补写失败")
-                return
-            if (intent_gen is not None
-                    and not self._live_intent_ok(intent_gen, True)):
-                self._live_watch_log("忽略旧代自动补写失败(gen=%s)" % intent_gen)
-                return
-            # 自动路径:同一会话第一次失败出声,之后静默重试(下一拍再试)
-            self._liveAutoInflight = False
-            if (intent_gen is not None
-                    and getattr(self, "_liveHookCatchupGen", None) == intent_gen):
-                self._liveHookCatchupGen = None  # 允许下一拍 resume 后重试
-            if memo_key is None:
-                self.toast.emit("error", msg.splitlines()[0][:200])
-                return
-            first = memo_key not in self._liveAutoNoisy
-            self._liveAutoNoisy.add(memo_key)
-            if first:
-                self.toast.emit("error", "效果名自动补写失败(会自动重试):"
-                                + msg.splitlines()[0][:160])
-            self._live_watch_log("失败,将重试(pid=%s):%s"
-                                 % (memo_key[0], msg.splitlines()[0][:120]))
-
-        def done(res):
-            # 状态修改前先拒绝旧会话/旧代；失败/完成都不能改新会话标记。
-            if int(getattr(self, "_liveSessionEpoch", 0)) != _epoch:
-                self._live_watch_log("忽略旧 AE 会话的补写完成")
-                return
-            # 旧 ON 的完成结果不能在用户 OFF/新 ON 之后覆盖状态或弹提示。
-            # 只有真正未绑定代次的手动调用（intent_gen=None）保持旧语义。
-            if (intent_gen is not None
-                    and not self._live_intent_ok(intent_gen, True)):
-                self._live_watch_log("忽略旧代自动补写完成(gen=%s)" % intent_gen)
-                return
-            self._liveAutoInflight = False
-            if res.get("cancelled"):
-                # 用户已经点了别的意图；这不是错误，也不要 toast。
-                self._live_watch_log("自动补写已取消(意图代号已变)")
-                return
-            reason = res.get("noopReason") or ""
-            show_effect_feedback = not self._engineSession.stop_status
-            if reason:
-                if "parade" in reason:
-                    # roots 还没热身：允许 catchup 下一拍再排一次，别永久记账。
-                    if (intent_gen is not None
-                            and getattr(self, "_liveHookCatchupGen", None) == intent_gen):
-                        self._liveHookCatchupGen = None
-                    wait_msg = "效果名同步中，稍后自动补写"
-                    if show_effect_feedback and getattr(self, "_status", "") != wait_msg:
-                        self._status = wait_msg
-                        self.stateChanged.emit()
-                    if show_effect_feedback and not quiet:
-                        self.toast.emit("info", wait_msg)
-                    self._live_watch_log(
-                        "效果名同步等待(gen=%s):%s" % (intent_gen, reason))
-                    return
-                if not quiet:
-                    self.toast.emit("warn", reason)
-            else:
-                applied = res.get("applied") or {}
-                unchanged = res.get("unchanged") or []
-                skipped = res.get("skipped") or []
-                parts = ["实时写入 %d 条" % len(applied)]
-                if unchanged:
-                    parts.append("%d 条已是中文" % len(unchanged))
-                if skipped:
-                    parts.append("%d 条未加载" % len(skipped))
-                msg = "、".join(parts)
-                if show_effect_feedback:
-                    self._status = msg
-                    self.stateChanged.emit()
-                    self.toast.emit("info", msg
-                                    + "(面板已刷新;AE 重启后会自动补写,不用再拨开关)")
-                problem = res.get("unwritable")
-                if problem and problem.get("message"):
-                    self.toast.emit("warn", problem["message"])
-                # ★ 自动化(2026-10-29):写完自动刷新「效果和预设」面板
-                try:
-                    self.refreshPalette()
-                except Exception:
-                    pass
-            # ★ 2026-11-06 起不再「成功即永久记账」:注册表不写之后,新建的
-            #   效果实例出生就是英文名,只能靠每一拍就地换名(见 _liveWatchTick)。
-            #   这里只把「这个会话我们已经看过」写进诊断日志,供排障用。
-            if memo_key is not None:
-                self._liveAutoNoisy.discard(memo_key)
-                try:
-                    from core import liveparams as _lp
-
-                    scan = getattr(_lp, "_LAST_SCAN_SECS", 0.0)
-                    mb = getattr(_lp, "_LAST_HEAP_MB", 0.0)
-                except Exception:
-                    scan = mb = 0.0
-                # 只有真的做了全量重扫（>50ms）才记一行，免得日志每秒刷。
-                extra = res.get("diag") or ""
-                if scan > 0.05:
-                    extra += "|重扫%.2fs/%.0fMB" % (scan, mb)
-                # 60ms 一拍，完成行不能每拍都写（IO 会把看护拖慢）。
-                # 只在真有写入、或每 5 秒报一次平安时落盘。
-                import time as _t
-                _last_done = getattr(self, "_liveDoneLogAt", 0.0)
-                _now_done = _t.time()
-                if int(res.get("written") or 0) or _now_done - _last_done > 5.0:
-                    self._liveDoneLogAt = _now_done
-                    # ★ 时间戳保证 note 唯一 —— _live_watch_log 会按内容去重，
-                    #   固定字符串会让「每 5 秒一行」的心跳从第二次起全部丢失。
-                    self._live_watch_log(
-                        "完成 %s(pid=%s):%s%s" % (_t.strftime("%H:%M:%S"),
-                                                  memo_key[0],
-                                                  reason or ("%d 条"
-                                                             % len(res.get("applied") or {})),
-                                                  extra))
-
-        # ★ 自动路径(quiet)一律静默执行:0.4 秒一拍,不能每拍点亮全局忙碌态。
-        self._run(work, done, _busy_text="正在实时写入效果名…",
-                  _silent=bool(quiet),
-                  _toast_fail=memo_key is None,
-                  _on_fail=note_fail if memo_key is not None else None)
-
-    def _live_restore(self, intent_gen=None):
-        """关掉效果名通道:把内存里被换成中文的效果标题写回英文原名。
-
-        ★ 2026-11-07 真机定案：面板标题读的是**效果实例** +display_off 的
-          UTF-16 显示名缓存（截屏 + 内存普查双证），所以这里写的也是它；
-          +0x10 一个字节都不写（写它会被 AE 存进工程，正是上一版「关掉通道
-          重进 AE 仍是中文」的原因）。
-        ★ 两步：① 按会话账本写回本会话改过的；② revert() 扫一遍把「工程
-          文件里带进来的中文」也写回英文（那批账本里没有）。FLT_FCSpec
-          注册表条目（vtable = flt+fc_vtable）从来没写过，顶部菜单不需要还原。
-        ★ intent_gen：OFF 点击的代号。用户马上又点 ON 时，这里每一步都会
-          发现代号已变并放弃，不会把中文又写回英文。
-        """
-        # 先停挂钩，再还原名称。读路径的挂钩仍在时，会在下一次读取时恢复译名。
-        # ★ 2026-11-09：手动 liveRestore 没有代号，force=True 保持原语义；
-        #   开关路径传了代号，由 _live_hook_stop 自己按最新意图判断。
-        self._live_hook_stop("restore", force=(intent_gen is None))
-
-        def _cancelled() -> bool:
-            return (intent_gen is not None
-                    and not self._live_intent_ok(intent_gen, False))
-
-        def work():
-            from core import liveparams
-            from core.proc import Process
-
-            if _cancelled():
-                return {"cancelled": True, "restored": 0}
-            session = liveparams.load_session(DATA_ROOT)
-            records = [r for r in (session.get("records") or []) if r.get("obj")]
-            if not records:
-                return {"restored": 0, "skipped": 0, "oldProcess": False}
-            pid = int(session.get("pid") or 0)
-            try:
-                from core import proc as _proc
-
-                procs = _proc.list_ae_processes()
-            except Exception:
-                procs = []
-            if not procs:
-                # AE 已经退出:内存里的改动随进程消失,账本作废即可
-                liveparams.clear_session(DATA_ROOT)
-                return {"restored": 0, "skipped": 0, "oldProcess": True}
-            if int(procs[0]["pid"]) != pid:
-                liveparams.clear_session(DATA_ROOT)
-                return {"restored": 0, "skipped": 0, "oldProcess": True}
-            if _cancelled():
-                return {"cancelled": True, "restored": 0}
-            mapping = self._live_mapping() or {}
-            table = {k: v for k, v in mapping.items() if k and v and v != k}
-            with Process(pid, True) as p:
-                nt = liveparams.EffectNameTable(p, table, data_root=DATA_ROOT)
-                out = nt.restore(records, cancel=_cancelled)
-                if _cancelled() or out.get("cancelled"):
-                    return {"cancelled": True, "restored": 0}
-                extra = nt.revert(cancel=_cancelled)  # 工程里带进来的中文也要清
-            if _cancelled() or (extra or {}).get("cancelled"):
-                return {"cancelled": True, "restored": 0}
-            if int(out.get("restored") or 0) or int((extra or {}).get("restored") or 0):
-                try:
-                    self._live_nudge_after_patch()
-                except Exception:
-                    pass
-            liveparams.clear_session(DATA_ROOT)
-            out = dict(out or {})
-            out["restored"] = (int(out.get("restored") or 0)
-                               + int((extra or {}).get("restored") or 0))
-            return out
-
-        def done(res):
-            if res.get("cancelled"):
-                self._live_watch_log("关通道还原已取消(新意图已到)")
-                return
-            restored = int(res.get("restored") or 0)
-            if res.get("oldProcess"):
-                self.toast.emit("info", "上次的实时写入属于已退出的 AE,记录已清理")
-            elif restored:
-                self.toast.emit("info", "已还原 %d 条效果名" % restored)
-            else:
-                self.toast.emit("info", "没有需要还原的记录")
-
-        self._run(work, done, _busy_text="正在还原实时效果名…")
 
     @Slot()
     def refreshPalette(self):

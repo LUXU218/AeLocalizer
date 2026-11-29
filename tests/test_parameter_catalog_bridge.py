@@ -10,6 +10,22 @@ from core import adapter, paramcatalog, paramnative, proc
 
 
 class ParameterCatalogBridgeTests(unittest.TestCase):
+    def test_window_guard_is_released_after_a_failed_relay_launch(self):
+        process = SimpleNamespace(pid=123, creation_time=456, image="AfterFX.exe")
+        window_guard = Mock()
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            helper = root / "ae_host_identity.dll"
+            helper.touch()
+            with patch.object(paramnative, "native_root", return_value=root), \
+                    patch.object(paramnative, "_begin_window_guard", return_value=(window_guard, 44)) as begin, \
+                    patch.object(paramnative.subprocess, "Popen", side_effect=OSError("launch failed")):
+                with self.assertRaisesRegex(OSError, "launch failed"):
+                    paramnative.run_native(process, [], action="effectSearch", data_root=root, editor_hwnd=91)
+            begin.assert_called_once_with(helper, 91, 123, 30)
+            window_guard.end_window_guard.assert_called_once_with(91, 123, 44)
+            self.assertEqual(list((root / "ae-bridge").iterdir()), [])
+
     def test_read_only_request_succeeds_with_only_the_identity_helper(self):
         process = SimpleNamespace(pid=123, creation_time=456, image="AfterFX.exe")
         profile = SimpleNamespace(version="26.3.0.87")

@@ -8,24 +8,222 @@
     function permitted(){return new File(request.permit).exists&&new Date().getTime()<request.expires;}
     function quoted(s){return '"'+String(s).replace(/\\/g,'\\\\').replace(/"/g,'\\"').replace(/\r/g,'\\r').replace(/\n/g,'\\n').replace(/[\x00-\x1f]/g,function(c){return '\\u'+('0000'+c.charCodeAt(0).toString(16)).slice(-4);})+'"';}
     function projectToken(){var source=app.project.file?app.project.file.fsName:'unsaved',hash=2166136261;for(var i=1;i<=app.project.numItems;i++)source+='|'+app.project.item(i).id;for(var j=0;j<source.length;j++){hash^=source.charCodeAt(j);hash+=(hash<<1)+(hash<<4)+(hash<<7)+(hash<<8)+(hash<<24);}return (hash>>>0).toString(16);}
-    function selectionState(){
-        var c=app.project.activeItem,rows=[];
+    function selectionState(c){
+        var rows=[];
         if(!(c instanceof CompItem))return {compId:null,layers:[]};
         var layers=c.selectedLayers;
         for(var i=0;i<layers.length;i++){var l=layers[i];rows.push({index:l.index,id:typeof l.id==='number'?l.id:null,name:String(l.name)});}
         rows.sort(function(a,b){return a.index-b.index;});return {compId:c.id,layers:rows};
     }
     function selectionJson(s){var rows=[];for(var i=0;i<s.layers.length;i++){var l=s.layers[i];rows.push('{"index":'+l.index+',"id":'+l.id+',"name":'+quoted(l.name)+'}');}return '{"compId":'+s.compId+',"layers":['+rows.join(',')+']}';}
-    function collectParameters(layer){
+    function effectCatalog(){
+        var list=app.effects,rows=[];
+        for(var i=0;i<list.length;i++){
+            if(!permitted())throw new Error('请求已取消');
+            var entry=list[i];
+            var category=entry.category?String(entry.category):'';
+            if(!category||!entry.matchName||!entry.displayName)continue;
+            rows.push('{"matchName":'+quoted(entry.matchName)+',"displayName":'+quoted(entry.displayName)+',"category":'+quoted(category)+'}');
+        }
+        return rows;
+    }
+    function selectedEffects(comp, selection) {
+        var rows = [], references = {};
+        for (var i = 0; i < selection.layers.length; i++) {
+            if (!permitted()) throw new Error('请求已取消');
+            var layer = selection.layers[i];
+            var stack = comp.layer(layer.index).property('ADBE Effect Parade');
+            if (!stack) continue;
+            var layerEffects = references[layer.index] = [];
+            for (var j = 1; j <= stack.numProperties; j++) {
+                if (!permitted()) throw new Error('请求已取消');
+                var effect = stack.property(j);
+                layerEffects.push(effect);
+                rows.push({
+                    compId: selection.compId, layerIndex: layer.index, layerId: layer.id, layerName: layer.name,
+                    effectIndex: j, matchName: String(effect.matchName), name: String(effect.name)
+                });
+            }
+        }
+        return {rows: rows, references: references};
+    }
+    function readSearchSession() {
+        $.global.AeLocalizerEffectSearch = null;
+        var comp = app.project.activeItem, selected = selectionState(comp), layers = [];
+        for (var i = 0; i < selected.layers.length; i++) layers.push(comp.layer(selected.layers[i].index));
+        result.effects = effectCatalog();
+        var inspected = selectedEffects(comp, selected);
+        result.instances = inspected.rows;
+        result.selectionSnapshot = selected;
+        result.projectToken = request.requestId;
+        // Separate projects can share the same path, item IDs and layer names. Keep the original
+        // AE objects in the script engine so a later edit can check their identity and validity.
+        $.global.AeLocalizerEffectSearch = {
+            token: request.requestId, comp: comp, layers: layers, effects: inspected.references
+        };
+    }
+    function sameAeReference(original, current) {
+        try {
+            return isValid(original) && original === current;
+        } catch (invalidObject) {
+            // AE can throw when a retained scripting reference outlives the native object.
+            return false;
+        }
+    }
+    function matchesEffectSnapshot(reference, row) {
+        try {
+            // AE can return different JavaScript wrappers for one live effect and invalidate
+            // the retained reference when that effect is deleted or its group is rebuilt.
+            return isValid(reference) && reference.propertyIndex === row.effectIndex &&
+                String(reference.matchName) === row.matchName && String(reference.name) === row.name;
+        } catch (invalidObject) {
+            return false;
+        }
+    }
+    function checkedSearchSelection(comp, read) {
+        if (!(comp instanceof CompItem) || !request.projectToken || !read || read.token !== request.projectToken ||
+                !sameAeReference(read.comp, comp)) {
+            throw new Error('工程或合成已变化，请重新打开快速找效果');
+        }
+        var selected = selectionState(comp), snapshot = request.selectionSnapshot;
+        if (!snapshot || selectionJson(selected) !== selectionJson(snapshot) || read.layers.length !== selected.layers.length) {
+            throw new Error('选中的图层已变化，请重新打开快速找效果');
+        }
+        for (var i = 0; i < selected.layers.length; i++) {
+            if (!sameAeReference(read.layers[i], comp.layer(selected.layers[i].index))) {
+                throw new Error('选中的图层已变化，请重新打开快速找效果');
+            }
+        }
+        return selected;
+    }
+    function removeSearchEffect() {
+        var operation = request.operations[0];
+        if (request.operations.length !== 1 || !operation || !(operation.stack instanceof Array)) {
+            throw new Error('请求的效果实例无效');
+        }
+        var read = $.global.AeLocalizerEffectSearch, comp = app.project.activeItem;
+        var selected = checkedSearchSelection(comp, read), inspected = selectedEffects(comp, selected);
+        var current = inspected.rows, layerRows = [];
+        for (var i = 0; i < current.length; i++) {
+            if (current[i].layerIndex === operation.layerIndex) layerRows.push(current[i]);
+        }
+        var index = operation.effectIndex, expected = operation.stack;
+        if (!layerRows[index - 1] || layerRows.length !== expected.length) {
+            throw new Error('图层效果已变化，请重新打开快速找效果');
+        }
+        var target = layerRows[index - 1], identical = 0;
+        for (var j = 0; j < layerRows.length; j++) {
+            var row = layerRows[j], previous = expected[j];
+            if (!previous || row.matchName !== previous.matchName || row.name !== previous.name) {
+                throw new Error('图层效果已变化，请重新打开快速找效果');
+            }
+            if (row.matchName === target.matchName && row.name === target.name) identical++;
+        }
+        // Reordering two identical entries would otherwise leave the same snapshot.
+        if (identical > 1) throw new Error('同一图层有两个名称完全相同的效果，请先在 AE 中给要删除的效果改名');
+        var originalStack = read.effects && read.effects[operation.layerIndex];
+        var original = originalStack && originalStack[index - 1];
+        if (!matchesEffectSnapshot(original, target)) {
+            throw new Error('图层效果已变化，请重新打开快速找效果');
+        }
+        var layer = comp.layer(target.layerIndex);
+        if (layer.locked) throw new Error('请先解锁图层「' + target.layerName + '」');
+        if (!permitted()) throw new Error('请求已取消');
+        app.beginUndoGroup('删除效果');
+        try {
+            original.remove();
+            result.changed = 1;
+        } finally {
+            app.endUndoGroup();
+        }
+        // Removing a property can invalidate AE references to other effects in the same group.
+        read.effects = null;
+        var remaining = selectedEffects(comp, selected);
+        read.effects = remaining.references;
+        result.instances = remaining.rows;
+    }
+    function applySearchEffect(){
+        var match=request.operations[0],active=app.project.activeItem;
+        if(request.operations.length!==1||typeof match!=='string'||!match)throw new Error('请求的效果标识无效');
+        if(!(active instanceof CompItem))throw new Error('请先在 AE 中打开一个合成');
+        checkedSearchSelection(active, $.global.AeLocalizerEffectSearch);
+        var layers=active.selectedLayers;
+        if(!layers.length)throw new Error('请先在合成中选中要添加效果的图层');
+        var available=false,catalog=app.effects;
+        for(var i=0;i<catalog.length;i++){
+            if(catalog[i].category&&String(catalog[i].matchName)===match){available=true;break;}
+        }
+        if(!available)throw new Error('当前 AE 已无法使用这个效果');
+        var targets=[],added=[];
+        for(var j=0;j<layers.length;j++){
+            var stack=layers[j].property('ADBE Effect Parade');
+            if(layers[j].locked||!stack||!stack.canAddProperty(match))throw new Error('所选图层「'+layers[j].name+'」不能添加这个效果');
+            targets.push(layers[j]);
+        }
+        if(!permitted())throw new Error('请求已取消');
+        app.beginUndoGroup('添加效果');
+        try{
+            for(var k=0;k<targets.length;k++){
+                if(!permitted())throw new Error('请求已取消');
+                var effects=targets[k].property('ADBE Effect Parade'),index=effects.numProperties+1;
+                added.push({layer:targets[k],index:index});
+                var inserted=effects.addProperty(match);
+                if(!inserted||String(inserted.matchName)!==match)throw new Error('添加效果后核对失败');
+                added[added.length-1].index=inserted.propertyIndex;
+                result.changed++;
+            }
+        }catch(addError){
+            result.applyRollbackFailed=0;
+            for(var n=added.length-1;n>=0;n--){
+                try{
+                    var applied=added[n],stack=applied.layer.property('ADBE Effect Parade');
+                    if(stack.numProperties<applied.index)continue;
+                    var entry=stack.property(applied.index);
+                    if(!entry||String(entry.matchName)!==match)throw new Error('新增效果的身份已变化');
+                    entry.remove();
+                }catch(removeError){result.applyRollbackFailed++;}
+            }
+            result.changed=result.applyRollbackFailed;
+            throw addError;
+        }finally{app.endUndoGroup();}
+        if(request.collectAddedParameters===true&&permitted()){
+            var addedRead={remaining:1024,until:Math.min(request.expires-250,new Date().getTime()+350)};
+            result.parameters=[];
+            try{
+                for(var a=0;a<added.length;a++){
+                    var addedStack=added[a].layer.property('ADBE Effect Parade');
+                    var addedEffect=addedStack.property(added[a].index);
+                    if(!addedEffect||String(addedEffect.matchName)!==match)throw new Error('新增效果无法重新确认');
+                    collectEffectParameters(addedEffect,true,addedRead);
+                }
+            }catch(readError){result.parameters=null;}
+        }
+    }
+    function collectParameter(effect,param,nested,budget){
+        if(!permitted())throw new Error('请求已取消');
+        if(budget&&(budget.remaining--<=0||new Date().getTime()>=budget.until))throw new Error('已达到参数读取上限');
+        if(param.name)result.parameters.push({id:'['+quoted(effect.matchName)+','+quoted(param.matchName)+']',name:String(param.name)});
+        if(nested&&param.propertyType!==PropertyType.PROPERTY){
+            for(var child=1;child<=param.numProperties;child++)collectParameter(effect,param.property(child),true,budget);
+        }
+    }
+    function collectEffectParameters(effect,nested,budget){
+        for(var paramIndex=1;paramIndex<=effect.numProperties;paramIndex++)collectParameter(effect,effect.property(paramIndex),nested,budget);
+    }
+    function collectParameters(layer,nested,effectFilter){
         if(!permitted())throw new Error('请求已取消');
         var effects=layer.property('ADBE Effect Parade');if(!effects)return;
         for(var effectIndex=1;effectIndex<=effects.numProperties;effectIndex++){
             if(!permitted())throw new Error('请求已取消');
             var effect=effects.property(effectIndex);
-            for(var paramIndex=1;paramIndex<=effect.numProperties;paramIndex++){
-                var param=effect.property(paramIndex);
-                if(param.name)result.parameters.push({id:'['+quoted(effect.matchName)+','+quoted(param.matchName)+']',name:String(param.name)});
+            if(effectFilter){
+                var included=false;
+                for(var ef=0;ef<effectFilter.length;ef++){
+                    if(String(effect.matchName)===effectFilter[ef]){included=true;break;}
+                }
+                if(!included)continue;
             }
+            collectEffectParameters(effect,nested);
         }
     }
     try{
@@ -40,7 +238,12 @@
         result.hostIdentity=actual;stage('start');
         if((request.hostVersion===null&&request.action!=='addEffect')||(request.hostVersion!==null&&String(app.version)!==request.hostVersion))throw new Error('AE 构建不匹配');
         if(request.qaProjects){var owned=false;for(var qi=0;qi<request.qaProjects.length;qi++)if(app.project.file&&app.project.file.fsName.toLowerCase()===new File(request.qaProjects[qi]).fsName.toLowerCase())owned=true;if(!owned)throw new Error('验证只能操作软件自有QA工程');}
-        if(app.project.renderQueue.rendering)throw new Error('请停止渲染后再修改参数名称');
+        if(request.action!=='effectSearch'&&app.project.renderQueue.rendering){
+            if (request.action === 'applyEffect' || request.action === 'removeEffect') {
+                throw new Error('请停止渲染后再操作图层效果');
+            }
+            throw new Error('请停止渲染后再修改参数名称');
+        }
         if(request.action==='instanceCatalog'||request.action==='instanceNames'){
             stage('instances');result.projectToken=projectToken();result.instances=[];
             for(var ci=1;ci<=app.project.numItems;ci++){
@@ -83,6 +286,15 @@
                     }
                 }finally{if(targets.length)app.endUndoGroup();}
             }
+        }else if(request.action==='effectSearch'){
+            stage('collect');
+            readSearchSession();
+        }else if(request.action==='applyEffect'){
+            stage('addEffect');
+            applySearchEffect();
+        }else if(request.action==='removeEffect'){
+            stage('removeEffect');
+            removeSearchEffect();
         }else if(request.action==='addEffect'){
             stage('addEffect');result.skipped=0;
             var match=request.operations[0],title=request.operations.length>1?request.operations[1]:'',active=app.project.activeItem;
@@ -105,15 +317,23 @@
         }else if(request.action==='catalog'||request.action==='selection'){
             stage('collect');result.projectToken=projectToken();
             result.readScope=request.readScope||'project';
-            if(result.readScope!=='selected'&&result.readScope!=='project')throw new Error('未知参数读取范围');
+            if(result.readScope!=='selected'&&result.readScope!=='project'&&result.readScope!=='composition')throw new Error('未知参数读取范围');
             result.parameters=[];
             if(result.readScope==='selected'){
-                result.selectionSnapshot=selectionState();
+                result.selectionSnapshot=selectionState(app.project.activeItem);
                 if(request.action==='catalog'&&result.selectionSnapshot.compId!==null){
                     var selectedComp=app.project.activeItem;
                     for(var si=0;si<result.selectionSnapshot.layers.length;si++)collectParameters(selectedComp.layer(result.selectionSnapshot.layers[si].index));
                 }
-                if(projectToken()!==result.projectToken||selectionJson(selectionState())!==selectionJson(result.selectionSnapshot))throw new Error('读取期间工程或选中图层发生变化，请重新读取参数');
+                if(projectToken()!==result.projectToken||selectionJson(selectionState(app.project.activeItem))!==selectionJson(result.selectionSnapshot))throw new Error('读取期间工程或选中图层发生变化，请重新读取参数');
+            }else if(result.readScope==='composition'&&request.action==='catalog'){
+                var activeComp=app.project.activeItem;
+                if(!(activeComp instanceof CompItem))throw new Error('请先在 AE 中打开要补译的合成');
+                var activeCompId=activeComp.id;
+                for(var activeLayer=1;activeLayer<=activeComp.numLayers;activeLayer++)collectParameters(activeComp.layer(activeLayer),true,request.effectFilter);
+                var currentComp=app.project.activeItem;
+                if(projectToken()!==result.projectToken||!(currentComp instanceof CompItem)||currentComp.id!==activeCompId)throw new Error('读取期间工程或当前合成发生变化，请重新补译');
+                result.selectionSnapshot={compId:activeCompId,layers:[]};
             }else if(request.action==='catalog'){
                 for(var itemIndex=1;itemIndex<=app.project.numItems;itemIndex++){
                     var comp=app.project.item(itemIndex);if(!(comp instanceof CompItem))continue;
@@ -136,7 +356,7 @@
           }
         }
     }catch(e){
-        result.error=String(e);result.rollbackFailed=0;
+        result.error=String(e);result.rollbackFailed=result.applyRollbackFailed||0;
         for(var ij=instanceDone.length-1;ij>=0;ij--){var prior=instanceDone[ij];try{var current=String(prior.target.name);if(current!==prior.after&&current!==prior.before)throw new Error('实例回滚守卫不符');prior.target.name=prior.before;if(String(prior.target.name)!==prior.before)throw new Error('实例回滚回读不符');}catch(instanceRollback){result.rollbackFailed++;}}
         for(var j=done.length-1;j>=0;j--){var prev=done[j];try{if(typeof prev.afterPf==='string'&&typeof prev.beforeDisplay==='string')lib.setLabel(prev.address,prev.guid,prev.parent,prev.afterPf,prev.beforeDisplay,prev.before,prev.after);else lib.setLabel(prev.address,prev.guid,prev.parent,prev.after,prev.before);}catch(rollback){result.rollbackFailed++;}}
     }
@@ -145,6 +365,6 @@
     if(file.open('w')){
         var entries=[];if(result.parameters)for(var r=0;r<result.parameters.length;r++)entries.push('{"id":'+quoted(result.parameters[r].id)+',"name":'+quoted(result.parameters[r].name)+'}');
         var instanceEntries=[];if(result.instances)for(var ri=0;ri<result.instances.length;ri++){var row=result.instances[ri];instanceEntries.push('{"compId":'+row.compId+',"layerIndex":'+row.layerIndex+',"layerId":'+row.layerId+',"layerName":'+quoted(row.layerName)+',"effectIndex":'+row.effectIndex+',"matchName":'+quoted(row.matchName)+',"name":'+quoted(row.name)+'}');}
-        file.write('{"hostIdentity":'+(result.hostIdentity?'{"pid":'+result.hostIdentity.pid+',"creationTime":'+quoted(result.hostIdentity.creationTime)+',"image":'+quoted(result.hostIdentity.image)+'}':'null')+',"changed":'+result.changed+',"requestId":'+quoted(request.requestId||'')+',"action":'+quoted(request.action)+(result.codec?',"codec":'+result.codec:'')+(typeof result.skipped==='number'?',"skipped":'+result.skipped:'')+(result.projectToken?',"projectToken":'+quoted(result.projectToken):'')+(result.readScope?',"readScope":'+quoted(result.readScope):'')+(result.selectionSnapshot?',"selectionSnapshot":'+selectionJson(result.selectionSnapshot):'')+(result.instances?',"instances":['+instanceEntries.join(',')+']':'')+(result.parameters?',"parameters":['+entries.join(',')+']':'')+(result.error?',"error":'+quoted(result.error)+',"rollbackFailed":'+result.rollbackFailed:'')+'}');file.close();
+        file.write('{"hostIdentity":'+(result.hostIdentity?'{"pid":'+result.hostIdentity.pid+',"creationTime":'+quoted(result.hostIdentity.creationTime)+',"image":'+quoted(result.hostIdentity.image)+'}':'null')+',"changed":'+result.changed+',"requestId":'+quoted(request.requestId||'')+',"action":'+quoted(request.action)+(result.codec?',"codec":'+result.codec:'')+(typeof result.skipped==='number'?',"skipped":'+result.skipped:'')+(result.projectToken?',"projectToken":'+quoted(result.projectToken):'')+(result.readScope?',"readScope":'+quoted(result.readScope):'')+(result.selectionSnapshot?',"selectionSnapshot":'+selectionJson(result.selectionSnapshot):'')+(result.effects?',"effects":['+result.effects.join(',')+']':'')+(result.instances?',"instances":['+instanceEntries.join(',')+']':'')+(result.parameters?',"parameters":['+entries.join(',')+']':'')+(result.error?',"error":'+quoted(result.error)+',"rollbackFailed":'+result.rollbackFailed:'')+'}');file.close();
     }
 })();

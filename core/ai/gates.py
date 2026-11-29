@@ -1,18 +1,4 @@
-"""质量闸：AI 产出的每一批译文必须过 6 道检查才进"草稿"。
-
-这是"用户可维护"和"软件乱改我东西"的分界线 —— 没有闸门，AI 的错译会
-直接进词典，用户就再也不敢用了。
-
-六道闸（顺序执行，任一不过就标记原因）：
-  1. JSON 合法      可解析、是数组、每条有 en/zh
-  2. 长度            不超目标编码的可用字节；超了自动缩短并标记
-  3. 术语一致        术语表内词条不得改（strict）
-  4. 禁用错译        历史踩坑表（Right->正确、Fog Color->牙齿颜色 …）
-  5. 未译检测        输出 == 输入（原样返回英文）→ 标记未译，不计成功
-  6. 编码安全        含控制字符 / U+FFFD / emoji → 拒绝该条
-
-通过的进"草稿区"，用户可逐条复核 / 全部接受 / 丢弃。绝不直接写进生效词典。
-"""
+"""校验 AI 译文的原文键、编码、术语和下拉项结构。"""
 from __future__ import annotations
 
 import json
@@ -57,6 +43,8 @@ BAD_TRANSLATIONS: Dict[str, str] = {
     "Force Scene Reset": "强制",
     "Last parameter": "末个 parameter",
     "Upsampling Method": "Upsampling 方法",
+    "Ease In": "Ease 入",
+    "Ease Out": "Ease 出",
     # Wrap 在 AE 的平铺参数里是"拼贴"（词典里已有的整条枚举就是这个译法）
     "Wrap X": "X 环绕",
     "Wrap Y": "Y 环绕",
@@ -66,6 +54,10 @@ _FENCE = chr(96) * 3
 
 _BAD_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffd]")
 _EMOJI = re.compile("[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0001F000-\U0001F2FF]")
+_TRANSLATABLE_MENU_OPTIONS = frozenset({
+    "off", "on", "none", "normal", "lighten", "darken", "multiply",
+    "screen", "difference", "add", "subtract", "overlay",
+})
 
 
 @dataclass
@@ -210,6 +202,24 @@ def check_untranslated(en: str, zh: str) -> bool:
     return zh.strip().lower() == en.strip().lower()
 
 
+def check_option_list(en: str, zh: str) -> str:
+    if "|" not in en and "|" not in zh:
+        return ""
+    original = en.split("|")
+    translated = zh.split("|")
+    if len(original) != len(translated):
+        return "下拉选项数与原文不一致"
+    for source, target in zip(original, translated):
+        source, target = source.strip(), target.strip()
+        if bool(source) != bool(target):
+            return "下拉空项的位置与原文不一致"
+        word = source.casefold()
+        unchanged = word in _TRANSLATABLE_MENU_OPTIONS and word == target.casefold()
+        if unchanged or check_blacklist(source, target)[0]:
+            return "下拉选项「%s」未完整翻译" % source
+    return ""
+
+
 def check_too_short(en: str, zh: str) -> Tuple[bool, str]:
     """闸 4.5：译文短到没有意义。
 
@@ -327,12 +337,12 @@ def run_gates(
     glossary: Optional[Dict[str, Dict[str, object]]] = None,
     slack: int = 0,
 ) -> GateReport:
-    """对一批原始结果跑完 6 道闸。"""
+    """对一批原始结果检查译文，并记录未通过的原因。"""
     glossary = glossary or {}
     rep = GateReport(total=len(raw_items))
 
     for item in raw_items:
-        en = (item.get("en") or "").strip()
+        en = item.get("en") or ""
         zh = (item.get("zh") or "").strip()
 
         # ★ 闸 0：厂商前缀必须保留（S_ / BCC / CC / BCC+ …）
@@ -380,8 +390,15 @@ def run_gates(
         else:
             entry.status = OK
 
-        status, used, reason = (OK, zh, "") if world is None else check_length(
-            en, zh, world, slack=slack)
+        option_error = check_option_list(en, zh)
+        if option_error:
+            status, used, reason = REJECTED, "", option_error
+        elif world is None:
+            status, used, reason = OK, zh, ""
+        else:
+            status, used, reason = check_length(en, zh, world, slack=slack)
+        if status == SHORTENED and (option_error := check_option_list(en, used)):
+            status, reason = REJECTED, option_error
         if status == REJECTED:
             entry.status, entry.reason = REJECTED, reason
             rep.rejected += 1
@@ -409,9 +426,19 @@ def gates_from_text(
     world: Optional[str] = WORLD_UTF8,
     glossary: Optional[Dict[str, Dict[str, object]]] = None,
     slack: int = 0,
+    expected: Optional[List[str]] = None,
 ) -> GateReport:
-    """从模型原始文本跑完闸 1 + 其余 5 道。"""
+    """接受本批原文的唯一精确匹配，避免重复条目掩盖缺词。"""
     items, err = parse_response(text)
     if err:
         return GateReport(total=0, parse_error=err)
+    if expected is not None:
+        by_name = {}
+        repeated = set()
+        for item in items:
+            en = item["en"]
+            if en in by_name:
+                repeated.add(en)
+            by_name[en] = item
+        items = [by_name[en] for en in expected if en in by_name and en not in repeated]
     return run_gates(items, world=world, glossary=glossary, slack=slack)

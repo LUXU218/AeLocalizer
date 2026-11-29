@@ -191,7 +191,7 @@ def build_host_identity_helper(directory: Path, compiler: str) -> Path:
     output = directory / "ae_host_identity.dll"
     subprocess.run([compiler, "-std=c11", "-Os", "-Wall", "-Wextra", "-shared",
                     "-s", "-o", str(output), str(Path(ROOT) / "native/ae_host_identity.c"),
-                    "-lkernel32"], check=True)
+                    "-lkernel32", "-luser32"], check=True)
     return output
 
 

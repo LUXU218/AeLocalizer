@@ -29,7 +29,9 @@ class FakeHook:
         self.stop_calls = 0
         FakeHook.made.append(self)
 
-    def ensure(self, pid, table, real, ui):
+    def ensure(self, pid, table, real, ui, *, effect_scope, title_names, start_paused):
+        self.paused_flag = start_paused
+        self.title_names = title_names
         if FakeHook.block_ensure:
             FakeHook.enter.set()
             FakeHook.release.wait(5)
@@ -64,14 +66,13 @@ class FakeHook:
     def panes(self):
         return 0
 
-    def revert_now(self):
-        return 1
-
-    def revert_addrs(self, addrs):
-        return {"written": 0}
-
-    def set_real_names(self, names):
+    def set_real_names(self, names, title_names=None):
+        self.title_names = title_names
         return True
+
+    def restore_titles(self, *, detaching=True):
+        self.paused_flag = True
+        return {"pending": 0}
 
     def invalidate(self):
         return 1
@@ -96,7 +97,10 @@ class EffectOwnerTest(unittest.TestCase):
                       "payload": {"table": {"A": "中"}, "sig": "s"}})
             with self.assertRaises(RuntimeError):
                 o.handle({"op": "pause", "gen": 2, "host": HOST_B})
+            with self.assertRaisesRegex(RuntimeError, "host-owner-mismatch"):
+                o.handle({"op": "restore", "gen": 2, "host": HOST_B})
         self.assertEqual(FakeHook.made[0].pause_calls, 0)
+        self.assertEqual(o.gen, 1)
 
     def test_invalid_op_does_not_mutate_generation_or_desire(self):
         o = owner()
@@ -115,6 +119,108 @@ class EffectOwnerTest(unittest.TestCase):
                       "payload": {"table": {"A": "中"}, "sig": "s"}})
             with self.assertRaises(RuntimeError):
                 o.handle({"op": "pause", "gen": 4, "host": HOST_A})
+
+    def test_shutdown_drains_written_titles_before_detaching(self):
+        o = owner()
+        o.redraw = mock.Mock()
+        o.log = mock.Mock()
+        with mock.patch("core.live_hook.DisplayHook", FakeHook):
+            o.handle({"op": "ensure", "gen": 1, "host": HOST_A,
+                      "payload": {"table": {"S_GlowRainbow": "S_彩虹辉光"}}})
+        hook = o.hook
+        hook.restore_titles = mock.Mock(side_effect=[
+            {"restored": 1, "pending": 1},
+            {"restored": 1, "restored_panes": 1, "pending": 0},
+        ])
+        self.assertFalse(o.prepare_stop())
+        self.assertIs(o.hook, hook)
+        self.assertEqual(hook.stop_calls, 0)
+        o.redraw.assert_called_once_with(HOST_A["pid"])
+        with self.assertRaisesRegex(RuntimeError, "effect-stopping"):
+            o.handle({"op": "resume", "gen": 2, "host": HOST_A})
+        self.assertTrue(o.prepare_stop())
+        o.stop()
+        self.assertEqual(hook.stop_calls, 1)
+        o.log.assert_called_once_with("effect titles restored: streams=1 panes=1")
+
+    def test_off_restores_titles_and_redraws_before_acknowledging(self):
+        o = owner()
+        o.redraw = mock.Mock()
+        with mock.patch("core.live_hook.DisplayHook", FakeHook):
+            o.handle({"op": "ensure", "gen": 1, "host": HOST_A})
+        hook = o.hook
+        hook.restore_titles = mock.Mock(side_effect=[
+            {"restored": 1, "pending": 1},
+            {"restored": 1, "pending": 0},
+        ])
+        req = {"op": "restore", "gen": 2, "host": HOST_A}
+
+        self.assertEqual(o.handle(req), {"ok": False, "pending": "titles"})
+        o.redraw.assert_called_once_with(HOST_A["pid"])
+        self.assertEqual(o.handle(req), {"ok": True, "host": HOST_A})
+        self.assertEqual(hook.restore_titles.call_args_list, [mock.call(detaching=False)] * 2)
+        self.assertEqual(hook.stop_calls, 0)
+        self.assertEqual(o.handle({"op": "resume", "gen": 3, "host": HOST_A}), {"ok": True})
+        with self.assertRaisesRegex(RuntimeError, "stale-effect-gen"):
+            o.handle(req)
+        self.assertEqual(hook.restore_titles.call_count, 2)
+
+    def test_explicit_stop_requires_native_restoration_before_unload(self):
+        o = owner()
+        with mock.patch("core.live_hook.DisplayHook", FakeHook):
+            o.handle({"op": "ensure", "gen": 1, "host": HOST_A})
+        hook = o.hook
+        req = {"op": "stop", "gen": 2, "host": HOST_A}
+        self.assertFalse(o.handle(req)["stopped"])
+        self.assertEqual(hook.stop_calls, 0)
+        self.assertTrue(o.handle(req)["stopped"])
+        self.assertEqual(hook.stop_calls, 1)
+
+    def test_dictionary_replacement_drains_old_pane_records(self):
+        o = owner()
+        first = {"op": "ensure", "gen": 1, "host": HOST_A,
+                 "payload": {"sig": "old", "table": {"Glow": "发光"}}}
+        latest = dict(first, gen=2, payload={"sig": "new", "table": {"Glow": "新译文"}})
+        with mock.patch("core.live_hook.DisplayHook", FakeHook):
+            o.handle(first)
+            hook = o.hook
+            hook.restore_titles = mock.Mock(side_effect=[{"pending": 1}, {"pending": 0}])
+            with self.assertRaisesRegex(RuntimeError, "effect-restore-pending"):
+                o.handle(latest)
+            self.assertIs(o.hook, hook)
+            self.assertEqual(hook.stop_calls, 0)
+            self.assertTrue(o.handle(latest)["running"])
+        self.assertIsNot(o.hook, hook)
+        self.assertEqual(hook.stop_calls, 1)
+        self.assertTrue(o.hook.paused())
+
+    def test_off_during_attach_keeps_the_script_until_titles_restore(self):
+        o = owner()
+        FakeHook.block_ensure = True
+        req = {"op": "restore", "gen": 2, "host": HOST_A}
+        errors = []
+
+        def ensure():
+            try:
+                o.handle({"op": "ensure", "gen": 1, "host": HOST_A})
+            except RuntimeError as exc:
+                errors.append(str(exc))
+
+        with mock.patch("core.live_hook.DisplayHook", FakeHook):
+            worker = threading.Thread(target=ensure)
+            worker.start()
+            try:
+                self.assertTrue(FakeHook.enter.wait(2))
+                self.assertEqual(o.handle(req), {"ok": False, "pending": "attaching"})
+            finally:
+                FakeHook.release.set()
+                worker.join(3)
+        self.assertEqual(errors, ["stale-effect-gen"])
+        self.assertIs(o.hook, FakeHook.made[0])
+        self.assertEqual(o.hook.stop_calls, 0)
+        o.hook.restore_titles = mock.Mock(return_value={"pending": 0})
+        self.assertEqual(o.handle(req), {"ok": False, "pending": "titles"})
+        self.assertEqual(o.handle(req), {"ok": True, "host": HOST_A})
 
     def test_blocked_ensure_then_off_is_stale(self):
         o = owner()
@@ -202,6 +308,111 @@ class ProxyWireGenTest(unittest.TestCase):
 
 
 class ProxyNegativeAckTest(unittest.TestCase):
+    def test_timed_out_ensure_restores_verified_owner_on_old_or_first_attachment(self):
+        for previous in (None, HOST_A):
+            with self.subTest(previous=previous):
+                runtime = owner()
+                runtime.host_status = lambda host: "dead" if host == HOST_A else "alive"
+
+                def call(op, payload=None, host=None, gen=0):
+                    result = runtime.handle(dict(op=op, payload=payload, host=host, gen=gen))
+                    if op == "ensure" and host == HOST_B:
+                        raise TimeoutError("simulated lost acknowledgement")
+                    return result
+
+                proxy = DisplayHookProxy("tmp")
+                proxy._client = mock.Mock(call=mock.Mock(side_effect=call))
+                with mock.patch("core.live_hook.DisplayHook", FakeHook):
+                    if previous:
+                        self.assertTrue(proxy.ensure(100, {"A": "甲"}, host=HOST_A, gen=1))
+                    self.assertFalse(proxy.ensure(200, {"B": "乙"}, host=HOST_B, gen=1))
+                self.assertEqual(runtime.host, HOST_B)
+                self.assertTrue(runtime.hook.paused(), "a lost ensure must not enable writes")
+                self.assertFalse(proxy.restore_titles(gen=2, host=previous))
+                self.assertIsNone(proxy.restored_host)
+                self.assertIsNone(proxy.off_host)
+                self.assertTrue(proxy.restore_titles(gen=2))
+                self.assertEqual(proxy.restored_host, HOST_B)
+
+    def test_new_host_off_receipt_waits_for_old_owner_to_drain(self):
+        runtime = owner()
+        runtime.host_status = lambda host: "alive"
+
+        def call(op, payload=None, host=None, gen=0):
+            return runtime.handle(dict(op=op, payload=payload, host=host, gen=gen))
+
+        proxy = DisplayHookProxy("tmp")
+        proxy._client = mock.Mock(call=mock.Mock(side_effect=call))
+        with mock.patch("core.live_hook.DisplayHook", FakeHook):
+            self.assertTrue(proxy.ensure(100, {"A": "甲"}, host=HOST_A, gen=1))
+            self.assertFalse(proxy.ensure(200, {"B": "乙"}, host=HOST_B, gen=1))
+        hook = runtime.hook
+        hook.restore_titles = mock.Mock(side_effect=[{"pending": 1}, {"pending": 0}])
+        self.assertFalse(proxy.restore_titles(gen=2, host=HOST_B))
+        self.assertIsNone(proxy.off_host)
+        self.assertTrue(proxy.restore_titles(gen=2, host=HOST_B))
+        self.assertEqual(proxy.restored_host, HOST_A)
+        self.assertEqual(proxy.off_host, HOST_B)
+        self.assertEqual(hook.restore_titles.call_count, 2)
+
+    def test_new_host_off_receipt_after_dead_owner_leaves_no_native_writes(self):
+        runtime = owner()
+        with mock.patch("core.live_hook.DisplayHook", FakeHook):
+            runtime.handle({"op": "ensure", "gen": 1, "host": HOST_A})
+        hook = runtime.hook
+        hook.restore_titles = mock.Mock()
+        runtime.check_host = lambda host: host if host == HOST_B else None
+        runtime.host_status = lambda host: "dead" if host == HOST_A else "alive"
+
+        req = {"op": "restore", "gen": 2, "host": HOST_B}
+        self.assertEqual(runtime.handle(req),
+                         {"ok": True, "host": HOST_B, "restored_host": HOST_A})
+        hook.restore_titles.assert_not_called()
+
+    def test_off_receipt_cannot_be_rebound_to_unverified_host(self):
+        runtime = owner()
+        runtime.check_host = lambda host: host if host == HOST_A else None
+        with mock.patch("core.live_hook.DisplayHook", FakeHook):
+            runtime.handle({"op": "ensure", "gen": 1, "host": HOST_A})
+        req = {"op": "restore", "gen": 2, "host": HOST_B,
+               "payload": {"previous_host": HOST_A}}
+        self.assertFalse(runtime.handle(req)["ok"])
+        self.assertEqual(runtime.handle(req), {"ok": True, "host": HOST_A})
+
+    def test_registry_update_forwards_match_pairs_to_existing_hook(self):
+        runtime = owner()
+
+        def call(op, payload=None, host=None, gen=0):
+            return runtime.handle(dict(op=op, payload=payload, host=host, gen=gen))
+
+        proxy = DisplayHookProxy("tmp")
+        proxy._client = mock.Mock(call=mock.Mock(side_effect=call))
+        with mock.patch("core.live_hook.DisplayHook", FakeHook):
+            self.assertTrue(proxy.ensure(100, {"A": "甲"}, host=HOST_A, gen=1,
+                                         title_names={"first": "A"}))
+            hook = runtime.hook
+            self.assertEqual(hook.title_names, {"first": "A"})
+            self.assertTrue(proxy.set_real_names({"A"}, {"later": "A"}))
+            self.assertIs(runtime.hook, hook)
+            self.assertEqual(hook.title_names, {"later": "A"})
+
+    def test_native_layout_codes_are_bound_to_the_ensure_host(self):
+        runtime = owner()
+
+        def call(op, payload=None, host=None, gen=0):
+            return runtime.handle(dict(op=op, payload=payload, host=host, gen=gen))
+
+        proxy = DisplayHookProxy("tmp")
+        proxy._client = mock.Mock(call=mock.Mock(side_effect=call))
+        for code in ("title-host-not-ready", "title-layout-unsupported"):
+            hook = mock.Mock(last_error="registration diagnostic", last_error_code=code)
+            hook.ensure.return_value = False
+            with mock.patch("core.live_hook.DisplayHook", return_value=hook):
+                self.assertFalse(proxy.ensure(100, {"A": "甲"}, host=HOST_A, gen=1))
+            self.assertEqual(proxy.last_error_code, code)
+            self.assertEqual(proxy.last_error, "registration diagnostic")
+            self.assertIsNone(runtime.hook)
+
     def test_negative_pause_resume_do_not_publish_state(self):
         class C:
             def __init__(self, *a, **k):

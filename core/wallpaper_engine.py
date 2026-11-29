@@ -47,7 +47,6 @@ import json
 import os
 import re
 import struct
-import subprocess
 import sys
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
@@ -542,39 +541,6 @@ def find_ffmpeg() -> str:
         if os.path.isfile(c):
             return c
     return ""
-
-
-def _run_ffmpeg_frame(ffmpeg: str, video: str, out_png: str,
-                      max_width: int = MAX_WIDTH, timeout: int = 90) -> bool:
-    """用 ffmpeg 抽一帧到 out_png。
-
-    ★ 先跳 1 秒再抽：很多视频开头是黑场淡入，抽第 0 帧会得到一张全黑背景。
-      视频短于 1 秒时退回第 0 帧。
-    ★ 不用管道（本项目的运行环境里子进程管道有历史问题）；输出直接落文件，
-      判据是「ffmpeg 正常退出且文件非空」—— 只看文件在不在会把半张残图当成功。
-    """
-    if not ffmpeg or not os.path.isfile(video):
-        return False
-    for ss in ("1", "0"):
-        try:
-            if os.path.exists(out_png):
-                os.unlink(out_png)
-        except OSError:
-            pass
-        args = [
-            ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-ss", ss, "-i", video,
-            "-frames:v", "1", "-an",
-            "-vf", "scale='min(%d,iw)':-2" % max_width,
-            out_png,
-        ]
-        try:
-            proc = subprocess.run(args, capture_output=True, timeout=timeout)
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if proc.returncode == 0 and os.path.isfile(out_png) and os.path.getsize(out_png) > 1024:
-            return True
-    return False
 
 
 def _image_size(path: str) -> Tuple[int, int]:

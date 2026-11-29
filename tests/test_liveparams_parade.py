@@ -176,11 +176,6 @@ class ParadeDiscoveryTests(unittest.TestCase):
                                     self._fake_write)
         patcher.start()
         self.addCleanup(patcher.stop)
-        old_memo = dict(liveparams._EFFECT_OBJ_MEMO)
-        liveparams._EFFECT_OBJ_MEMO.clear()
-        self.addCleanup(lambda: (liveparams._EFFECT_OBJ_MEMO.clear(),
-                                 liveparams._EFFECT_OBJ_MEMO.update(old_memo)))
-
         # 模拟第 1 轮缓存：只有初始对象
         nt._current_roots()
         liveparams._WALK_CACHE[int(self.p.pid)] = {
@@ -189,9 +184,9 @@ class ParadeDiscoveryTests(unittest.TestCase):
         # ON 期间新增同 parade 的实例（带 3 序号），不重扫堆
         new_root = self._add_root(len(self.fake.effects), "S_Glow 3")
         self._put_display(new_root, "S_Glow 3")
-        with mock.patch.object(nt, "scan",
-                               side_effect=AssertionError("不该全堆扫描")):
+        with mock.patch.object(liveparams, "iter_heap_regions") as scan:
             res1 = nt.apply(["S_Glow"])
+        scan.assert_not_called()
         self.assertEqual(nt.read_display(new_root), "S_发光 3", res1)
 
         # OFF：全部还原英文（revert 也会刷新当前 parade 根向量）
@@ -199,9 +194,9 @@ class ParadeDiscoveryTests(unittest.TestCase):
         self.assertEqual(nt.read_display(new_root), "S_Glow 3")
 
         # 第二次 ON：缓存里仍可能只有旧 roots，但必须重新从 parade 读到新流
-        with mock.patch.object(nt, "scan",
-                               side_effect=AssertionError("第二次 ON 不该全堆扫描")):
+        with mock.patch.object(liveparams, "iter_heap_regions") as scan:
             res2 = nt.apply(["S_Glow"])
+        scan.assert_not_called()
         self.assertEqual(nt.read_display(new_root), "S_发光 3", res2)
         self.assertIn(new_root, {e.obj for e in nt._walk_pass()})
 

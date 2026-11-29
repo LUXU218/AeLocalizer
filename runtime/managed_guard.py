@@ -121,6 +121,7 @@ def _write_capture(out_dir, obs):
         enum = sorted(obs.get("enum_seen") or {})
         rows = obs.get("diagnostics") or []
         scopes = obs.get("scopes") or []
+        definitions = obs.get("popup_definitions") or []
     except Exception as exc:
         _log("capture build failed: %r" % (exc,))
         return False
@@ -129,7 +130,9 @@ def _write_capture(out_dir, obs):
                           ("renamed_names.json", applied),
                           ("rename_miss.json", miss),
                           ("enum_missing.json", enum),
-                          ("label_diagnostics.json", {"rows": rows, "miss": miss, "scopes": scopes})):
+                          ("label_diagnostics.json", {"rows": rows, "miss": miss,
+                                                      "scopes": scopes, "host": obs.get("host"),
+                                                      "popup_definitions": definitions})):
         if not _atomic_json(os.path.join(out_dir, name), payload):
             ok = False
     return ok
@@ -386,11 +389,14 @@ class LanguageEngine:
             return {}
         if not obs:
             return {}
+        obs["host"] = dict(self.host or {})
         try:
             enums = dict(obs.get("enum_seen") or {})
             records = getattr(self.popup, "records", None) or []
-            scopes = list(obs.get("scopes") or [])
-            scoped_keys = {(x.get("effect"), x.get("parameter"), x.get("en")) for x in scopes if isinstance(x, dict)}
+            scopes = [dict(x, source="paint") for x in obs.get("scopes") or []
+                      if isinstance(x, dict)]
+            scoped_keys = {(x.get("effect"), x.get("parameter"), x.get("en")) for x in scopes}
+            definitions = {}
             for rec in records:
                 effect = str(rec.get("effectMatchName") or "")
                 parameter = str(rec.get("matchName") or "")
@@ -400,10 +406,21 @@ class LanguageEngine:
                         options = original.decode(self.popup.encoding).split("|")
                     except (UnicodeError, AttributeError):
                         options = []
+                    capacity = int(rec.get("capacity") or 0)
+                    definition_key = (effect, parameter, tuple(options))
+                    if options and capacity > 0 and len(definitions) < 1024:
+                        previous = definitions.get(definition_key)
+                        if previous is None or capacity < previous["capacity"]:
+                            definitions[definition_key] = {
+                                "effect": effect, "parameter": parameter, "options": options,
+                                "encoding": self.popup.encoding, "capacity": capacity,
+                                "display_only": bool(getattr(self.popup, "display_only", False)),
+                            }
                     for label in options:
                         key = (effect, parameter, label.strip())
                         if len(scopes) < 3000 and key[2] and key not in scoped_keys:
-                            scopes.append({"effect": key[0], "parameter": key[1], "en": key[2]})
+                            scopes.append({"effect": key[0], "parameter": key[1], "en": key[2],
+                                           "source": "definition"})
                             scoped_keys.add(key)
                 for raw in str(rec.get("text") or "").split("|"):
                     opt = " ".join(raw.split())
@@ -414,6 +431,7 @@ class LanguageEngine:
                     enums.setdefault(opt, 1)
             obs["enum_seen"] = enums
             obs["scopes"] = scopes
+            obs["popup_definitions"] = list(definitions.values())
             # Popup records change without touching the draw revision.
             obs["rev"] = int(obs.get("rev") or 0) + len(records)
         except Exception as exc:
@@ -471,9 +489,26 @@ class LanguageEngine:
             obj = json.loads(base_bytes.decode("utf-8"))
             if not isinstance(obj, dict):
                 return {}, "not-dict"
-            mapping = {str(k): str(v) for k, v in obj.items() if k and v and "\x1f" not in k}
+            scope_key = "\x1fplugin_scope"
+            mapping = {}
+            if scope_key in obj:
+                scope = obj[scope_key]
+                if (not isinstance(scope, list) or any(
+                        not isinstance(name, str) or not name or "\x1f" in name
+                        for name in scope)):
+                    return {}, "invalid-plugin-scope"
+                mapping[scope_key] = scope
+            for key, value in obj.items():
+                if not key or not isinstance(value, str) or not value:
+                    continue
+                parts = key.split("\x1f")
+                if len(parts) == 1:
+                    mapping[key] = value
+                elif (all(parts) and (len(parts) == 3 or len(parts) == 4 and parts[0] == "param")
+                      and len(value) <= 120 and not any(c in value for c in "|\n\r\x00\x1f")):
+                    mapping[key] = value
             scoped = None
-            if scoped_bytes is not None:
+            if scoped_bytes is not None and obj.get("\x1fscoped_popup_in_payload") is not True:
                 try:
                     scoped = json.loads(scoped_bytes.decode("utf-8"))
                 except ValueError:
@@ -505,11 +540,12 @@ class LanguageEngine:
         # Valid empty JSON is a real "no translations" payload: publish it and
         # clear the cache. Only read/parse errors preserve the last good map.
         changed = new is not self.mapping
+        if changed and self.draw is not None and not self.draw.set_map(new):
+            self.map_error = self.draw_error = "draw-map-rejected"
+            return False
         self.mapping = new
         self.map_error = ""
         self.draw_error = ""
-        if changed and self.draw is not None:
-            self.draw.set_map(self.mapping)
         return True
 
     def _afterfxlib(self, pid):
@@ -1004,13 +1040,6 @@ class LanguageEngine:
         return True
 
 
-def _copy_language_progress(state, lang):
-    """Mirror the row/background split into the control status on every tick."""
-    state.rows_pending = bool(getattr(lang, "rows_pending", False))
-    state.background_discovery_pending = bool(
-        getattr(lang, "background_discovery_pending", False))
-
-
 def _language_poll_interval(mode, popup):
     return 0.30 if mode == "on" and popup is not None else 1.0
 
@@ -1075,6 +1104,7 @@ class ControlState:
         self.stop_stage = ""
         self.stop_reason = ""
         self.stop_detail = ""
+        self.effect_restore_pending = False
 
     def _host_key(self, h):
         return "%s|%s|%s" % (h.get("pid"), h.get("ctime"), h.get("image", ""))
@@ -1109,9 +1139,6 @@ class ControlState:
             return "unknown"
         return "alive"
 
-    def _host_alive(self):
-        return self._host_status() == "alive"
-
     def status(self, runtime_pid, runtime_ctime, ready=True):
         return {
             "protocol": PROTOCOL, "control_version": CONTROL_VERSION,
@@ -1135,6 +1162,7 @@ class ControlState:
             "map_error": self.map_error,
             "stop_stage": self.stop_stage, "stop_reason": self.stop_reason,
             "stop_detail": self.stop_detail,
+            "effect_restore_pending": self.effect_restore_pending,
             "session_lost": self.session_lost,
             "request_id": self.request_id, "updated": time.time(),
         }
@@ -1309,22 +1337,28 @@ def main(argv):
     last_capture_rev = -1
     stopping = False
     stopped = False
+
+    def prepare_shutdown():
+        try:
+            titles_ready = effect_owner is None or effect_owner.prepare_stop()
+        except Exception as exc:
+            _log("effect restore failed: %r" % (exc,))
+            titles_ready = False
+        state.effect_restore_pending = not titles_ready
+        try:
+            language_ready = bool(lang.close())
+        except Exception as exc:
+            lang._set_stop("exception", "close-exception", repr(exc))
+            language_ready = False
+        _sync_language_diag(state, lang)
+        host_dead = bool(state.host and state._host_status() == "dead")
+        return titles_ready and (language_ready or host_dead)
+
     try:
         while not stopped:
             if stopping:
-                # STOP is two-phase: disable writers, keep process/lock/session
-                # until native draw drain and current-popup restore are safe.
-                try:
-                    safe = bool(lang.close())
-                except Exception as exc:
-                    safe = False
-                    try:
-                        lang._set_stop("exception", "close-exception", repr(exc))
-                    except Exception:
-                        pass
-                _sync_language_diag(state, lang)
-                host_dead = bool(state.host and state._host_status() == "dead")
-                if safe or host_dead:
+                # Keep both hooks available until their native text has been restored.
+                if prepare_shutdown():
                     stopped = True
                     state.state = "stopped"
                     state.phase = "control"
@@ -1475,7 +1509,11 @@ def main(argv):
                         if lang.draw is not None else 0
                 except Exception:
                     rev = 0
-                stamp = (rev, len(getattr(getattr(lang, "popup", None), "records", None) or []))
+                host = getattr(lang, "host", None) or {}
+                records = getattr(getattr(lang, "popup", None), "records", None) or []
+                popup_definition_keys = tuple((r.get("effectMatchName"), r.get("matchName"),
+                                               r.get("original"), r.get("capacity")) for r in records)
+                stamp = (rev, popup_definition_keys, host.get("pid"), host.get("ctime"), host.get("image"))
                 if forced or stamp != last_capture_rev:
                     # 采集只是旁路观测：任何异常都不能把控制循环（以及正在
                     # 生效的语言会话）带崩。
@@ -1496,23 +1534,7 @@ def main(argv):
     finally:
         # Any unexpected exception/exit path must still drain native work while
         # the host is alive. close=False is never treated as permission to exit.
-        safe = False
-        while not safe:
-            try:
-                safe = bool(lang.close())
-            except Exception as exc:
-                safe = False
-                try:
-                    lang._set_stop("exception", "close-exception", repr(exc))
-                except Exception:
-                    pass
-            _sync_language_diag(state, lang)
-            if safe:
-                break
-            host_dead = bool(state.host and state._host_status() == "dead")
-            if host_dead:
-                safe = True
-                break
+        while not stopped and not prepare_shutdown():
             state.mode = "stop"
             state.state = "stopping"
             state.phase = "stopping"
@@ -1531,7 +1553,8 @@ def main(argv):
             _log("effect teardown failed: %r" % (exc,))
         _sync_language_diag(state, lang)
         status = state.status(os.getpid(), own["ctime"], ready=False)
-        status.update({"ready": False, "state": "stopped"})
+        status.update(mode="stop", state="stopped", phase="control", pending=False,
+                      language_ready=False, rows_pending=False, background_discovery_pending=False)
         _atomic_json(ST, status)
         try:
             side = _read_json(LOCK_ID)

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -11,7 +12,9 @@ from unittest import mock
 from PySide6.QtCore import QObject
 
 from app.backend import AppBackend
-from core.inventory import CH_ENUM, CH_PARAM
+from app.engine_session import EngineSessionState
+from core.enginedict import EFFECT_SCOPE_KEY
+from core.inventory import CH_ENUM, CH_PARAM, Inventory
 
 
 class _Store:
@@ -22,6 +25,12 @@ class _Store:
     def resolve(self):
         self.calls += 1
         return {"A": SimpleNamespace(zh="中"), "B": SimpleNamespace(zh="文")}
+
+    def auto_param_entries(self):
+        return {}
+
+    def auto_popup_entries(self):
+        return {}
 
 
 class _Group:
@@ -47,12 +56,12 @@ def _backend(tmp, groups):
         f.write("{}")
     b = AppBackend.__new__(AppBackend)
     QObject.__init__(b)
-    b._inv = type("I", (), {"selected": lambda self: list(groups)})()
+    b._inv = Inventory(groups=groups)
     b._store = _Store()
-    b._attrib = None
-    b._attribLoaded = False
-    b._keepUnowned = True
+    b._engineSession = EngineSessionState()
+    b._liveIntentLock = threading.RLock()
     b._langPayloadSig = None
+    b._read_scoped_popup = lambda: {}
     b._live_watch_log = lambda *a, **k: None
     b._send_language_control = lambda: True
     return b, path
@@ -98,10 +107,11 @@ class LangCacheTest(unittest.TestCase):
         with mock.patch("app.backend.engine.ENGINE_DICT_DIR", tmp), \
              mock.patch("app.backend.QTimer.singleShot"), \
              mock.patch("app.backend.engine.prepare_dict") as p:
-            p.side_effect = lambda entries, **k: _publish(path, entries)
+            p.side_effect = lambda entries, effect_scope: _publish(
+                path, entries | {EFFECT_SCOPE_KEY: sorted(effect_scope)})
             self.assertTrue(b._reload_engine_channels(True))
             self.assertEqual(p.call_count, 1)
-            self.assertEqual(json.loads(open(path, encoding="utf-8").read()), {})
+            self.assertEqual(json.loads(open(path, encoding="utf-8").read()), {EFFECT_SCOPE_KEY: []})
             b.channelState = lambda: [False, False, False]
             self.assertTrue(b._reload_engine_channels(True))
             self.assertEqual(p.call_count, 1)
@@ -152,7 +162,8 @@ class LangCacheTest(unittest.TestCase):
     def test_changes_while_off_rebuild_on_next_on(self):
         tmp = tempfile.mkdtemp(prefix="aeloc_langcache_changes_")
         g = _Group()
-        b, path = _backend(tmp, [g])
+        groups = [g]
+        b, path = _backend(tmp, groups)
         b.channelState = lambda: [False, True, True]
         with mock.patch("app.backend.engine.ENGINE_DICT_DIR", tmp), \
              mock.patch("app.backend.QTimer.singleShot"), \
@@ -170,13 +181,11 @@ class LangCacheTest(unittest.TestCase):
             b.channelState = lambda: [False, True, True]
             self.assertTrue(b._reload_engine_channels(True))
             self.assertEqual(p.call_count, 2)
-            # Attrib change while OFF is deferred until next ON.
-            b._attrib = object()
-            b._attribLoaded = True
+            # A different selected group while OFF takes effect on the next ON.
             g.channels = set()
             b.channelState = lambda: [False, False, False]
             self.assertTrue(b._reload_engine_channels(True))
-            g.channels = {CH_PARAM, CH_ENUM}
+            groups[0] = _Group("g2")
             b.channelState = lambda: [False, True, True]
             self.assertTrue(b._reload_engine_channels(True))
             self.assertEqual(p.call_count, 3)

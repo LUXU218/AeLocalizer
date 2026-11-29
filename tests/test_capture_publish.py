@@ -190,8 +190,9 @@ class PopupEnumDerivationTest(unittest.TestCase):
             lambda: obs if obs is not None else
             {"rev": 1, "seen": {}, "applied": {}, "miss": {},
              "enum_seen": {}})})()
-        eng.popup = type("P", (), {"records": records})()
+        eng.popup = type("P", (), {"records": records, "encoding": "utf8"})()
         eng.mapping = mapping or {}
+        eng.host = {"pid": 1234, "ctime": 5678, "image": r"C:\AE\AfterFX.exe"}
         eng.draw_error = ""
         return eng
 
@@ -201,6 +202,19 @@ class PopupEnumDerivationTest(unittest.TestCase):
         eng = self._engine(recs, mapping={"Off": "关", "On": "开"})
         out = eng.observe()
         self.assertEqual(sorted(out["enum_seen"]), ["Custom Thing"])
+        self.assertEqual(out["host"], eng.host)
+
+    def test_exact_popup_definition_keeps_host_order_and_byte_capacity(self):
+        rec = {"text": "Off|On", "original": b"Off|On", "capacity": 14,
+               "effectMatchName": "S_Posterize", "matchName": "S_Posterize-0072"}
+        eng = self._engine([rec])
+        out = eng.observe()
+        self.assertEqual(out["host"], eng.host)
+        self.assertEqual(out["popup_definitions"], [{
+            "effect": "S_Posterize", "parameter": "S_Posterize-0072",
+            "options": ["Off", "On"], "capacity": 14, "encoding": "utf8", "display_only": False,
+        }])
+        self.assertEqual([row["source"] for row in out["scopes"]], ["definition", "definition"])
 
     def test_already_chinese_options_are_skipped(self):
         eng = self._engine([{"text": "关|On"}], mapping={})

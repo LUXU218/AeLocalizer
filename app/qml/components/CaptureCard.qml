@@ -24,6 +24,146 @@ Item {
     readonly property var displayedRows: kindFilter === "all" ? rows
                                         : rows.filter(row => rowKind(row) === kindFilter)
     readonly property int filledCount: Object.keys(zhMap).length
+    readonly property var autoHistory: backend ? backend.autoTranslationHistory : []
+    readonly property var autoPending: backend ? backend.autoTranslationPending : []
+
+    Basic.Dialog {
+        id: autoDetails
+        objectName: "captureAutoDetailsDialog"
+        property bool showHistory: true
+        readonly property var batch: showHistory && batchPicker.currentIndex >= 0
+                                     ? card.autoHistory[batchPicker.currentIndex] : null
+        property var selectedTerm: null
+        title: showHistory ? "最近自动补译" : "待处理"
+        modal: true
+        width: Math.min(620, card.width - 32)
+        height: Math.min(480, card.height - 32)
+        x: (card.width - width) / 2
+        y: (card.height - height) / 2
+        standardButtons: Basic.Dialog.Close
+        onOpened: {
+            batchPicker.currentIndex = card.autoHistory.length ? 0 : -1
+            selectedTerm = null
+            lockEdit.clear()
+        }
+        Connections {
+            target: card.backend
+            function onAutoTranslationHistoryChanged() {
+                autoDetails.selectedTerm = null
+                lockEdit.clear()
+            }
+        }
+        contentItem: ColumnLayout {
+            spacing: Theme.spaceSm
+            Basic.ComboBox {
+                id: batchPicker
+                Layout.fillWidth: true
+                visible: autoDetails.showHistory
+                model: autoDetails.showHistory ? card.autoHistory.map(function (record) {
+                    var date = new Date(record.created * 1000)
+                    return record.origin + " · " + (isNaN(date.getTime()) ? record.created
+                           : Qt.formatDateTime(date, "MM-dd HH:mm")) + " · " + record.count + " 条"
+                }) : []
+                displayText: currentIndex >= 0 ? currentText : "暂无已保存的补译"
+                enabled: count > 0
+                Accessible.name: "补译批次"
+                onCurrentIndexChanged: autoDetails.selectedTerm = null
+            }
+            Text {
+                Layout.fillWidth: true
+                visible: !autoDetails.showHistory
+                text: card.backend ? card.backend.autoTranslationStatus : ""
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontBody
+                color: Theme.textSecondary
+                wrapMode: Text.Wrap
+            }
+            ListView {
+                id: autoTermList
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                clip: true
+                spacing: 1
+                boundsBehavior: Flickable.StopAtBounds
+                Basic.ScrollBar.vertical: Basic.ScrollBar {}
+                model: autoDetails.showHistory
+                       ? (autoDetails.batch ? autoDetails.batch.rows : []) : card.autoPending
+                delegate: Basic.ItemDelegate {
+                    id: termDelegate
+                    required property var modelData
+                    width: autoTermList.width
+                    text: modelData.en + (modelData.zh ? "  →  " + modelData.zh : "")
+                    highlighted: autoDetails.selectedTerm === modelData
+                    onClicked: {
+                        if (autoDetails.showHistory) {
+                            autoDetails.selectedTerm = modelData
+                            lockEdit.text = modelData.zh
+                        }
+                    }
+                    contentItem: ColumnLayout {
+                        spacing: 2
+                        Text {
+                            Layout.fillWidth: true
+                            text: termDelegate.text
+                            textFormat: Text.PlainText
+                            color: Theme.textPrimary
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontBody
+                            elide: Text.ElideRight
+                        }
+                        Text {
+                            Layout.fillWidth: true
+                            text: termDelegate.modelData.effect + " / " + termDelegate.modelData.parameter
+                                  + (termDelegate.modelData.locked ? " · 已锁定" : "")
+                                  + (termDelegate.modelData.reason ? " · " + termDelegate.modelData.reason : "")
+                            textFormat: Text.PlainText
+                            color: Theme.textSecondary
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontSmall
+                            elide: Text.ElideRight
+                        }
+                    }
+                    background: Rectangle {
+                        radius: Theme.radiusControl
+                        color: termDelegate.highlighted ? Theme.selectionFill
+                               : termDelegate.hovered ? Theme.bgHover : "transparent"
+                        border.width: termDelegate.visualFocus ? 1 : 0
+                        border.color: Theme.focusRing
+                    }
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                visible: autoDetails.showHistory
+                Basic.TextField {
+                    id: lockEdit
+                    Layout.fillWidth: true
+                    enabled: !!autoDetails.selectedTerm
+                    placeholderText: "选中条目后修改译名"
+                    maximumLength: 120
+                    Accessible.name: "词条译名"
+                }
+                Button {
+                    text: "修改并锁定"
+                    enabledButton: !!autoDetails.batch && !!autoDetails.selectedTerm && lockEdit.text.trim().length > 0
+                    onClicked: {
+                        var term = autoDetails.selectedTerm
+                        if (card.backend.lockAutoTranslation(autoDetails.batch.id, term.kind, term.effect,
+                                                             term.parameter, term.en, lockEdit.text))
+                            autoDetails.selectedTerm = null
+                    }
+                }
+                Button {
+                    text: "撤销此批"
+                    enabledButton: !!autoDetails.batch
+                    onClicked: {
+                        card.backend.undoAutoTranslation(autoDetails.batch.id)
+                        autoDetails.selectedTerm = null
+                    }
+                }
+            }
+        }
+    }
 
     Basic.Dialog {
         id: effectOverrideDialog
@@ -245,7 +385,6 @@ Item {
                 Button {
                     objectName: "extractCaptureButton"
                     text: "提取"
-                    primary: true
                     enabledButton: card.backend && !card.backend.busy
                     onClicked: card.extract()
                 }
@@ -266,9 +405,70 @@ Item {
 
                 Button {
                     objectName: "aiFillCaptureButton"
-                    text: "AI 补译"
-                    enabledButton: card.backend && !card.backend.busy && card.rows.length > 0
-                    onClicked: card.backend.aiFillMissing()
+                    text: "一键补译当前合成"
+                    primary: true
+                    enabledButton: card.backend && !card.backend.busy && !card.backend.autoTranslationRunning
+                    onClicked: card.backend.translateCurrentComposition()
+                }
+            }
+        }
+
+        Surface {
+            Layout.fillWidth: true
+            Layout.preferredHeight: autoControls.implicitHeight + Theme.spaceSm * 2
+
+            ColumnLayout {
+                id: autoControls
+                anchors.fill: parent
+                anchors.margins: Theme.spaceSm
+                anchors.leftMargin: card.panePadding
+                anchors.rightMargin: card.panePadding
+                spacing: Theme.spaceXs
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.spaceSm
+
+                    Toggle {
+                        objectName: "autoTranslateNewEffectsToggle"
+                        label: "自动补译新增效果"
+                        checked: card.backend ? card.backend.autoTranslateNewEffects : false
+                        enabled: !!card.backend
+                        onToggled: nextState => card.backend.setAutoTranslateNewEffects(nextState)
+                    }
+                    Item { Layout.fillWidth: true }
+                    Button {
+                        objectName: "captureAutoPendingButton"
+                        text: "待处理（" + card.autoPending.length + "）"
+                        quiet: true
+                        enabledButton: card.autoPending.length > 0
+                        onClicked: {
+                            autoDetails.showHistory = false
+                            autoDetails.open()
+                        }
+                    }
+                    Button {
+                        objectName: "captureAutoHistoryButton"
+                        text: "最近自动补译"
+                        quiet: true
+                        enabledButton: !!card.backend
+                        onClicked: {
+                            autoDetails.showHistory = true
+                            autoDetails.open()
+                        }
+                    }
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSmall
+                    color: Theme.textSecondary
+                    wrapMode: Text.Wrap
+                    text: card.backend && card.backend.autoTranslationStatus
+                          ? card.backend.autoTranslationStatus
+                          : "补译使用「翻译」页已配置的服务。"
+                    textFormat: Text.PlainText
                 }
             }
         }

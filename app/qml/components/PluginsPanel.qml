@@ -5,20 +5,16 @@ import AeLocalizer
 
 Item {
     id: panel
+    objectName: "pluginPanel"
     property var backend: null
-    property string selectionText: ""
+    readonly property string selectionText: backend ? "已选 " + backend.selectedCount + " 组 · "
+                                                       + backend.selectedFiles + " 个文件" : ""
 
-    function syncSelection() {
-        selectionText = backend ? "已选 " + backend.selectedCount + " 组 · "
-                        + backend.selectedFiles + " 个文件" : ""
-    }
-
-    onBackendChanged: syncSelection()
-
-    Connections {
-        target: panel.backend
-        function onInventoryChanged() { panel.syncSelection() }
-        function onStateChanged() { panel.syncSelection() }
+    component BulkAction: Button {
+        quiet: true
+        implicitHeight: 28
+        horizontalPadding: Theme.spaceXs + 2
+        font.pixelSize: Theme.fontSmall
     }
 
     ColumnLayout {
@@ -29,6 +25,7 @@ Item {
             id: search
             objectName: "pluginSearch"
             Layout.fillWidth: true
+            Layout.minimumWidth: 0
             implicitHeight: 34
             Accessible.name: "搜索插件"
             placeholderText: "搜索插件"
@@ -59,23 +56,20 @@ Item {
             }
         }
 
-        RowLayout {
+        Flow {
+            objectName: "pluginBulkActions"
             Layout.fillWidth: true
+            Layout.minimumWidth: 0
             spacing: Theme.spaceXs
 
-            Button {
-                text: "全选"
-                quiet: true
-                Layout.preferredHeight: 26
+            BulkAction {
+                text: "全选第三方"
                 onClicked: if (panel.backend) panel.backend.selectAll()
             }
-            Button {
+            BulkAction {
                 text: "清空"
-                quiet: true
-                Layout.preferredHeight: 26
                 onClicked: if (panel.backend) panel.backend.selectNone()
             }
-            Item { Layout.fillWidth: true }
         }
 
         ListView {
@@ -83,10 +77,14 @@ Item {
             objectName: "pluginChecklist"
             Layout.fillWidth: true
             Layout.fillHeight: true
+            Layout.minimumWidth: 0
             clip: true
             model: panel.backend ? panel.backend.groupModel : null
             boundsBehavior: Flickable.StopAtBounds
-            Basic.ScrollBar.vertical: Basic.ScrollBar { policy: Basic.ScrollBar.AsNeeded }
+            Basic.ScrollBar.vertical: Basic.ScrollBar {
+                id: groupScroll
+                policy: Basic.ScrollBar.AsNeeded
+            }
 
             delegate: Basic.CheckDelegate {
                 id: group
@@ -95,7 +93,7 @@ Item {
                 checked: model.selected
                 text: model.label
                 leftPadding: Theme.spaceSm
-                rightPadding: Theme.spaceSm
+                rightPadding: Theme.spaceSm + (groups.contentHeight > groups.height ? groupScroll.width : 0)
                 spacing: Theme.spaceSm
                 hoverEnabled: true
                 onClicked: if (panel.backend) panel.backend.toggleGroup(model.id)
@@ -153,6 +151,7 @@ Item {
         Text {
             objectName: "pluginSelectionCount"
             Layout.fillWidth: true
+            Layout.minimumWidth: 0
             visible: !!panel.backend
             text: panel.selectionText
             color: Theme.textSecondary
