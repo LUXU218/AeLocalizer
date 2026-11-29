@@ -29,7 +29,7 @@ from app.groupmodel import GroupListModel
 from app.namemodel import NameListModel
 
 from core.ai.client import ChatClient
-from core.ai.gates import check_blacklist
+from core.ai.gates import was_historical_translation
 from core.ai.pipeline import BudgetExceeded, Cache, Cancelled, TranslateResult, Translator
 from core.ai.prompt import TermContext
 from core.ai.providers import AIConfig, PRESETS, mask_key
@@ -3632,7 +3632,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             en = (k or "").strip()
             if not en or len(en.split()) > 4:
                 continue
-            if zh.lower() == en.lower() or check_blacklist(en, zh)[0]:
+            if zh.lower() == en.lower() or was_historical_translation(en, zh):
                 continue
             out[en] = {"zh": zh}
         return out
@@ -4706,7 +4706,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
                 raise RuntimeError("运行中的 AE 与扫描的安装文件不同，请重试")
             if not popup_only:
                 catalog = paramnative.probe_catalog(
-                    p, timeout=60, expected_version=paramnative.host_version_of(profile))
+                    p, timeout=60, expected_version=paramnative.host_versions_of(profile))
             p.ensure_alive()
             hosts = _proc.list_ae_hosts()
             if len(hosts) != 1 or hosts[0] != procs[0]:

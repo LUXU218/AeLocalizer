@@ -164,15 +164,23 @@ def same_identity(actual, expected) -> bool:
     )
 
 
+def host_versions_of(profile) -> tuple[str, ...]:
+    """Derive equivalent JSX spellings from all four executable build fields."""
+    version = getattr(profile, "version", "") or ""
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)", version)
+    if not match:
+        return ()
+    major, minor, patch, build = match.groups()
+    explicit_patch = f"{major}.{minor}.{patch}x{build}"
+    if patch == "0":
+        return (f"{major}.{minor}x{build}", explicit_patch, version)
+    # Dropping a nonzero patch could select a different build.
+    return (explicit_patch, version)
+
+
 def host_version_of(profile) -> str:
-    """脚本桥要的 app.version 口径("26.5x89");profile 没存就按构建号推导。
-    ★ encoder.py 真机实测:AE 26.5.0.89 的 app.version = "26.5x89"。"""
-    if getattr(profile, "host_version", ""):
-        return profile.host_version
-    parts = (profile.version or "").split(".")
-    if len(parts) == 4:
-        return "%s.%sx%s" % (parts[0], parts[1], parts[3])
-    return ""
+    versions = host_versions_of(profile)
+    return versions[0] if versions else ""
 
 
 def native_layout(profile) -> str:
@@ -274,6 +282,7 @@ def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30
             "action": action,
             "requestId": folder.name,
             "hostVersion": host_version_of(profile) if profile else None,
+            "hostVersionAliases": host_versions_of(profile)[1:],
             "projectToken": project_token,
             "operations": operations,
             "output": output.as_posix(),
@@ -387,7 +396,7 @@ def _elevation_hint(pid: int) -> str:
     return elevation_mismatch(pid) or MISMATCH_TEXT
 
 
-def probe_catalog(p, timeout: float = 120.0, *, expected_version: str = "") -> list:
+def probe_catalog(p, timeout: float = 120.0, *, expected_version: str | tuple[str, ...] = "") -> list:
     """跑 catalog_probe.jsx:让 AE 自报 app.effects 全目录(displayName/
     matchName/category),供「自动识别与适配」的 registry_layout 交叉校验
     当对照面。只读、不碰工程。返回 catalog 行列表;超时/为空抛 RuntimeError。
@@ -426,8 +435,10 @@ def probe_catalog(p, timeout: float = 120.0, *, expected_version: str = "") -> l
                     continue
                 if report.get("error"):
                     raise RuntimeError("目录探针在 AE 内报错:" + str(report["error"])[:120])
-                if expected_version and report.get("aeVersion") != expected_version:
-                    raise RuntimeError("目录探针返回的 AE 构建与当前编辑会话不一致")
+                allowed = (expected_version,) if isinstance(expected_version, str) else expected_version
+                if expected_version and report.get("aeVersion") not in allowed:
+                    raise RuntimeError("目录探针返回的 AE 构建与当前编辑会话不一致"
+                                       f"（预期 {allowed[0]}，脚本返回 {str(report.get('aeVersion'))[:48]}）")
                 catalog = report.get("catalog") or []
                 if not catalog:
                     raise RuntimeError("目录探针返回空目录(app.effects 为空?)")

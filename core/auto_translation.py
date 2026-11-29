@@ -21,10 +21,26 @@ _CJK = re.compile(r"[\u3400-\u9fff]")
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:\s*[-×x]\s*\d+(?:\.\d+)?)*\s*(?:%|°|st|nd|rd|th|[A-Za-z]{1,6})?", re.I)
 _FILE = re.compile(r"\.[a-z][a-z\d]{1,4}(?:$|\s)", re.I)
 _FILTER_CODE = re.compile(r"CC[0-9]{2}[BCGMRY]", re.I)
+# Registered raster and pixel-aspect labels are identifiers, not prose.
+_VIDEO_FORMAT = re.compile(r"(?:HDV 1080/)?DVCPRO HD (?:720|1080) \([0-9]+(?:\.[0-9]+)?\)", re.I)
 _COMPOUND = re.compile(r"[A-Za-z][A-Za-z0-9 -]*(?:/[ A-Za-z0-9-]+)+")
-# Exact display names and IDs verified in AE 25.5 with compatible BCC builds.
+# Exact display names and IDs verified in AE with compatible BCC builds.
 # Keep these local suggestions scoped; never turn them into general aliases.
 _VERIFIED_BCC = {
+    ("BCC3Film Damage", "BCC3Film Damage-5310480", "Color On"): "启用颜色",
+    ("BCC3Film Damage", "BCC3Film Damage-5310481", "Flicker On"): "启用闪烁",
+    ("BCC3Film Damage", "BCC3Film Damage-5310488", "Shake On"): "启用抖动",
+    ("BCC3Film Damage", "BCC3Film Damage-5310494", "Grain On"): "启用颗粒",
+    ("BCC3Film Damage", "BCC3Film Damage-5310478", "Dirt On"): "启用污渍",
+    ("BCC3Film Damage", "BCC3Film Damage-5310477", "Hair On"): "启用毛发",
+    ("BCC3Film Damage", "BCC3Film Damage-5310479", "Scratches On"): "启用划痕",
+    ("BCC3Sphere", "BCC3Sphere-0005", "Faces"): "显示面",
+    ("BCC Pan and Zoom", "BCC Pan and Zoom-0862", "Source"): "来源",
+    ("BCC Pan and Zoom", "BCC Pan and Zoom-0863", "Source"): "来源",
+    ("BCC Pan and Zoom", "BCC Pan and Zoom-0867", "Quality"): "品质",
+    ("BCC3Sphere", "BCC3Sphere-0036", "Source"): "光源",
+    ("BCC3Sphere", "BCC3Sphere-0055", "Source"): "光源",
+    ("BCC3Sphere", "BCC3Sphere-0074", "Source"): "光源",
     ("BCC_DUALGRADIENT", "BCC_DUALGRADIENT-1000", "Color 1"): "颜色 1",
     ("BCC_DUALGRADIENT", "BCC_DUALGRADIENT-1005", "Color 2"): "颜色 2",
     ("BCC4Color Choker", "BCC4Color Choker-7929862", "Red Input Black"): "红色输入黑场",
@@ -51,6 +67,7 @@ class Term:
     effect: str
     parameter: str
     en: str
+    display_verified: bool = field(default=False, compare=False)
 
     @property
     def scope_key(self):
@@ -63,10 +80,10 @@ class Term:
         return "param", self.effect, self.parameter
 
 
-def good_label(text: str, *, owned: bool = False) -> bool:
+def good_label(text: str, *, owned: bool = False, display_verified: bool = False) -> bool:
     compound = owned and " " in text and _COMPOUND.fullmatch(text)
     return (2 <= len(text) <= 120 and re.search(r"[A-Za-z]", text) is not None
-            and not _CJK.search(text) and not is_placeholder(text)
+            and not _CJK.search(text) and (not is_placeholder(text) or (owned and display_verified))
             and not _LANGUAGE_TEST_MARKER.fullmatch(text.strip())
             and not _FILTER_CODE.fullmatch(text.strip())
             and ("/" not in text or compound)
@@ -77,14 +94,27 @@ def good_label(text: str, *, owned: bool = False) -> bool:
 
 
 def local_label(row):
-    if row.kind == "param":
-        return _VERIFIED_BCC.get((row.effect, row.parameter, row.en))
+    if row.kind in ("param", "checkbox"):
+        fixed = _VERIFIED_BCC.get((row.effect, row.parameter, row.en))
+        if fixed is not None:
+            return fixed
+        if row.display_verified and _valid_identity(row.effect, row.parameter):
+            # Numbered controls of these types use the same AE terminology,
+            # but must first be confirmed as user-facing, not internal slots.
+            numbered = re.fullmatch(r"(Color|Point|Layer|Angle) (\d+)", row.en)
+            if numbered:
+                word = {"Color": "颜色", "Point": "点", "Layer": "图层", "Angle": "角度"}
+                return word[numbered[1]] + " " + numbered[2]
     return None
 
 
+def keep_original(row):
+    return row.kind == "enum" and _VIDEO_FORMAT.fullmatch(row.en) is not None
+
+
 def good_term(row):
-    return local_label(row) is not None or good_label(
-        row.en, owned=_valid_identity(row.effect, row.parameter))
+    return not keep_original(row) and (local_label(row) is not None or good_label(
+        row.en, owned=_valid_identity(row.effect, row.parameter), display_verified=row.display_verified))
 
 
 def _valid_identity(effect, parameter):
@@ -131,6 +161,31 @@ class MenuEvidence:
             parts.append("有 %d 个下拉参数尚未确认完整选项或显示路径，可展开对应菜单后再试。" % self.unconfirmed)
         return " ".join(parts)
 
+    def contextual_labels(self, rows):
+        """Resolve compact labels from their entire verified dropdown, not the plugin name."""
+        choices = defaultdict(list)
+        for menu in self.definitions:
+            choices[(menu.effect, menu.parameter)].append(menu)
+        labels = {}
+        for row in rows:
+            if row.kind != "enum":
+                continue
+            definitions = choices[(row.effect, row.parameter)]
+            inferred = []
+            for menu in definitions:
+                family = {opt.strip().casefold() for opt in menu.options if opt.strip()}
+                en = row.en.casefold()
+                zh = None
+                if {"in", "out", "in & out", "out & in"} <= family:
+                    zh = {"in": "入", "out": "出", "in & out": "先入后出",
+                          "out & in": "先出后入"}.get(en)
+                elif family == {"auto", "pct. done"}:
+                    zh = {"auto": "自动", "pct. done": "完成率"}.get(en)
+                inferred.append(zh if en in family else None)
+            if inferred and inferred[0] is not None and len(set(inferred)) == 1:
+                labels[row] = inferred[0]
+        return labels
+
     def reject_unfit(self, translated, words):
         """Validate legacy whole-definition capacity using actual original option order."""
         per_menu = defaultdict(list)
@@ -149,11 +204,17 @@ class MenuEvidence:
         return unfit
 
 
-def terms_with_options(params, snapshot):
+def observed_effects(payload):
+    effects = payload.get("observedEffects", ())
+    return {item for item in effects if _valid_identity(item, item)} if isinstance(effects, list) else set()
+
+
+def terms_with_options(params, snapshot, *, effects=()):
     """Use verified AE captions and dropdown options from the requested effects."""
     params = set(params)
-    effects = {row.effect for row in params}
+    effects = set(effects) | {row.effect for row in params}
     captions = defaultdict(set)
+    native_names = {(row.effect, row.parameter, row.en) for row in params if row.kind == "param"}
     for observed in snapshot.get("rows", ()):
         if not isinstance(observed, dict) or observed.get("kind") not in ("param", "checkbox"):
             continue
@@ -161,14 +222,27 @@ def terms_with_options(params, snapshot):
         if (not _valid_identity(effect, parameter) or effect not in effects
                 or not isinstance(en, str)):
             continue
-        candidate = Term(observed["kind"], effect, parameter, en)
+        # A broad spelling heuristic cannot decide whether Color 8 is a real
+        # control. Accept an otherwise filtered label only when it was painted
+        # or its exact identity and text agree with AE's live catalog.
+        verified = observed.get("painted") is True or (effect, parameter, en) in native_names
+        candidate = Term(observed["kind"], effect, parameter, en, display_verified=verified)
         if good_term(candidate):
             captions[effect, parameter].add(candidate)
     # A checkbox can draw a caption even when the native parameter list has
     # an empty name or a different name for that control.
-    displayed = {owner: next(iter(rows)) for owner, rows in captions.items() if len(rows) == 1}
+    displayed = {}
+    for owner, rows in captions.items():
+        # A single control may paint its parameter title and a separate checkbox
+        # caption. Treat them as two verified labels, not contradictory readings.
+        by_kind = defaultdict(set)
+        for row in rows:
+            by_kind[row.kind].add(row)
+        if all(len(matches) == 1 for matches in by_kind.values()):
+            displayed[owner] = rows
     terms = {row for row in params if row.kind == "enum" or (row.effect, row.parameter) not in displayed}
-    terms.update(displayed.values())
+    for rows in displayed.values():
+        terms.update(rows)
     valid_params = {(row.effect, row.parameter) for row in terms}
     definitions = set()
     unconfirmed = set()
@@ -315,20 +389,24 @@ def current_composition_terms(data_root, capture_path, *, cancelled=None, only_h
     if only_effects is not None:
         params = [row for row in params if row.effect in only_effects]
     snapshot = menu_snapshot(capture_path, expected_host) if capture_path else {}
-    terms, evidence = terms_with_options(params, snapshot)
+    effects = observed_effects(result)
+    if only_effects is not None:
+        effects.intersection_update(only_effects)
+    terms, evidence = terms_with_options(params, snapshot, effects=effects)
     return expected_host, terms, evidence
 
 
 class CompositionWatch:
     """Read confirmed additions reported by a scheduled task in the active AE editor."""
 
-    def __init__(self, data_root, editor, effects):
+    def __init__(self, data_root, editor, effects, *, include_existing=False):
         self._root = Path(data_root)
         self._editor = editor
         self._host = host_key(editor)
         if self._host is None:
             raise RuntimeError("无法确认当前 AE 的进程身份")
         self._effects = frozenset(effects)
+        self._include_existing = include_existing
         self._token = uuid.uuid4().hex
         folder = self._root / "auto-watch"
         self._lease = folder / (self._token + ".lease")
@@ -377,7 +455,8 @@ class CompositionWatch:
                 process, [], action="watchEffects", timeout=12, profile=profile,
                 data_root=self._root, editor_hwnd=hwnd, cancelled=cancelled,
                 watch={"token": self._token, "lease": self._lease.as_posix(),
-                       "output": self._output.as_posix(), "effects": sorted(self._effects)})
+                       "output": self._output.as_posix(), "effects": sorted(self._effects),
+                       "includeExisting": self._include_existing})
         if result.get("error"):
             raise RuntimeError(str(result["error"]))
         self._started = True
@@ -409,8 +488,9 @@ class CompositionWatch:
                     if state != "watching":
                         return state, [], MenuEvidence()
                     params = [row for row in parameter_terms(rows) if row.effect in self._effects]
-                    menus = menu_snapshot(capture_path, self._host) if capture_path and params else {}
-                    terms, evidence = terms_with_options(params, menus)
+                    effects = observed_effects(report) & self._effects
+                    menus = menu_snapshot(capture_path, self._host) if capture_path and (params or effects) else {}
+                    terms, evidence = terms_with_options(params, menus, effects=effects)
                     return state, terms, evidence
         if now - self._last_report >= 12.0:
             # AE pauses scheduled scripts during modal dialogs. Keep the
@@ -437,16 +517,17 @@ class TermTranslationResult:
     service_confirmed: bool = False
 
 
-def translate_terms(config, glossary, terms, cancelled, on_progress, on_translator):
+def translate_terms(config, glossary, terms, cancelled, on_progress, on_translator, *, menus=None):
     """Keep same-spelling terms separate while sharing the request budget."""
-    terms = list(terms)
+    terms = [row for row in terms if not keep_original(row)]
+    contextual = (menus or MenuEvidence()).contextual_labels(terms)
     groups = []
     occurrences = defaultdict(int)
     outcome = TermTranslationResult()
     for row in terms:
         if cancelled.is_set():
             break
-        zh = local_label(row)
+        zh = contextual.get(row) or local_label(row)
         if zh is not None:
             outcome.accepted.append((row, zh))
             continue

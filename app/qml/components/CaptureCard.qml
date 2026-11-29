@@ -479,7 +479,7 @@ Item {
 
                     Toggle {
                         objectName: "autoTranslateNewEffectsToggle"
-                        label: "自动补译新增效果"
+                        label: "自动补译当前合成"
                         checked: card.backend ? card.backend.autoTranslateNewEffects : false
                         enabled: !!card.backend
                         onToggled: nextState => card.backend.setAutoTranslateNewEffects(nextState)
@@ -523,7 +523,7 @@ Item {
                     wrapMode: Text.Wrap
                     text: card.backend && card.backend.autoTranslationStatus
                           ? card.backend.autoTranslationStatus
-                          : "补译使用「翻译」页已配置的服务。"
+                          : "补译当前合成中的已有和新增效果；缺词使用「翻译」页配置的服务。"
                     textFormat: Text.PlainText
                 }
             }

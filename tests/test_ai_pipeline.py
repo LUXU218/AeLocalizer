@@ -134,9 +134,38 @@ class TestGates(unittest.TestCase):
         self.assertFalse(check_encoding("发光\U0001F600")[0])
 
     def test_blacklist(self):
-        hit, _ = check_blacklist("Right", "正确")
+        hit, _ = check_blacklist("Fog Color", "牙齿颜色")
         self.assertTrue(hit)
         self.assertFalse(check_blacklist("Right", "右侧")[0])
+
+    def test_historical_suggestions_do_not_block_other_meanings(self):
+        raw = [{"en": "Quality", "zh": "质量"}, {"en": "Right", "zh": "正确"},
+               {"en": "Spacing", "zh": "空格"}, {"en": "Glow", "zh": "发光"},
+               {"en": "Left|Right", "zh": "左|右"}]
+        report = run_gates(raw, world=None)
+        self.assertEqual([d.used_zh for d in report.accepted], [d["zh"] for d in raw])
+        self.assertEqual(run_gates([{"en": "Left|Right", "zh": "左|正确"}], world=None).rejected, 1)
+
+    def test_recognized_short_control_is_not_padded_but_descriptive_terms_are(self):
+        raw = [{"en": "Source", "zh": "源"}, {"en": "In", "zh": "入"},
+               {"en": "Source Layer", "zh": "源"}, {"en": "BCC DeGrain", "zh": "BC"},
+               {"en": "Source?", "zh": "源"}]
+        contexts = {row["en"]: {"kind": "enum" if row["en"] == "In" else "param",
+                    "effect": "FX", "parameter": "ID-" + str(i)} for i, row in enumerate(raw)}
+        report = run_gates(raw, world=None, contexts=contexts)
+        self.assertEqual([d.used_zh for d in report.accepted], ["源", "入"])
+        self.assertEqual(report.rejected, 3)
+
+    def test_strict_glossary_is_considered_first_and_safety_applies_to_final_value(self):
+        raw = [{"en": "Quality", "zh": "质"}, {"en": "Off||On", "zh": "关||开"},
+               {"en": "Source", "zh": "来源"}, {"en": "Range", "zh": "范围"}]
+        glossary = {"Quality": {"zh": "质量", "strict": True},
+                    "Off||On": {"zh": "关|开", "strict": True},
+                    "Source": {"zh": "替换\ufffd", "strict": True},
+                    "Range": {"zh": "额" * 201, "strict": True}}
+        report = run_gates(raw, world=None, glossary=glossary)
+        self.assertEqual([d.used_zh for d in report.accepted], ["质量"])
+        self.assertEqual((report.glossary_fixed, report.rejected), (1, 3))
 
     def test_untranslated(self):
         self.assertTrue(check_untranslated("Glow", "Glow"))
@@ -159,7 +188,7 @@ class TestGates(unittest.TestCase):
     def test_run_gates_mixed(self):
         raw = [
             {"en": "Amount", "zh": "数量"},
-            {"en": "Right", "zh": "正确"},          # 黑名单
+            {"en": "Fog Color", "zh": "牙齿颜色"},  # 无论上下文都错
             {"en": "Glow", "zh": "Glow"},           # 未译
             {"en": "Bad", "zh": "坏\x01"},          # 控制字符
         ]
@@ -172,7 +201,7 @@ class TestGates(unittest.TestCase):
 
     def test_glossary_strict_fixes(self):
         gl = {"Matte": {"zh": "遮罩", "strict": True}}
-        rep = run_gates([{"en": "Matte", "zh": "蒙版"}], glossary=gl)
+        rep = run_gates([{"en": "Matte", "zh": "蒙版"}], glossary=gl, world=None)
         self.assertEqual(rep.glossary_fixed, 1)
         self.assertEqual(rep.entries[0].zh, "遮罩")
 
@@ -275,6 +304,26 @@ class TestTranslator(unittest.TestCase):
         base = dict(provider="deepseek", api_key="k", batch_size=2, budget_usd=10.0)
         base.update(kw)
         return AIConfig(**base)
+
+    def test_only_rejected_short_control_is_retried_and_passed_rows_are_cached(self):
+        from unittest.mock import Mock
+
+        owner = {"kind": "param", "effect": "Unlisted effect", "parameter": "src"}
+        first = ChatResult(text=_json([{"en": "Source Layer", "zh": "源"}, {"en": "Radius", "zh": "半径"}]),
+                           usage=Usage())
+        second = ChatResult(text=_json([{"en": "Source Layer", "zh": "来源图层"}]), usage=Usage())
+        client = Mock()
+        client.chat.side_effect = [first, second]
+        t = Translator(self._config(), client=client, cache=Cache())
+        result = t.translate(["Source Layer", "Radius"], contexts={"Source Layer": owner})
+        self.assertEqual(result.progress.done, 2)
+        self.assertEqual(result.progress.rejected, 0)
+        self.assertEqual({item.en: item.used_zh for item in result.accepted_entries},
+                         {"Source Layer": "来源图层", "Radius": "半径"})
+        retry = json.loads(client.chat.call_args.args[0][-1]["content"])
+        self.assertEqual(retry["items"], [{"en": "Source Layer", **owner, "repair_short": True}])
+        self.assertEqual(t.translate(["Source Layer", "Radius"], contexts={"Source Layer": owner}).cache_hits, 2)
+        self.assertEqual(client.chat.call_count, 2)
 
     def test_batches_and_accepts(self):
         # 英文名要够长，UTF-8 下才放得下中文（3 字节/汉字）
@@ -455,7 +504,7 @@ class TestTranslator(unittest.TestCase):
         for kind, zh in (("param", "无"), ("enum", "左")):
             with self.subTest(kind=kind, translation=zh):
                 context = {"No": {**owners["No"], "kind": kind}}
-                client = FakeClient([_json([{"en": "No", "zh": zh}])])
+                client = FakeClient([_json([{"en": "No", "zh": zh}])] * 2)
                 translator = Translator(self._config(), client=client, cache=Cache())
                 result = translator.translate(["No"], contexts=context)
                 self.assertEqual(result.progress.rejected, 1)

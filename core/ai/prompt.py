@@ -6,7 +6,7 @@ import re
 from typing import Dict, List, Mapping, Optional, TypedDict
 
 # 提示、示例或术语选择规则变化时更新版本，使旧译文缓存失效。
-PROMPT_VERSION = "p6"
+PROMPT_VERSION = "p7"
 
 STYLE_CONCISE = "concise"
 STYLE_FAITHFUL = "faithful"
@@ -25,6 +25,7 @@ class TermContext(TypedDict, total=False):
     effect: str
     parameter: str
     gbk_bytes: int
+    repair_short: bool
 
 
 _AE_TERMINOLOGY = """按 After Effects 简体中文和影视合成语境翻译。先理解整个标签的功能，再选译名。
@@ -42,6 +43,7 @@ SYSTEM_PROMPT = f"""把 After Effects 插件中用户看到的标签译成简体
 - param 是参数名，checkbox 是复选框，enum 是下拉项。保留作用对象、方向、强度、范围或单位等区别。
   遇到半角 | 分隔的一整组下拉值，结合整组含义逐项翻译，再按原顺序用 | 拼回，保留项数和空项。
   例如原项 Alpha 可保留，混合模式中的 Add 要译成相加。
+  repair_short 为 true 表示上一次译文过短。请重新按完整功能翻译，不要把完整含义缩成不明缩写，也不要添加没有依据的含义。有明确含义的简短控件可以用单字，不必凑字数。
 - 保留编号、轴名、占位符和实际的内部标识，例如 X、#1、%s、{{name}}、ADBE_GLOW。
 
 glossary 中 required 是必须采用的已校准同名译文。exact 是已有同名译法，related 是相似标签的译法，两者只作参考。

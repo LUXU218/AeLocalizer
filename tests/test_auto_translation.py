@@ -89,6 +89,77 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
         self.assertEqual(result["selectionSnapshot"]["compId"], 7)
         self.assertEqual([row["name"] for row in result["parameters"]], ["First", "Group", "Nested"])
 
+    def test_menu_context_resolves_compact_labels_and_preserves_capacity(self):
+        transition = auto.MenuDefinition("Unlisted effect", "direction",
+                                         ("None", "Out", "In", "Out & In", "In & Out"), "gbk", 30, False)
+        progress = auto.MenuDefinition("Another effect", "progress", ("Auto", "Pct. Done"), "gbk", 15, False)
+        rows = [auto.Term("enum", m.effect, m.parameter, label)
+                for m, labels in ((transition, ("In", "Out")), (progress, ("Auto", "Pct. Done")))
+                for label in labels]
+        menus = auto.MenuEvidence((transition, progress))
+        with patch.object(auto, "Translator") as provider:
+            result = auto.translate_terms(AIConfig(), {}, rows, threading.Event(), Mock(), Mock(), menus=menus)
+        provider.assert_not_called()
+        self.assertEqual(dict(result.accepted), dict(zip(rows, ["入", "出", "自动", "完成率"])))
+        self.assertFalse(menus.reject_unfit(result.accepted, {}))
+        tiny = auto.MenuEvidence((transition, auto.MenuDefinition(
+            progress.effect, progress.parameter, progress.options, "utf8", 15, False)))
+        self.assertEqual(tiny.reject_unfit(result.accepted, {}), set(rows[-2:]))
+        stray = auto.Term("enum", transition.effect, "other-owner", "In")
+        self.assertNotIn(stray, menus.contextual_labels([stray]))
+
+    def test_numbered_labels_require_confirmation_instead_of_an_effect_whitelist(self):
+        catalog = auto.Term("param", "Unlisted effect", "color8", "Color 8")
+        painted = auto.Term("param", "Unlisted effect", "point9", "Point 9")
+        internal = auto.Term("param", "Unlisted effect", "color9", "Color 9")
+        unrelated = auto.Term("param", "Outside scope", "color11", "Color 11")
+        rows = [vars(catalog), dict(vars(painted), painted=True), vars(internal),
+                dict(vars(unrelated), painted=True)]
+        terms, _ = auto.terms_with_options([catalog], {"rows": rows}, effects={catalog.effect})
+        self.assertEqual(set(terms), {catalog, painted})
+        self.assertTrue(all(row.display_verified for row in terms))
+        self.assertFalse(auto.good_term(catalog))  # Name and owner alone are not evidence.
+        self.assertFalse(auto.good_term(internal))
+        with patch.object(auto, "Translator") as provider:
+            result = auto.translate_terms(AIConfig(), {}, terms, threading.Event(), Mock(), Mock())
+        provider.assert_not_called()
+        self.assertEqual(dict(result.accepted), {catalog: "颜色 8", painted: "点 9"})
+
+    def test_two_kinds_of_caption_can_share_one_control(self):
+        title = auto.Term("param", "Unlisted effect", "alpha", "Source Alpha")
+        checkbox = auto.Term("checkbox", title.effect, title.parameter, "Use Source Alpha")
+        terms, _ = auto.terms_with_options([title], {"rows": [vars(title), vars(checkbox)]})
+        self.assertEqual(set(terms), {title, checkbox})
+
+    def test_single_auto_switch_starts_a_watch_for_existing_and_new_effects(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            self.assertFalse(backend.autoTranslateNewEffects)
+            backend.setAutoTranslateNewEffects(True)
+            backend = _Backend(root)
+            self.assertTrue(backend.autoTranslateNewEffects)
+            with patch.object(auto, "CompositionWatch") as watcher:
+                backend._poll_auto_translation([HOST])
+                self.assertTrue(watcher.call_args.kwargs["include_existing"])
+
+    def test_film_damage_checkboxes_survive_a_catalog_without_native_names(self):
+        effect = "BCC3Film Damage"
+        rows = [auto.Term("checkbox", effect, f"{effect}-{pid}", label)
+                for pid, label in [(5310480, "Color On"), (5310481, "Flicker On"),
+                                   (5310488, "Shake On"), (5310494, "Grain On"),
+                                   (5310478, "Dirt On"), (5310477, "Hair On"),
+                                   (5310479, "Scratches On")]]
+        unrelated = auto.Term("checkbox", "Other Effect", "p", "Color On")
+        snapshot = {"rows": [vars(row) for row in [*rows, unrelated]]}
+        terms, _ = auto.terms_with_options([], snapshot, effects={effect})
+        self.assertEqual(set(terms), set(rows))
+        self.assertEqual(auto.terms_with_options([], snapshot)[0], [])
+        with patch.object(auto, "Translator") as provider:
+            result = auto.translate_terms(AIConfig(), {}, terms, threading.Event(), Mock(), Mock())
+        provider.assert_not_called()
+        self.assertEqual(len(result.accepted), 7)
+        self.assertFalse(result.pending)
+
     def test_composition_accepts_only_exact_applied_menu_owner_in_same_host(self):
         with TemporaryDirectory() as root:
             path = Path(root) / "label_diagnostics.json"
@@ -199,6 +270,38 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
         terms, _ = auto.terms_with_options([PARAM], {
             "scopes": [dict(missing_count, source="paint")]})
         self.assertEqual(set(terms), {PARAM, ENUM})
+
+    def test_pan_and_zoom_known_labels_are_local_and_video_formats_stay_unchanged(self):
+        name = "BCC Pan and Zoom"
+        rows = [auto.Term("param", name, name + "-0862", "Source"),
+                auto.Term("param", name, name + "-0863", "Source"),
+                auto.Term("param", name, name + "-0867", "Quality"),
+                auto.Term("enum", name, name + "-0854", "DVCPRO HD 1080 (1.5)"),
+                auto.Term("enum", name, name + "-0854", "HDV 1080/DVCPRO HD 720 (1.33)")]
+        with patch.object(auto, "Translator") as translator:
+            result = auto.translate_terms(AIConfig(), {}, rows, threading.Event(), Mock(), Mock())
+        translator.assert_not_called()
+        self.assertEqual([zh for _, zh in result.accepted], ["来源", "来源", "品质"])
+        self.assertEqual(result.pending, {})
+        self.assertFalse(auto.good_term(rows[3]))
+        self.assertFalse(auto.good_term(rows[4]))
+        self.assertIsNone(auto.local_label(auto.Term("param", name, name + "-0999", "Source")))
+        self.assertFalse(auto.keep_original(auto.Term("enum", name, name + "-0854", "D1/DV NTSC (0.9)")))
+
+    def test_sphere_pending_labels_resolve_without_weakening_the_short_gate(self):
+        effect = "BCC3Sphere"
+        rows = [auto.Term("param", effect, f"{effect}-{pid}", label)
+                for pid, label in [("0005", "Faces"), ("0036", "Source"),
+                                   ("0055", "Source"), ("0074", "Source")]]
+        with patch.object(auto, "Translator") as provider:
+            result = auto.translate_terms(AIConfig(), {}, rows, threading.Event(), Mock(), Mock())
+        provider.assert_not_called()
+        self.assertEqual(result.accepted, list(zip(rows, ["显示面", "光源", "光源", "光源"])))
+        self.assertFalse(result.pending)
+        self.assertIsNone(auto.local_label(auto.Term("param", effect, effect + "-0999", "Source")))
+        self.assertIsNone(auto.local_label(auto.Term("enum", effect, effect + "-0036", "Source")))
+        self.assertEqual(run_gates([{"en": "Source", "zh": "源"}],
+                                   contexts={"Source": {"kind": "param"}}).rejected, 1)
 
     def test_scoped_bcc_labels_can_translate_without_provider(self):
         rows = [
@@ -355,7 +458,7 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
                 self.assertFalse(backend.autoTranslationRunning)
                 self.assertEqual(backend._store.auto_history()[0]["rows"][0]["en"], PARAM.en)
                 self.assertEqual(backend._run_auto.call_count, 6)
-                make_watch.assert_called_once_with(Path(root), HOST, effects=frozenset({PARAM.effect}))
+                make_watch.assert_called_once_with(Path(root), HOST, effects=frozenset({PARAM.effect}), include_existing=True)
                 manual.assert_not_called()
 
     def test_failed_watch_releases_lease_and_retries_after_a_short_delay(self):
@@ -398,7 +501,7 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
                 backend._poll_auto_translation([HOST])
                 old.close.assert_called_once()
                 self.assertTrue(probe.cancel.is_set())
-                make_watch.assert_called_with(Path(root), HOST, effects=frozenset({"S_Blur"}))
+                make_watch.assert_called_with(Path(root), HOST, effects=frozenset({"S_Blur"}), include_existing=True)
                 old_done(("watching", [PARAM], auto.MenuEvidence()))
                 self.assertEqual(backend._run_auto.call_count, 2)
                 self.assertFalse(backend.autoTranslationPending)

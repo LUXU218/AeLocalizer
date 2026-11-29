@@ -120,13 +120,13 @@ class TestGatesRejectKnownBad(unittest.TestCase):
         from core.ai import gates
 
         for en, bad in KNOWN_BAD.items():
-            hit, _why = gates.check_blacklist(en, bad)
+            hit = gates.was_historical_translation(en, bad)
             self.assertTrue(hit, "闸没拦住 %s -> %s" % (en, bad))
 
     def test_good_translation_passes(self):
         from core.ai import gates
 
-        hit, _why = gates.check_blacklist("Glow", "辉光")
+        hit = gates.was_historical_translation("Glow", "辉光")
         self.assertFalse(hit)
 
 

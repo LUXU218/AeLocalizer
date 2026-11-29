@@ -13,7 +13,7 @@ const assert = require("node:assert/strict");
 const host = {pid: 431, creationTime: "0000000000002026", image: "AfterFX.exe"};
 const $ = {global: {}};
 const files = new Map(), tasks = new Map(), cancelled = [];
-let now = 100000, taskId = 0;
+let now = 100000, taskId = 0, failWatchWrites = false;
 class Date extends globalThis.Date {
     constructor(...args) { super(...(args.length ? args : [now])); }
 }
@@ -23,13 +23,26 @@ class File {
     get modified() { return new Date(files.get(this.path).modified); }
     open(mode) { assert.equal(mode, "w"); return true; }
     close() {}
-    write(text) { files.set(this.path, {text, modified: now}); }
+    write(text) {
+        files.set(this.path, {text, modified: now});
+        return true;
+    }
     remove() {
         if (files.get(this.path).locked) throw Error("文件正被读取");
         return files.delete(this.path);
     }
 }
-class ExternalObject { identity() { return JSON.stringify(host); } }
+class ExternalObject {
+    identity() { return JSON.stringify(host); }
+    watchReport(encoded, token, text) {
+        const lease = encoded.match(/.{4}/g).map(x => String.fromCharCode(parseInt(x, 16))).join("");
+        const out = lease.replace("lease-" + token, "watch-" + token);
+        assert.ok(files.has(lease));
+        if (failWatchWrites) return 0;
+        files.set(out, {text, modified: now});
+        return 1;
+    }
+}
 class CompItem {
     constructor(id, layers) { this.id = id; this.layers = layers; }
     get numLayers() { return this.layers.length; }
@@ -76,14 +89,15 @@ const app = {
     },
     cancelTask(id) { cancelled.push(id); tasks.delete(id); }
 };
-function install(token, effects, expectedError, watchFolder = "C:/isolated/") {
+function install(token, effects, expectedError, watchFolder = "C:/isolated/", includeExisting = false, expectedBuild = app.version, aliases = []) {
     const lease = watchFolder + "lease-" + token;
     const output = watchFolder + "watch-" + token;
     const wire = {
-        targetHost: host, hostVersion: app.version, action: "watchEffects", operations: [],
+        targetHost: host, hostVersion: expectedBuild, hostVersionAliases: aliases,
+        action: "watchEffects", operations: [],
         requestId: "watch-start-" + token, expires: now + 1_000,
         permit: "C:/isolated/relay-permit", output: "C:/isolated/relay-result",
-        watch: {token, lease, output, effects}
+        watch: {token, lease, output, effects, includeExisting}
     };
     files.set(lease, {modified: now});
     files.set(wire.permit, {modified: now});
@@ -118,6 +132,82 @@ class EffectWatchBridgeTests(unittest.TestCase):
         source = "const bridge = " + json.dumps(bridge) + ";\n" + HARNESS + actions
         run = subprocess.run([NODE, "-"], input=source, capture_output=True, encoding="utf-8")
         self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_opt_in_includes_existing_effects_only_in_the_open_composition(self):
+        self.run_bridge(r"""
+const watched = layer([effect("Existing", "Existing label"), effect("Excluded", "Ignored label")]);
+const open = new CompItem(20, [watched]);
+app.project = project(open);
+const watch = install("0".repeat(32), ["Existing", "New"], undefined, "C:/isolated/", true);
+assert.deepEqual(names(result(watch)), ["Existing label"]);
+watched.effects.push(effect("New", "New label"));
+assert.deepEqual(names(tick(watch)), ["Existing label", "New label"]);
+app.project.activeItem = new CompItem(21, [layer([effect("Existing", "Other composition label")])]);
+assert.deepEqual(names(tick(watch)), ["Other composition label"]);
+""")
+
+    def test_build_check_accepts_equivalent_format_but_not_a_different_patch_or_build(self):
+        self.run_bridge(r"""
+app.project = project(new CompItem(7, [layer([])]));
+app.version = "18.0.0x1";
+install("f".repeat(32), [], /预期 18.0.1x1，脚本返回 18.0.0x1/,
+        "C:/isolated/", true, "18.0.1x1", ["18.0.1.1"]);
+app.version = "18.0.1x2";
+install("f".repeat(32), [], /AE 构建不匹配/,
+        "C:/isolated/", true, "18.0.1x1", ["18.0.1.1"]);
+assert.equal(tasks.size, 0);
+app.version = "18.0.1x1";
+const guest = install("1".repeat(32), [], undefined,
+        "C:/isolated/", true, "18.0.1x1", ["18.0.1.1"]);
+assert.equal(result(guest).state, "watching");
+app.version = "18.2.0x37";
+const hostWatch = install("2".repeat(32), [], undefined,
+        "C:/isolated/", true, "18.2x37", ["18.2.0x37", "18.2.0.37"]);
+assert.equal(result(hostWatch).state, "watching");
+""")
+
+    def test_legacy_watch_reports_added_effect_even_without_native_parameter_labels(self):
+        self.run_bridge(r"""
+app.version = "18.2.0x37";
+const oldLayer = layer([effect("Already loaded", "Not an addition")]);
+app.project = project(new CompItem(7, [oldLayer]));
+const watch = install("b".repeat(32), ["Already loaded", "BCC3Film Damage"]);
+assert.deepEqual(result(watch).observedEffects, []);
+const added = effect("BCC3Film Damage", "");
+oldLayer.effects.push(added);
+const observed = tick(watch);
+assert.deepEqual(observed.observedEffects, ["BCC3Film Damage"]);
+assert.deepEqual(observed.parameters, []);
+oldLayer.effects.pop();
+assert.deepEqual(tick(watch).observedEffects, []);
+""")
+
+    def test_failed_scheduled_write_preserves_the_last_report_and_recovers(self):
+        self.run_bridge(r"""
+app.version = "18.2.0x37";
+const target = layer([]);
+app.project = project(new CompItem(7, [target]));
+const watch = install("c".repeat(32), ["BCC3Film Damage"]);
+target.effects.push(effect("BCC3Film Damage", "启用颜色"));
+failWatchWrites = true;
+assert.equal(tick(watch).sequence, 1);
+assert.deepEqual(result(watch).observedEffects, []);
+failWatchWrites = false;
+const report = tick(watch);
+assert.equal(report.sequence, 2);
+assert.deepEqual(report.observedEffects, ["BCC3Film Damage"]);
+assert.deepEqual(names(report), ["启用颜色"]);
+""")
+
+    def test_zero_byte_initial_report_is_not_a_successful_watch_registration(self):
+        self.run_bridge(r"""
+app.version = "18.2.0x37";
+app.project = project(new CompItem(7, [layer([])]));
+failWatchWrites = true;
+install("d".repeat(32), ["BCC3Film Damage"], /无法写入自动监听结果/);
+assert.equal(tasks.size, 0);
+assert.equal($.global.AeLocalizerEffectWatch, null);
+""")
 
     def test_empty_layer_new_layer_and_duplicate_effect_are_observed_in_selection(self):
         self.run_bridge(r"""

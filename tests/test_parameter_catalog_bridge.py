@@ -10,6 +10,13 @@ from core import adapter, paramcatalog, paramnative, proc
 
 
 class ParameterCatalogBridgeTests(unittest.TestCase):
+    def test_expected_versions_keep_the_nonzero_patch_and_ignore_stale_derived_alias(self):
+        guest = SimpleNamespace(version="18.0.1.1", host_version="18.0x1")
+        self.assertEqual(paramnative.host_versions_of(guest), ("18.0.1x1", "18.0.1.1"))
+        self.assertEqual(paramnative.host_versions_of(SimpleNamespace(version="18.2.0.37")),
+                         ("18.2x37", "18.2.0x37", "18.2.0.37"))
+        self.assertEqual(paramnative.host_versions_of(SimpleNamespace(version="18.0")), ())
+
     def test_window_guard_is_released_after_a_failed_relay_launch(self):
         process = SimpleNamespace(pid=123, creation_time=456, image="AfterFX.exe")
         window_guard = Mock()
@@ -39,6 +46,7 @@ class ParameterCatalogBridgeTests(unittest.TestCase):
                 source = Path(args[2]).read_text(encoding="ascii")
                 request, _ = json.JSONDecoder().raw_decode(source.split("var request=", 1)[1])
                 self.assertEqual(request["hostVersion"], "26.3x87")
+                self.assertEqual(request["hostVersionAliases"], ["26.3.0x87", "26.3.0.87"])
                 self.assertEqual(request["identityHelper"], identity.as_posix())
                 self.assertNotIn("helper", request)
                 self.assertNotIn("adapter", request)

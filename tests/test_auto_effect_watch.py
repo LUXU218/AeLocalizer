@@ -38,9 +38,10 @@ class CompositionWatchTests(TestCase):
         self.report(1, [])
         return {"action": "watchEffects"}
 
-    def report(self, sequence, terms, *, state="watching", token=None):
+    def report(self, sequence, terms, *, state="watching", token=None, effects=()):
         self.output.write_text(json.dumps({
             "token": token or self.registration["token"], "sequence": sequence, "state": state,
+            "observedEffects": list(effects),
             "parameters": [{"id": json.dumps([term.effect, term.parameter]), "name": term.en} for term in terms],
         }), encoding="utf-8")
 
@@ -74,6 +75,18 @@ class CompositionWatchTests(TestCase):
 
         self.report(3, [], state="waiting")
         self.assertEqual(self.watch.sample(diagnostics), ("waiting", [], auto.MenuEvidence()))
+
+    def test_confirmed_added_effect_can_supply_captions_without_parameter_rows(self):
+        self.watch.sample(None)
+        diagnostics = self.root / "labels.json"
+        caption = auto.Term("checkbox", PARAM.effect, PARAM.parameter, "Enabled")
+        unrelated = auto.Term("checkbox", EXCLUDED.effect, EXCLUDED.parameter, "Another Label")
+        diagnostics.write_text(json.dumps({"host": HOST, "rows": [
+            vars(caption), vars(unrelated)]}), encoding="utf-8")
+        self.report(2, [], effects=[PARAM.effect, EXCLUDED.effect, None, {}])
+        self.assertEqual(self.watch.sample(diagnostics)[1], [caption])
+        self.report(3, [])  # Opening a composition does not enqueue its preexisting effects.
+        self.assertEqual(self.watch.sample(diagnostics)[1], [])
 
     def test_ignores_invalid_samples_and_detects_stalled_observer(self):
         with patch.object(auto.time, "monotonic", return_value=10.0) as clock:

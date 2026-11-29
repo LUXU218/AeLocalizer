@@ -266,6 +266,7 @@ class Translator:
             missing = batch
             reason = ""
             status = 0
+            short_repair = set()
             for attempt in range(first_attempt, 2):
                 if self._cancel.is_set():
                     interrupted(Cancelled("用户已取消翻译。"))
@@ -277,8 +278,10 @@ class Translator:
                 prog.message = f"{action}第 {bi}/{len(batches)} 批（{len(missing)} 条）"
                 if on_progress:
                     on_progress(prog)
+                request_contexts = {**contexts, **{
+                    en: {**contexts[en], "repair_short": True} for en in short_repair}}
                 messages = build_messages(
-                    missing, plugin=plugin, effect=effect, contexts=contexts, glossary=self.glossary)
+                    missing, plugin=plugin, effect=effect, contexts=request_contexts, glossary=self.glossary)
                 try:
                     res = self._call_with_retry(messages)
                 except Cancelled as exc:
@@ -295,12 +298,26 @@ class Translator:
                     res.usage.completion_tokens)
                 report = gates_from_text(
                     res.text, world=self.world, glossary=self.glossary, expected=missing, contexts=contexts)
+                # Correct only rejected short labels with a real control identity;
+                # never re-request a row that passed. This uses the same bounded
+                # retry already available to this batch for missing entries.
+                short_repair = {
+                    entry.en for entry in report.entries
+                    if attempt == 0 and entry.reason.startswith("译文过短")
+                    and (contexts.get(entry.en) or {}).get("kind") in ("param", "checkbox", "enum")
+                    and contexts[entry.en].get("effect") and contexts[entry.en].get("parameter")
+                }
+                if short_repair:
+                    report.entries = [entry for entry in report.entries if entry.en not in short_repair]
+                    report.rejected -= len(short_repair)
+                    report.total -= len(short_repair)
                 record(report)
                 for entry in report.accepted:
                     self.cache.put(cache_keys[entry.en], entry.zh)
                 returned = {entry.en for entry in report.entries}
                 missing = [n for n in missing if n not in returned]
                 reason = ("翻译服务返回的译文格式不正确。" if report.parse_error
+                          else "部分译文过短，未取得完整译名。" if short_repair
                           else "翻译服务遗漏、重复或改写了原文。")
                 if prog.cost_usd > self.config.budget_usd:
                     interrupted(BudgetExceeded(

@@ -233,6 +233,7 @@
                 }
                 if(!included)continue;
             }
+            if(result.observedEffects)result.observedEffects['$' + String(effect.matchName)]=true;
             collectEffectParameters(effect,nested);
         }
     }
@@ -278,7 +279,7 @@
         entry.prior = null;
         return true;
     }
-    function sampleEffectWatch(scan, previous, allowed, budget) {
+    function sampleEffectWatch(scan, previous, allowed, budget, includeExisting) {
         var snapshot = scan.snapshot, candidates = scan.candidates;
         while (scan.index <= scan.layerCount) {
             if (!watchBudgetReady(budget)) return false;
@@ -303,7 +304,7 @@
             for (var name in instances) {
                 if (!Object.prototype.hasOwnProperty.call(instances, name)) continue;
                 var current = row.counts[name] = instances[name].length;
-                if (!previous) continue; // Opening a composition only establishes the baseline.
+                if (!previous && !includeExisting) continue; // Default: baseline only.
                 var oldCount = entry.prior ? entry.prior.counts[name] || 0 : 0;
                 var oldTracks = entry.prior && entry.prior.tracked[name] || [];
                 // The effect group's wrappers can change when an instance is added or removed.
@@ -312,8 +313,8 @@
                 if (tracked) {
                     var tracks = row.tracked[name] = current < oldCount ? [] : oldTracks.slice();
                     for (var j = 0; j < tracked; j++) {
-                        if (!tracks[j]) tracks[j] = {parameters: []};
-                        candidates.push({effect: instances[name][current - tracked + j], readback: tracks[j]});
+                        if (!tracks[j]) tracks[j] = {parameters: [], initial: !previous, complete: false};
+                        candidates.push({key: name, effect: instances[name][current - tracked + j], readback: tracks[j]});
                     }
                 }
             }
@@ -331,6 +332,13 @@
             entries.push('{"id":'+quoted(row.id)+',"name":'+quoted(row.name)+'}');
         }
         return entries;
+    }
+    function observedJson(effects) {
+        var entries = [];
+        for (var key in effects) {
+            if (Object.prototype.hasOwnProperty.call(effects, key)) entries.push(quoted(key.slice(1)));
+        }
+        return entries.join(',');
     }
     function watchPathIsAbsolute(path) {
         if (typeof path !== 'string') return false;
@@ -369,19 +377,24 @@
                 if (output.exists) output.remove();
             } catch (unavailable) {}
         }
-        function publish(status, parameters) {
-            var file = new File(watch.output);
-            file.encoding = 'UTF-8';
-            if (!file.open('w')) return;
-            try {
-                file.write('{"token":'+quoted(watch.token)+',"sequence":'+(++sequence)+
-                           ',"state":'+quoted(status)+',"parameters":['+parameterJson(parameters).join(',')+']}');
-            } finally { file.close(); }
+        // Send ASCII across the legacy ExternalObject string boundary. The
+        // payload remains normal JSON; the watch lease path uses UTF-16 hex.
+        function hexUnit(c) { return ('0000'+c.charCodeAt(0).toString(16)).slice(-4); }
+        var leaseHex = watch.lease.replace(/[\s\S]/g, hexUnit);
+        function publish(status, parameters, observed) {
+            var next = sequence + 1;
+            var body = '{"token":'+quoted(watch.token)+',"sequence":'+next+
+                       ',"state":'+quoted(status)+',"observedEffects":['+observedJson(observed)+
+                       '],"parameters":['+parameterJson(parameters).join(',')+']}';
+            body = body.replace(/[^\x00-\x7f]/g, function(c){return '\\u'+hexUnit(c);});
+            if (identityLib.watchReport(leaseHex, watch.token, body) !== 1) return false;
+            sequence = next;
+            return true;
         }
         function tick() {
             if ($.global.AeLocalizerEffectWatch !== listener) return;
             if (!watchLeaseLive(watch.lease)) { stop(); return; }
-            var status = 'waiting', parameters = [];
+            var status = 'waiting', parameters = [], observed = {};
             try {
                 var project = app.project, comp = project && project.activeItem;
                 // Observing a different composition invalidates the old baseline, even if its read fails.
@@ -399,7 +412,7 @@
                                 index: 1, layerCount: comp.numLayers, layer: null, complete: false};
                     }
                     var budget = {remaining: 6000, until: new Date().getTime() + 75};
-                    if (!scan.complete) scan.complete = sampleEffectWatch(scan, snapshot, allowed, budget);
+                    if (!scan.complete) scan.complete = sampleEffectWatch(scan, snapshot, allowed, budget, watch.includeExisting === true);
                     if (!sameAeReference(comp, app.project.activeItem) || revision !== app.project.revision) {
                         scan = null;
                     } else if (!scan.complete) {
@@ -413,9 +426,11 @@
                         for (var i = 0; i < count && watchBudgetReady(budget); i++) {
                             var candidate = candidates[nextCandidate], rows = [];
                             nextCandidate = (nextCandidate + 1) % count;
+                            if (candidate.readback.initial && candidate.readback.complete) continue;
                             try {
                                 collectEffectParameters(candidate.effect, true, budget, rows, null);
                                 candidate.readback.parameters = rows;
+                                candidate.readback.complete = true;
                             } catch (unavailable) {
                                 if (rows.length > candidate.readback.parameters.length) candidate.readback.parameters = rows;
                             }
@@ -425,6 +440,9 @@
                         if (!count || i > 0 || typeof revision !== 'number') scan = null;
                         var seen = {};
                         for (var c = 0; c < count; c++) {
+                            // Persist the identity established by the effect stack even if
+                            // the native property list is empty or incomplete.
+                            observed[candidates[c].key] = true;
                             var saved = candidates[c].readback.parameters;
                             for (var p = 0; p < saved.length; p++) {
                                 var key = saved[p].id + '\x1f' + saved[p].name;
@@ -439,12 +457,13 @@
                 }
             } catch (unavailable) { scan = null; } // Keep the last complete baseline after an interrupted read.
             if (!watchLeaseLive(watch.lease)) { stop(); return; }
-            try { publish(status, parameters); } catch (unavailable) {}
+            try { return publish(status, parameters, observed); } catch (unavailable) { return false; }
         }
         $.global.AeLocalizerEffectWatch = listener;
         try {
-            tick();
+            var initialReport = tick();
             if ($.global.AeLocalizerEffectWatch !== listener) throw new Error('新增效果观察许可已过期');
+            if (!initialReport) throw new Error('AE 无法写入自动监听结果');
             // A queued call belonging to an older lease must not sample for the replacement.
             var call = "if($.global.AeLocalizerEffectWatch&&$.global.AeLocalizerEffectWatch.token==='"+
                 watch.token+"')$.global.AeLocalizerEffectWatch.tick()";
@@ -467,7 +486,12 @@
         function sameHost(a,b){return a&&b&&a.pid===b.pid&&a.creationTime===b.creationTime&&String(a.image).replace(/\\/g,'/').toLowerCase()===String(b.image).replace(/\\/g,'/').toLowerCase();}
         if(!sameHost(actual,request.targetHost))return;
         result.hostIdentity=actual;stage('start');
-        if((request.hostVersion===null&&request.action!=='addEffect')||(request.hostVersion!==null&&String(app.version)!==request.hostVersion))throw new Error('AE 构建不匹配');
+        var scriptVersion=String(app.version),versionMatches=scriptVersion===request.hostVersion;
+        var aliases=request.hostVersionAliases||[];
+        for(var vi=0;!versionMatches&&vi<aliases.length;vi++)versionMatches=scriptVersion===aliases[vi];
+        if((request.hostVersion===null&&request.action!=='addEffect')||
+            (request.hostVersion!==null&&!versionMatches))
+            throw new Error('AE 构建不匹配（预期 '+request.hostVersion+'，脚本返回 '+scriptVersion.substring(0,48)+'）');
         if(request.qaProjects){var owned=false;for(var qi=0;qi<request.qaProjects.length;qi++)if(app.project.file&&app.project.file.fsName.toLowerCase()===new File(request.qaProjects[qi]).fsName.toLowerCase())owned=true;if(!owned)throw new Error('验证只能操作软件自有QA工程');}
         if(request.action!=='effectSearch'&&request.action!=='watchEffects'&&app.project.renderQueue.rendering){
             if (request.action === 'applyEffect' || request.action === 'removeEffect') {
@@ -564,6 +588,7 @@
                 var activeComp=app.project.activeItem;
                 if(!(activeComp instanceof CompItem))throw new Error('请先在 AE 中打开要补译的合成');
                 var activeCompId=activeComp.id;
+                result.observedEffects={};
                 for(var activeLayer=1;activeLayer<=activeComp.numLayers;activeLayer++)collectParameters(activeComp.layer(activeLayer),true,request.effectFilter);
                 var currentComp=app.project.activeItem;
                 if(projectToken()!==result.projectToken||!(currentComp instanceof CompItem)||currentComp.id!==activeCompId)throw new Error('读取期间工程或当前合成发生变化，请重新补译');
@@ -599,6 +624,6 @@
     if(file.open('w')){
         var entries=result.parameters?parameterJson(result.parameters):[];
         var instanceEntries=[];if(result.instances)for(var ri=0;ri<result.instances.length;ri++){var row=result.instances[ri];instanceEntries.push('{"compId":'+row.compId+',"layerIndex":'+row.layerIndex+',"layerId":'+row.layerId+',"layerName":'+quoted(row.layerName)+',"effectIndex":'+row.effectIndex+',"matchName":'+quoted(row.matchName)+',"name":'+quoted(row.name)+'}');}
-        file.write('{"hostIdentity":'+(result.hostIdentity?'{"pid":'+result.hostIdentity.pid+',"creationTime":'+quoted(result.hostIdentity.creationTime)+',"image":'+quoted(result.hostIdentity.image)+'}':'null')+',"changed":'+result.changed+',"requestId":'+quoted(request.requestId||'')+',"action":'+quoted(request.action)+(result.codec?',"codec":'+result.codec:'')+(typeof result.skipped==='number'?',"skipped":'+result.skipped:'')+(result.projectToken?',"projectToken":'+quoted(result.projectToken):'')+(result.readScope?',"readScope":'+quoted(result.readScope):'')+(result.selectionSnapshot?',"selectionSnapshot":'+selectionJson(result.selectionSnapshot):'')+(result.effects?',"effects":['+result.effects.join(',')+']':'')+(result.instances?',"instances":['+instanceEntries.join(',')+']':'')+(result.parameters?',"parameters":['+entries.join(',')+']':'')+(result.error?',"error":'+quoted(result.error)+',"rollbackFailed":'+result.rollbackFailed:'')+'}');file.close();
+        file.write('{"hostIdentity":'+(result.hostIdentity?'{"pid":'+result.hostIdentity.pid+',"creationTime":'+quoted(result.hostIdentity.creationTime)+',"image":'+quoted(result.hostIdentity.image)+'}':'null')+',"changed":'+result.changed+',"requestId":'+quoted(request.requestId||'')+',"action":'+quoted(request.action)+(result.codec?',"codec":'+result.codec:'')+(typeof result.skipped==='number'?',"skipped":'+result.skipped:'')+(result.projectToken?',"projectToken":'+quoted(result.projectToken):'')+(result.readScope?',"readScope":'+quoted(result.readScope):'')+(result.selectionSnapshot?',"selectionSnapshot":'+selectionJson(result.selectionSnapshot):'')+(result.effects?',"effects":['+result.effects.join(',')+']':'')+(result.instances?',"instances":['+instanceEntries.join(',')+']':'')+(result.observedEffects?',"observedEffects":['+observedJson(result.observedEffects)+']':'')+(result.parameters?',"parameters":['+entries.join(',')+']':'')+(result.error?',"error":'+quoted(result.error)+',"rollbackFailed":'+result.rollbackFailed:'')+'}');file.close();
     }
 })();

@@ -389,7 +389,8 @@ def analyze_install(exe, progress=None, cancel=None) -> dict:
         #   脚本桥拿它和 app.version 对账;原来传空串,桥必抛「AE 构建不匹配」
         _vp = (tools.version or "").split(".")
         profile = tools.complete_static(
-            "%s.%sx%s" % (_vp[0], _vp[1], _vp[3]) if len(_vp) == 4 else "")
+            ("%s.%sx%s" % (_vp[0], _vp[1], _vp[3]) if _vp[2] == "0"
+             else "%s.%s.%sx%s" % tuple(_vp)) if len(_vp) == 4 else "")
         profile = _language_candidate(tools, profile, report)
         step("复核模块未变化")
         tools.verify_files()

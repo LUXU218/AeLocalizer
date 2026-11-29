@@ -82,7 +82,7 @@ class AutoTranslationMixin:
         self._autoPendingHost = None
         self._autoPendingMenus = capture.MenuEvidence()
         self._autoAccountBlocks = {}
-        self._autoMessage = "等待 AE 就绪，开始识别新增效果。" if self._autoEnabled else ""
+        self._autoMessage = "等待 AE 就绪，开始识别当前合成中的效果。" if self._autoEnabled else ""
         self._autoTranslationProgress.connect(self._auto_progress, Qt.ConnectionType.QueuedConnection)
         self._autoTranslationResult.connect(self._auto_deliver, Qt.ConnectionType.QueuedConnection)
 
@@ -189,7 +189,7 @@ class AutoTranslationMixin:
         else:
             message = "自动补译已关闭。"
             if enabled:
-                message = "等待 AE 就绪，开始识别新增效果。" if any(self._auto_scopes()) else _AUTO_SCOPE_WAIT
+                message = "等待 AE 就绪，开始识别当前合成中的效果。" if any(self._auto_scopes()) else _AUTO_SCOPE_WAIT
                 if self._autoPending:
                     account, model = _auto_request_keys(self._ai_config())
                     blocked = self._autoAccountBlocks.get(account) or self._autoAccountBlocks.get(model)
@@ -498,7 +498,9 @@ class AutoTranslationMixin:
             return
         if self._autoWatch is None:
             try:
-                self._autoWatch = capture.CompositionWatch(self._autoRoot, hosts[0], effects=frozenset().union(*scopes))
+                self._autoWatch = capture.CompositionWatch(
+                    self._autoRoot, hosts[0], effects=frozenset().union(*scopes),
+                    include_existing=True)
             except (OSError, RuntimeError) as exc:
                 self._auto_watch_retry(str(exc))
                 return
@@ -518,7 +520,9 @@ class AutoTranslationMixin:
             if state != self._autoWatchState:
                 self._autoWatchState = state
                 if not self._autoPending:
-                    self._auto_status(_WATCH_STATUS[state])
+                    self._auto_status(
+                        "正在监听并补译当前合成中的已有和新增效果。"
+                        if state == "watching" else _WATCH_STATUS[state])
             if self._start_queued_auto() or self._busy or self._engineBusy:
                 return
             if rows or self._autoAdditionTerms:
@@ -612,7 +616,7 @@ class AutoTranslationMixin:
             result = capture.translate_terms(
                 config, glossary, rows, run.cancel,
                 lambda done, total: _send(owner, "_autoTranslationProgress", (run, done, total)),
-                lambda translator: setattr(run, "translator", translator))
+                lambda translator: setattr(run, "translator", translator), menus=definitions)
             if not run.cancel.is_set():
                 _verify_auto_host(host, run.cancel)
             return result

@@ -16,7 +16,7 @@ REJECTED = "rejected"
 UNTRANSLATED = "untranslated"
 GLOSSARY_FIXED = "glossary_fixed"
 
-#: 历史踩坑表 —— 这些译名是实测翻错的，一律拒绝
+#: 历史错译：用于筛选无语境的参考词典，不用于一刀切拒绝新译文。
 BAD_TRANSLATIONS: Dict[str, str] = {
     "Right": "正确",
     "Highlights": "重点说明",
@@ -50,6 +50,11 @@ BAD_TRANSLATIONS: Dict[str, str] = {
     "Wrap X": "X 环绕",
     "Wrap Y": "Y 环绕",
 }
+
+# These pairs are malformed or have no plausible AE meaning in any scope.
+_HARD_BAD = {"Fog Color", "Ease In", "Ease Out"}
+_COMPACT_SOURCE = re.compile(r"[A-Za-z][a-z]{1,20}\Z")
+_CJK_CHAR = re.compile(r"[\u3400-\u9fff]")
 
 _FENCE = chr(96) * 3
 
@@ -195,11 +200,14 @@ def check_glossary(
     return False, zh, ""
 
 
+def was_historical_translation(en: str, zh: str) -> bool:
+    return bool(zh) and BAD_TRANSLATIONS.get(en) == zh
+
+
 def check_blacklist(en: str, zh: str) -> Tuple[bool, str]:
-    """闸 4：禁用错译。返回 (是否命中, 原因)。"""
-    bad = BAD_TRANSLATIONS.get(en)
-    if bad and zh == bad:
-        return True, "命中历史错译黑名单（%s 的该译名已弃用）" % en
+    """Only block context-independent mismatches."""
+    if en in _HARD_BAD and was_historical_translation(en, zh):
+        return True, "译名和原文含义不符（%s）" % en
     return False, ""
 
 
@@ -215,18 +223,19 @@ def check_option_list(en: str, zh: str) -> str:
     translated = zh.split("|")
     if len(original) != len(translated):
         return "下拉选项数与原文不一致"
+    pair_is_direction = {"left", "right"} <= {option.strip().casefold() for option in original}
     for source, target in zip(original, translated):
         source, target = source.strip(), target.strip()
         if bool(source) != bool(target):
             return "下拉空项的位置与原文不一致"
         word = source.casefold()
         unchanged = word in _TRANSLATABLE_MENU_OPTIONS and word == target.casefold()
-        if unchanged or check_blacklist(source, target)[0]:
+        if unchanged or check_blacklist(source, target)[0] or (pair_is_direction and word == "right" and target == "正确"):
             return "下拉选项「%s」未完整翻译" % source
     return ""
 
 
-def check_too_short(en: str, zh: str, *, kind: str = "") -> Tuple[bool, str]:
+def check_too_short(en: str, zh: str, *, kind: str = "", identified: bool = False) -> Tuple[bool, str]:
     """闸 4.5：译文短到没有意义。
 
     2026-10-23：1064 条缓存中有 102 条译文为 BC，例如 BCC DeGrain OBS。
@@ -246,11 +255,14 @@ def check_too_short(en: str, zh: str, *, kind: str = "") -> Tuple[bool, str]:
     s = (zh or "").strip()
     if not s:
         return True, "译文为空"
-    has_cjk = any("一" <= c <= "鿿" for c in s)
-    if has_cjk:
-        # 已确认的下拉选项可以使用有明确对应关系的单字译名。
-        is_short_option = kind == "enum" and s in _SINGLE_CHAR_ENUMS.get(en.strip().casefold(), "")
-        if len(s) < 2 and not is_short_option:
+    if _CJK_CHAR.search(s):
+        # A short identified parameter/option can be a complete label. Do not
+        # apply this to prose, effect titles or multi-word control descriptions.
+        known_short = _SINGLE_CHAR_ENUMS.get(en.strip().casefold())
+        compact = (identified and kind in ("param", "enum") and not known_short
+                   and _COMPACT_SOURCE.fullmatch(en.strip()))
+        is_short_option = kind == "enum" and bool(known_short and s in known_short)
+        if len(s) == 1 and not (compact or is_short_option):
             return True, "译文过短（%r）" % s
         return False, ""
     # 纯 ASCII
@@ -356,6 +368,7 @@ def run_gates(
 
         # ★ 闸 0：厂商前缀必须保留（S_ / BCC / CC / BCC+ …）
         #   放在最前面，因为补完前缀长度会变，后面的长度闸要按补过的算。
+        fixed, zh, glossary_reason = check_glossary(en, zh, glossary)
         zh, _prefix_fixed = restore_vendor_prefix(en, zh)
 
         entry = DraftEntry(en=en, zh=zh, source_en=en)
@@ -381,24 +394,15 @@ def run_gates(
             continue
 
         # ★ 闸 4.5：译文短到没意义（"BC" 这种）
-        kind = (contexts.get(en) or {}).get("kind", "")
-        too_short, why_short = check_too_short(en, zh, kind=kind)
-        if too_short:
+        context = contexts.get(en) or {}
+        too_short, why_short = check_too_short(
+            en, zh, kind=context.get("kind", ""),
+            identified=bool(context.get("effect") and context.get("parameter")))
+        if too_short and not (fixed and _CJK_CHAR.fullmatch(zh)):
             entry.status, entry.reason = REJECTED, why_short
             rep.rejected += 1
             rep.entries.append(entry)
             continue
-
-        fixed = False
-        changed, want, why = check_glossary(en, zh, glossary)
-        if changed:
-            entry.zh = want
-            zh = want
-            entry.status, entry.reason = GLOSSARY_FIXED, why
-            rep.glossary_fixed += 1
-            fixed = True
-        else:
-            entry.status = OK
 
         option_error = check_option_list(en, zh)
         if option_error:
@@ -414,16 +418,16 @@ def run_gates(
             rep.rejected += 1
             rep.entries.append(entry)
             continue
-        if status == SHORTENED:
-            if not fixed:
-                entry.status = SHORTENED
-                rep.shortened += 1
-            entry.reason = reason
-            entry.used_zh = used
+        if fixed:
+            entry.status, entry.reason = GLOSSARY_FIXED, glossary_reason
+            rep.glossary_fixed += 1
+        elif status == SHORTENED:
+            entry.status, entry.reason = SHORTENED, reason
+            rep.shortened += 1
         else:
-            entry.used_zh = zh
-            if entry.status == OK:
-                rep.ok += 1
+            entry.status = OK
+            rep.ok += 1
+        entry.used_zh = used if status == SHORTENED else zh
 
         rep.entries.append(entry)
 

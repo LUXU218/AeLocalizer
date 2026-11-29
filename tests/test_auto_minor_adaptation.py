@@ -22,7 +22,8 @@ class BackendFixture(SimpleNamespace):
 
 class AutoMinorAdaptationTest(unittest.TestCase):
     def test_catalog_relay_is_closed_before_adoption_and_version_mismatch_is_rejected(self):
-        for version in ("24.6x2", "24.7x8"):
+        allowed = ("24.6x2", "24.6.0x2", "24.6.0.2")
+        for version in (*allowed, "24.6.1x2", "24.7x8"):
             with self.subTest(version=version), TemporaryDirectory() as temp:
                 process = SimpleNamespace(pid=3, image="AfterFX.exe")
                 launcher = Mock(pid=4)
@@ -37,12 +38,12 @@ class AutoMinorAdaptationTest(unittest.TestCase):
 
                 with patch.object(paramnative, "data_root", return_value=temp), \
                         patch.object(paramnative.subprocess, "Popen", side_effect=start):
-                    if version == "24.6x2":
+                    if version in allowed:
                         self.assertEqual(paramnative.probe_catalog(
-                            process, expected_version="24.6x2"), catalog)
+                            process, expected_version=allowed), catalog)
                     else:
                         with self.assertRaisesRegex(RuntimeError, "构建与当前编辑会话不一致"):
-                            paramnative.probe_catalog(process, expected_version="24.6x2")
+                            paramnative.probe_catalog(process, expected_version=allowed)
                 self.assertEqual([call[0] for call in launcher.method_calls],
                                  ["wait", "terminate", "wait"])
                 self.assertEqual(list((Path(temp) / "ae-bridge").iterdir()), [])
