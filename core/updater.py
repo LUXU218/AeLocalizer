@@ -16,6 +16,8 @@ _GITHUB_REPOSITORY = re.compile(
     r"[a-z0-9]+(?:-[a-z0-9]+)*/[a-z0-9_.-]+", re.IGNORECASE | re.ASCII)
 _GITHUB_REPOSITORY_URL = re.compile(
     r"https://github\.com/([^/]+/[^/]+)(?:/releases(?:/latest)?)?", re.IGNORECASE)
+_RELEASE_HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$")
+_RELEASE_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
 def _open(url: str, timeout: float, direct: bool):
@@ -112,6 +114,40 @@ def normalize_github_repository(value: str) -> str:
     raise ValueError("请输入 GitHub 仓库地址或 owner/repo")
 
 
+def _github_update_notes(body: object) -> str:
+    """读取「本版更新」标题下的正文，保留小节和代码块。"""
+    if not isinstance(body, str):
+        return ""
+
+    lines = body.splitlines()
+    section_start = None
+    section_level = 0
+    fence = ""
+    for index, line in enumerate(lines):
+        marker = _RELEASE_FENCE.match(line)
+        if fence:
+            if marker and marker[1].startswith(fence) and not marker[2].strip():
+                fence = ""
+            continue
+        if marker:
+            fence = marker[1]
+            continue
+        heading = _RELEASE_HEADING.match(line)
+        if not heading:
+            continue
+        level = len(heading[1])
+        if section_start is not None:
+            if level <= section_level:
+                return "\n".join(lines[section_start:index]).strip()
+        elif re.sub(r"[ \t]+#+$", "", (heading[2] or "").rstrip()) == "本版更新":
+            section_start = index + 1
+            section_level = level
+
+    if section_start is None:
+        return ""
+    return "\n".join(lines[section_start:]).strip()
+
+
 def check_github_release(repository: str, app_version: str,
                          timeout: float = 8.0) -> Dict[str, object]:
     repository = normalize_github_repository(repository)
@@ -152,7 +188,8 @@ def check_github_release(repository: str, app_version: str,
     resource = f"releases/download/{tag}/{name}"
     if url[:len(prefix)].lower() != prefix.lower() or url[len(prefix):] != resource:
         raise ValueError("GitHub 更新包的下载地址无效")
-    result.update(download_url=url, sha256=digest[1].lower())
+    result.update(download_url=url, sha256=digest[1].lower(),
+                  notes=_github_update_notes(release.get("body")))
     return result
 
 

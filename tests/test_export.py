@@ -28,10 +28,13 @@ class TestExport(unittest.TestCase):
         # term_fix 优先于 all_plugins（与引擎 LAYER_ORDER 一致）
         _write_layer(self.dict_dir, "term_fix", {"Glow": "发光"})
         _write_layer(self.dict_dir, "all_plugins", {"Glow": "光晕", "Blur": "模糊"})
+        _write_layer(self.dict_dir, "learned_dict", {"Old Term": "旧词"})
         merged, counts = collect_layers(self.dict_dir)
         self.assertEqual(merged["Glow"]["zh"], "发光")
         self.assertEqual(merged["Glow"]["layer"], "term_fix")
         self.assertEqual(merged["Blur"]["zh"], "模糊")
+        self.assertNotIn("Old Term", merged)
+        self.assertEqual(counts["learned_dict"], 1)
 
     def test_filters(self):
         _write_layer(

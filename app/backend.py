@@ -158,7 +158,7 @@ def _collect_merged_layers(dirpath: str):
     hit = _MERGED_LAYERS_CACHE.get(dirpath)
     if hit is not None and hit[0] == key:
         return hit[1]
-    merged, _cnt = _collect(dirpath)
+    merged, _cnt = _collect(dirpath, include_extra_counts=False)
     _MERGED_LAYERS_CACHE[dirpath] = (key, merged)
     return merged
 
@@ -355,6 +355,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         self._updateState = ""
         self._updateText = ""
         self._updateLatest = ""
+        self._updateNotes = ""
         self._updateDownloadUrl = ""
         self._updateSha256 = ""
         self._updateFile = ""

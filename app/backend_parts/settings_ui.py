@@ -530,6 +530,7 @@ class SettingsUiMixin:
 
     def _clear_update_package(self):
         self._updateLatest = ""
+        self._updateNotes = ""
         self._updateDownloadUrl = ""
         self._updateSha256 = ""
         self._updateFile = ""
@@ -547,6 +548,10 @@ class SettingsUiMixin:
         return self._updateLatest
 
     @Property(str, notify=updateChanged)
+    def updateNotes(self):
+        return self._updateNotes
+
+    @Property(str, notify=updateChanged)
     def updateFile(self):
         return self._updateFile
 
@@ -558,13 +563,13 @@ class SettingsUiMixin:
     def checkUpdate(self):
         if self._updateState in ("checking", "downloading", "installing"):
             return
+        self._clear_update_package()
         repository = self._updateRepository
         if not repository:
             self._updateState = "error"
             self._updateText = "未配置更新源，请先添加 GitHub 仓库"
             self.updateChanged.emit()
             return
-        self._clear_update_package()
         self._updateState = "checking"
         self._updateText = "正在检查 GitHub Releases…"
         self.updateChanged.emit()
@@ -575,6 +580,7 @@ class SettingsUiMixin:
         def _done(res):
             self._updateLatest = res["latest"]
             if res["has_update"]:
+                self._updateNotes = res["notes"]
                 self._updateDownloadUrl = res["download_url"]
                 self._updateSha256 = res["sha256"]
                 self._updateState = "available"

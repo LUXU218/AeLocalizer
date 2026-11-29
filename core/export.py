@@ -116,8 +116,8 @@ def _ascii_len(s: str) -> int:
     return len(s.encode("utf-8", "replace"))
 
 
-def collect_layers(dict_dir: str) -> Tuple[Dict[str, Dict[str, str]], Dict[str, int]]:
-    """按引擎优先级合并各层，返回 ({英文: {zh, layer}}, 每层条数)。"""
+def collect_layers(dict_dir: str, *, include_extra_counts: bool = True) -> Tuple[Dict[str, Dict[str, str]], Dict[str, int]]:
+    """合并有效译名，额外层只在需要导出统计时读取。"""
     merged: Dict[str, Dict[str, str]] = {}
     counts: Dict[str, int] = {}
     for layer in LAYER_ORDER:
@@ -134,9 +134,9 @@ def collect_layers(dict_dir: str) -> Tuple[Dict[str, Dict[str, str]], Dict[str, 
             if k.startswith("_"):
                 continue
             merged.setdefault(k, {"zh": v, "layer": layer})
-    for layer in EXTRA_LAYERS:
-        data = load_legacy_layer(dict_dir, layer)
-        counts[layer] = len(data)
+    if include_extra_counts:
+        for layer in EXTRA_LAYERS:
+            counts[layer] = len(load_legacy_layer(dict_dir, layer))
     return merged, counts
 
 

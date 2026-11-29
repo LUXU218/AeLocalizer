@@ -87,9 +87,37 @@ class TestGitHubRelease(unittest.TestCase):
         self.assertEqual(result["download_url"], self.url)
         self.assertEqual(result["sha256"], self.digest)
 
+    def test_reads_only_the_update_notes_section(self):
+        notes = [
+            "- 修复效果名恢复",
+            "",
+            "### 其他修复",
+            "- 改善搜索",
+            "```text",
+            "## 示例中的行",
+            "```",
+        ]
+        self.release["body"] = "\r\n".join([
+            "## 概况", "版本摘要", "", "## 本版更新 ##", "",
+            *notes, "", "## 安装与更新", "安装说明",
+        ])
+        result = self.fetch()
+        self.assertEqual(result["notes"], "\n".join(notes))
+
+    def test_missing_or_empty_update_notes_allow_downloading(self):
+        for body in (None, "## 安装与更新\n安装说明", "## 本版更新\n\n## 安装与更新"):
+            with self.subTest(body=body):
+                self.release["body"] = body
+                result = self.fetch()
+                self.assertEqual(result["notes"], "")
+                self.assertEqual(result["download_url"], self.url)
+
     def test_current_release_needs_no_asset(self):
         self.release["assets"] = []
-        self.assertFalse(self.fetch("1.0.13")["has_update"])
+        self.release["body"] = "## 本版更新\n- 修复效果名恢复"
+        result = self.fetch("1.0.13")
+        self.assertFalse(result["has_update"])
+        self.assertEqual(result["notes"], "")
 
     def test_missing_or_unverified_asset_cannot_be_downloaded(self):
         self.release["assets"] = []
@@ -329,14 +357,17 @@ class TestSettingsUiBackend(unittest.TestCase):
         self.b._updateState = "downloaded"
         self.b._updateFile = "old.zip"
         self.b._updateDownloadUrl = "https://example.com/old.zip"
+        self.b._updateNotes = "旧更新源的新版本说明"
         self.assertFalse(self.b.setUpdateRepository("https://example.com/Other/AeLocalizer"))
         self.assertEqual(self.b.updateRepository, "Example/AeLocalizer")
         self.assertEqual(self.b.updateState, "downloaded")
+        self.assertEqual(self.b.updateNotes, "旧更新源的新版本说明")
         self.assertTrue(self.b.setUpdateRepository("Other/AeLocalizer"))
         self.assertEqual(self.b.updateRepository, "Other/AeLocalizer")
         self.assertEqual(self.b.updateState, "")
         self.assertEqual(self.b.updateFile, "")
         self.assertEqual(self.b._updateDownloadUrl, "")
+        self.assertEqual(self.b.updateNotes, "")
 
     def test_blank_update_repository_restores_official_release_source(self):
         from core import settings as _settings
@@ -349,6 +380,38 @@ class TestSettingsUiBackend(unittest.TestCase):
 
     def test_app_version_property(self):
         self.assertEqual(self.b.appVersion, APP_VERSION)
+
+    def test_update_notes_follow_the_current_check(self):
+        backend = self.backend_mod.AppBackend()
+        available = {
+            "has_update": True,
+            "latest": "9.0.0",
+            "notes": "- 新版改动",
+            "download_url": "https://example.com/update.zip",
+            "sha256": "a" * 64,
+        }
+
+        def run_worker(job, done, fail):
+            self.assertEqual(backend.updateNotes, "")
+            try:
+                result = job()
+            except OSError as error:
+                fail(str(error))
+            else:
+                done(result)
+
+        with mock.patch.object(backend, "_spawn_update_worker", side_effect=run_worker), \
+             mock.patch.object(updater, "check_github_release",
+                               side_effect=[available, OSError("连接失败"), available,
+                                            {"has_update": False, "latest": APP_VERSION}]):
+            for state, notes in (
+                ("available", "- 新版改动"), ("error", ""),
+                ("available", "- 新版改动"), ("latest", ""),
+            ):
+                with self.subTest(state=state):
+                    backend.checkUpdate()
+                    self.assertEqual(backend.updateState, state)
+                    self.assertEqual(backend.updateNotes, notes)
 
     def test_install_stops_guard_before_launching_replacement_script(self):
         from app.backend_parts import settings_ui

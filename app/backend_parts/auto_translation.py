@@ -11,6 +11,7 @@ from PySide6.QtCore import Property, Qt, Signal, Slot
 
 from core import auto_translation as capture, engine, proc, settings
 from core.inventory import CH_ENUM, CH_PARAM
+from core.legacy.reader import LegacyDictError
 
 _AUTO_ENABLED = "translate_new_effects"
 _AUTO_SCOPE_WAIT = "请在「插件翻译」中勾选要补译的插件，并开启参数名与下拉值通道。"
@@ -420,7 +421,7 @@ class AutoTranslationMixin:
                 return
         try:
             rows = list(self._auto_missing(rows))
-        except (OSError, ValueError):
+        except (LegacyDictError, OSError, ValueError):
             self._auto_status("无法核对已保存的词典或下拉译名。")
             return
         if not rows:
@@ -474,7 +475,7 @@ class AutoTranslationMixin:
                 saved = self._store.save_auto_batch(
                     str(self._autoRoot / "store.json"), batch, origin) if batch else None
                 incomplete = list(self._auto_missing(rows))
-            except (OSError, ValueError) as exc:
+            except (LegacyDictError, OSError, ValueError) as exc:
                 self._auto_status("保存补译失败：" + str(exc)[:120], rows)
                 return
             if saved:

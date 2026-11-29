@@ -111,6 +111,47 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
                 path.write_text(json.dumps({"host": {**HOST, "creation_time": 3}, "scopes": scopes}), encoding="utf-8")
                 self.assertEqual(auto.current_composition_terms(root, path), (host, [PARAM], auto.MenuEvidence()))
 
+    def test_composition_saves_with_unreadable_legacy_statistics_layer(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            directory = Path(root) / "engine_dict"
+            directory.mkdir()
+            legacy = directory / "learned_dict.dat"
+            corrupt = b"LXDC2 truncated"
+            legacy.write_bytes(corrupt)
+            excluded = auto.Term("param", "Other Effect", "other-slot-01", "Other Width")
+
+            with patch.object(auto, "current_composition_terms",
+                              return_value=(HOST_KEY, [PARAM, excluded], auto.MenuEvidence())):
+                backend.translateCurrentComposition()
+                work, done = backend._run_auto.call_args.args
+                done(work())
+
+            self.assertTrue(backend.autoTranslationRunning)
+            self.assertEqual([row["en"] for row in backend.autoTranslationPending], [PARAM.en])
+            translation_done = backend._run_auto.call_args.args[1]
+            translation_done(([(PARAM, "辉光范围")], ""))
+            self.assertEqual(backend._store.auto_history()[0]["count"], 1)
+            self.assertIn("已保存 1 条", backend.autoTranslationStatus)
+            self.assertEqual(legacy.read_bytes(), corrupt)
+
+    def test_unreadable_active_layer_exits_composition_reading_state(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            directory = Path(root) / "engine_dict"
+            directory.mkdir()
+            (directory / "extra_overrides.dat").write_bytes(b"LXDC2 truncated")
+
+            with patch.object(auto, "current_composition_terms",
+                              return_value=(HOST_KEY, [PARAM], auto.MenuEvidence())):
+                backend.translateCurrentComposition()
+                work, done = backend._run_auto.call_args.args
+                done(work())
+
+            self.assertFalse(backend.autoTranslationRunning)
+            self.assertEqual(backend.autoTranslationStatus, "无法核对已保存的词典或下拉译名。")
+            backend._run_auto.assert_called_once()
+
     def test_existing_manual_loaded_and_nontechnical_labels_are_filtered(self):
         with TemporaryDirectory() as root:
             backend = _Backend(root)

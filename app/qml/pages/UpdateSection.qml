@@ -12,6 +12,7 @@ SectionedPage {
     readonly property string repository: backend ? backend.updateRepository : ""
     readonly property string updateState: backend ? backend.updateState : ""
     readonly property string statusText: backend ? backend.updateText : ""
+    readonly property string releaseNotes: backend ? backend.updateNotes : ""
     readonly property bool busy: ["checking", "downloading", "installing"].indexOf(updateState) >= 0
     readonly property bool canDownload: updateState === "available" || updateState === "download-error"
     readonly property bool failed: updateState === "error" || updateState === "download-error"
@@ -166,6 +167,22 @@ SectionedPage {
                     onClicked: root.backend.openUpdateFolder()
                 }
             }
+        }
+    }
+
+    SettingCard {
+        objectName: "updateNotesCard"
+        title: "本版更新"
+        visible: root.releaseNotes.length > 0
+
+        Caption {
+            objectName: "updateNotesText"
+            Layout.fillWidth: true
+            text: root.releaseNotes
+            color: Theme.textOnBg
+            font.pixelSize: Theme.fontBody
+            wrapMode: Text.Wrap
+            lineHeight: 1.35
         }
     }
 
