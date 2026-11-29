@@ -36,16 +36,27 @@ Item {
         property var selectedTerm: null
         title: showHistory ? "最近自动补译" : "待处理"
         modal: true
-        width: Math.min(620, card.width - 32)
-        height: Math.min(480, card.height - 32)
-        x: (card.width - width) / 2
-        y: (card.height - height) / 2
-        standardButtons: Basic.Dialog.Close
+        focus: true
+        parent: Basic.Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(620, parent ? parent.width - 32 : 620)
+        height: Math.min(480, parent ? parent.height - 32 : 480)
+        padding: Theme.spaceXl
+        header: null
+        footer: null
+        closePolicy: Basic.Popup.CloseOnEscape
         onOpened: {
             batchPicker.currentIndex = card.autoHistory.length ? 0 : -1
             selectedTerm = null
             lockEdit.clear()
+            closeAutoDetails.forceActiveFocus(Qt.TabFocusReason)
         }
+        background: Rectangle {
+            radius: Theme.radiusDialog
+            color: Theme.popupFill
+            border.color: Theme.controlStroke
+        }
+        Basic.Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, Theme.dark ? 0.52 : 0.32) }
         Connections {
             target: card.backend
             function onAutoTranslationHistoryChanged() {
@@ -55,7 +66,15 @@ Item {
         }
         contentItem: ColumnLayout {
             spacing: Theme.spaceSm
-            Basic.ComboBox {
+            Text {
+                Layout.fillWidth: true
+                text: autoDetails.title
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontHeading
+                font.weight: Font.DemiBold
+            }
+            ChoiceBox {
                 id: batchPicker
                 Layout.fillWidth: true
                 visible: autoDetails.showHistory
@@ -67,7 +86,10 @@ Item {
                 displayText: currentIndex >= 0 ? currentText : "暂无已保存的补译"
                 enabled: count > 0
                 Accessible.name: "补译批次"
-                onCurrentIndexChanged: autoDetails.selectedTerm = null
+                onCurrentIndexChanged: {
+                    autoDetails.selectedTerm = null
+                    if (lockEdit) lockEdit.clear()
+                }
             }
             Text {
                 Layout.fillWidth: true
@@ -76,6 +98,7 @@ Item {
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontBody
                 color: Theme.textSecondary
+                textFormat: Text.PlainText
                 wrapMode: Text.Wrap
             }
             ListView {
@@ -134,17 +157,34 @@ Item {
             }
             RowLayout {
                 Layout.fillWidth: true
-                visible: autoDetails.showHistory
+                spacing: Theme.spaceSm
+                Item {
+                    Layout.fillWidth: true
+                    visible: !autoDetails.showHistory
+                }
                 Basic.TextField {
                     id: lockEdit
                     Layout.fillWidth: true
+                    Layout.preferredHeight: 34
+                    visible: autoDetails.showHistory
                     enabled: !!autoDetails.selectedTerm
                     placeholderText: "选中条目后修改译名"
                     maximumLength: 120
                     Accessible.name: "词条译名"
+                    selectByMouse: true
+                    color: Theme.textPrimary
+                    placeholderTextColor: Theme.textSecondary
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontBody
+                    background: Rectangle {
+                        radius: Theme.radiusControl
+                        color: Theme.fieldFill
+                        border.color: lockEdit.activeFocus ? Theme.accent : Theme.controlStroke
+                    }
                 }
                 Button {
                     text: "修改并锁定"
+                    visible: autoDetails.showHistory
                     enabledButton: !!autoDetails.batch && !!autoDetails.selectedTerm && lockEdit.text.trim().length > 0
                     onClicked: {
                         var term = autoDetails.selectedTerm
@@ -155,11 +195,19 @@ Item {
                 }
                 Button {
                     text: "撤销此批"
+                    visible: autoDetails.showHistory
                     enabledButton: !!autoDetails.batch
                     onClicked: {
                         card.backend.undoAutoTranslation(autoDetails.batch.id)
                         autoDetails.selectedTerm = null
                     }
+                }
+                Button {
+                    id: closeAutoDetails
+                    objectName: "closeAutoDetails"
+                    text: "关闭"
+                    primary: true
+                    onClicked: autoDetails.close()
                 }
             }
         }
@@ -446,6 +494,14 @@ Item {
                             autoDetails.showHistory = false
                             autoDetails.open()
                         }
+                    }
+                    Button {
+                        objectName: "retryAutoTranslationButton"
+                        text: "重试待处理"
+                        quiet: true
+                        visible: card.backend && card.backend.autoTranslationCanRetry
+                        enabledButton: visible && !card.backend.busy && !card.backend.autoTranslationRunning
+                        onClicked: card.backend.retryAutoTranslation()
                     }
                     Button {
                         objectName: "captureAutoHistoryButton"

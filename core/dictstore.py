@@ -213,8 +213,11 @@ class DictStore:
 
     # ---------- 层操作 ----------
 
-    def set_builtin(self, entries: Dict[str, str]) -> None:
-        self._layers["builtin"] = {k: v for k, v in entries.items() if v}
+    def set_builtin(self, entries: Dict[str, str], *, path: Optional[str] = None) -> None:
+        builtin = {k: v for k, v in entries.items() if v}
+        if path is not None:
+            self._save_dictionary(path, dict(self._payload(), builtin=builtin))
+        self._layers["builtin"] = builtin
         self._invalidate()
 
     def set_user(self, entries: Dict[str, str], locked: bool = False) -> None:
@@ -232,6 +235,17 @@ class DictStore:
         else:
             self._layers["user"][key] = zh
             self._layers["user_locked"].pop(key, None)
+        self._invalidate()
+
+    def save_user_entries(self, path: str, entries: dict[str, str]) -> None:
+        """Commit accepted draft entries before exposing them to the live engine."""
+        user = dict(self._layers["user"])
+        locked = dict(self._layers["user_locked"])
+        for en, zh in entries.items():
+            (locked if en in locked else user)[en] = zh
+        self._save_dictionary(path, dict(self._payload(), user=user, user_locked=locked))
+        self._layers["user"] = user
+        self._layers["user_locked"] = locked
         self._invalidate()
 
     def remove_user(self, key: str) -> bool:
@@ -311,12 +325,30 @@ class DictStore:
         key = self._auto_key(row)
         if not any(self._auto_key(original) == key for original in batch["rows"]):
             return False
+        self._lock_auto_scope(path, key, row["zh"])
+        return True
+
+    def auto_scope_entries(self) -> dict[str, tuple[str, bool]]:
+        """返回已保存的专属译名及锁定状态，包括撤销批次后留存的锁定词条。"""
+        entries = {self._auto_key(row): (row["zh"], False)
+                   for batch in self._auto_batches for row in batch["rows"]}
+        entries.update({key: (zh, True) for key, zh in self._locked_auto_terms.items()})
+        return entries
+
+    def edit_auto_scope(self, path: str, key: str, zh: str) -> bool:
+        zh = zh.strip()
+        if (not zh or len(zh) > 120 or any(ch in zh for ch in "|\x1f\x00\n\r")
+                or key not in self.auto_scope_entries()):
+            return False
+        self._lock_auto_scope(path, key, zh)
+        return True
+
+    def _lock_auto_scope(self, path: str, key: str, zh: str) -> None:
         edited = dict(self._locked_auto_terms)
-        edited[key] = row["zh"]
+        edited[key] = zh
         self._save_dictionary(path, dict(self._payload(), locked_auto_terms=edited))
         self._locked_auto_terms = edited
         self._invalidate()
-        return True
 
     def _auto_summary(self, batch: dict) -> dict:
         rows = []

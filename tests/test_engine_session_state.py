@@ -4,7 +4,6 @@ import os
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app.engine_session import EngineOperation, EngineSessionState, host_identity
@@ -128,8 +127,7 @@ class EngineWorkbenchStateTests(unittest.TestCase):
         backend = self.backend
         host = {"pid": 431, "creation_time": 2026, "image": r"C:\AE\AfterFX.exe"}
         term = Term("param", "FX Glow", "glow-01", "Glow Range")
-        snapshot = SimpleNamespace(roots={42: (term.effect, 10)}, signature=("layout",))
-        result = (snapshot, [term], MenuEvidence(), set(), "")
+        result = ("watching", [term], MenuEvidence())
 
         with patch.object(backend, "_run") as stop, \
                 patch.object(backend, "_auto_scopes", return_value=({term.effect}, set())), \
@@ -141,10 +139,12 @@ class EngineWorkbenchStateTests(unittest.TestCase):
             backend.setAutoTranslateNewEffects(True)
             backend._poll_auto_translation([host])
             first = backend._autoRun
+            first_watch = backend._autoWatch
             old_epoch = backend.auto_addition_epoch()
             self.assertEqual(first.mode, "probe")
             backend.stopEngine()
             self.assertTrue(first.cancel.is_set())
+            self.assertIsNone(backend._autoWatch)
             self.assertTrue(backend.autoTranslateNewEffects)
             self.assertIsNone(backend.auto_addition_epoch())
             backend.queue_auto_addition(old_epoch, host_key(host), "old", [term])
@@ -159,6 +159,7 @@ class EngineWorkbenchStateTests(unittest.TestCase):
             backend._poll_auto_translation([host])
             fresh = backend._autoRun
             self.assertIsNot(fresh, first)
+            self.assertIsNot(backend._autoWatch, first_watch)
             self.assertEqual(fresh.mode, "probe")
             backend._auto_deliver((first, result, None))
             self.assertIs(backend._autoRun, fresh)

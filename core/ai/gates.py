@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Tuple
 
 from ..encoder import WORLD_ANSI, WORLD_UTF8, plan_ansi
+from .prompt import TermContext
 
 #: 闸门结果状态
 OK = "ok"
@@ -58,6 +59,11 @@ _TRANSLATABLE_MENU_OPTIONS = frozenset({
     "off", "on", "none", "normal", "lighten", "darken", "multiply",
     "screen", "difference", "add", "subtract", "overlay",
 })
+_SINGLE_CHAR_ENUMS = {
+    "no": "无否", "yes": "是", "none": "无空", "off": "关", "on": "开",
+    "low": "低", "medium": "中", "high": "高",
+    "left": "左", "right": "右", "points": "点",
+}
 
 
 @dataclass
@@ -220,7 +226,7 @@ def check_option_list(en: str, zh: str) -> str:
     return ""
 
 
-def check_too_short(en: str, zh: str) -> Tuple[bool, str]:
+def check_too_short(en: str, zh: str, *, kind: str = "") -> Tuple[bool, str]:
     """闸 4.5：译文短到没有意义。
 
     2026-10-23：1064 条缓存中有 102 条译文为 BC，例如 BCC DeGrain OBS。
@@ -242,8 +248,9 @@ def check_too_short(en: str, zh: str) -> Tuple[bool, str]:
         return True, "译文为空"
     has_cjk = any("一" <= c <= "鿿" for c in s)
     if has_cjk:
-        # 含中文：至少要有 1 个汉字，且总长 >= 2
-        if len(s) < 2:
+        # 已确认的下拉选项可以使用有明确对应关系的单字译名。
+        is_short_option = kind == "enum" and s in _SINGLE_CHAR_ENUMS.get(en.strip().casefold(), "")
+        if len(s) < 2 and not is_short_option:
             return True, "译文过短（%r）" % s
         return False, ""
     # 纯 ASCII
@@ -336,9 +343,11 @@ def run_gates(
     world: Optional[str] = WORLD_UTF8,
     glossary: Optional[Dict[str, Dict[str, object]]] = None,
     slack: int = 0,
+    contexts: Optional[Mapping[str, TermContext]] = None,
 ) -> GateReport:
     """对一批原始结果检查译文，并记录未通过的原因。"""
     glossary = glossary or {}
+    contexts = contexts or {}
     rep = GateReport(total=len(raw_items))
 
     for item in raw_items:
@@ -372,7 +381,8 @@ def run_gates(
             continue
 
         # ★ 闸 4.5：译文短到没意义（"BC" 这种）
-        too_short, why_short = check_too_short(en, zh)
+        kind = (contexts.get(en) or {}).get("kind", "")
+        too_short, why_short = check_too_short(en, zh, kind=kind)
         if too_short:
             entry.status, entry.reason = REJECTED, why_short
             rep.rejected += 1
@@ -427,6 +437,7 @@ def gates_from_text(
     glossary: Optional[Dict[str, Dict[str, object]]] = None,
     slack: int = 0,
     expected: Optional[List[str]] = None,
+    contexts: Optional[Mapping[str, TermContext]] = None,
 ) -> GateReport:
     """接受本批原文的唯一精确匹配，避免重复条目掩盖缺词。"""
     items, err = parse_response(text)
@@ -441,4 +452,4 @@ def gates_from_text(
                 repeated.add(en)
             by_name[en] = item
         items = [by_name[en] for en in expected if en in by_name and en not in repeated]
-    return run_gates(items, world=world, glossary=glossary, slack=slack)
+    return run_gates(items, world=world, glossary=glossary, slack=slack, contexts=contexts)

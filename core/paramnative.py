@@ -211,11 +211,25 @@ def _begin_window_guard(helper_path, hwnd, pid, timeout):
     return helper, hook
 
 
+def host_has_foreground(pid: int) -> bool:
+    """Accept a floating panel owned by the editor as well as its main window."""
+    try:
+        user32 = C.WinDLL("user32", use_last_error=True)
+        user32.GetForegroundWindow.restype = W.HWND
+        user32.GetWindowThreadProcessId.argtypes = [W.HWND, C.POINTER(W.DWORD)]
+        user32.GetWindowThreadProcessId.restype = W.DWORD
+        window = user32.GetForegroundWindow()
+        owner = W.DWORD()
+        return bool(window and user32.GetWindowThreadProcessId(window, C.byref(owner)) and owner.value == pid)
+    except (AttributeError, OSError):
+        return False
+
+
 def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30,
                profile=None, data_root=None, project_token: str | None = None,
                read_scope: str | None = None, selection_snapshot: dict | None = None,
                cancelled=None, collect_added_parameters: bool = False, effect_filter=None,
-               editor_hwnd: int | None = None) -> dict:
+               editor_hwnd: int | None = None, watch: dict | None = None) -> dict:
     """执行一次参数请求;返回 jsx 写回的结果 dict。
 
     ★ labels 的 operation 字段约定(2026-10-28 实测,ae_parameters.c:291):
@@ -224,8 +238,11 @@ def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30
       "ReferenceError: 对象无效"(TaggedData 类型不符)。
       address/guid/parent 由方案 B(paramcatalog.rows)提供。
     """
-    if action not in ("labels", "codec", "catalog", "selection", "effectSearch", "applyEffect", "removeEffect"):
+    if action not in ("labels", "codec", "catalog", "selection", "effectSearch", "applyEffect", "removeEffect",
+                      "watchEffects"):
         raise ValueError("未知的参数请求动作:" + action)
+    if action == "watchEffects" and (watch is None or editor_hwnd is None):
+        raise ValueError("启动新增效果监测需要监测配置和 AE 窗口")
     if cancelled and cancelled():
         raise RuntimeError("读取已取消")
     expected = target(p)
@@ -271,6 +288,8 @@ def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30
             request["collectAddedParameters"] = True
         if effect_filter is not None and action == "catalog" and read_scope == "composition":
             request["effectFilter"] = sorted(effect_filter)
+        if action == "watchEffects":
+            request["watch"] = watch
         if helper is not None:
             request["helper"] = helper.as_posix()
             if profile is not None:
@@ -291,6 +310,8 @@ def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30
 
         if cancelled and cancelled():
             raise RuntimeError("读取已取消")
+        if action == "watchEffects" and not host_has_foreground(p.pid):
+            raise RuntimeError("返回 AE 后即可开始监测新增效果。")
         if editor_hwnd is not None:
             window_guard = _begin_window_guard(identity_helper, editor_hwnd, p.pid, timeout)
         launcher = subprocess.Popen(
@@ -314,6 +335,11 @@ def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30
                     pass  # 半个文件,继续等
             time.sleep(0.1)
         stage = _stage(folder)
+        if action == "watchEffects" and not stage:
+            from .proc import elevation_mismatch
+
+            detail = elevation_mismatch(p.pid) or ""
+            raise TimeoutError("AE 未执行自动监听的启动脚本。" + detail)
         step, hint = STAGES.get(stage, ("未知步骤" if stage else "AE 没有进入脚本", ""))
         mismatch = "" if stage else _elevation_hint(p.pid)
         cause = f"AE 已开始执行脚本但 {timeout} 秒内没有完成,停在「{step}」:{hint}" if stage else (

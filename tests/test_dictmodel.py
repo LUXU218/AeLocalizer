@@ -141,6 +141,50 @@ class TestBackendDict(unittest.TestCase):
         st = DictStore.load(os.path.join(self._tmpdir, "store.json"))
         self.assertEqual(st.lookup("Foo Bar").zh, "福 吧")
 
+    def test_saved_auto_translations_are_searchable_and_edit_only_their_scope(self):
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import app.backend as backend_mod
+        from app.dictmodel import ROLES
+        from core.dictstore import DictStore
+
+        with (TemporaryDirectory() as tmp,
+              patch.object(backend_mod, "DATA_ROOT", tmp),
+              patch.object(backend_mod, "find_ae_installs", return_value=[]),
+              patch.object(backend_mod.engine, "check", return_value=backend_mod.engine.EngineStatus()),
+              patch.object(backend_mod.engine, "background_language_session", return_value=None)):
+            path = os.path.join(tmp, "store.json")
+            store = DictStore()
+            store.include_packaged_effect_names = False
+            shakes = "S_Shake\x1fS_Shake-0057\x1fNo"
+            puddle = "S_WarpPuddle\x1fS_WarpPuddle-0063\x1fNo"
+            batch = store.save_auto_batch(path, [
+                ("enum", "S_Shake", "S_Shake-0057", "No", "无"),
+                ("enum", "S_WarpPuddle", "S_WarpPuddle-0063", "No", "否"),
+                ("param", "S_Shake", "S_Shake-0057", "Wrap X", "X轴环绕"),
+            ], "新增效果")
+            backend = backend_mod.AppBackend()
+            model = backend.dictModel
+            self.assertIn("共 3 条", backend.refreshDict())
+            backend.filterDict("S_Shake-0057")
+            self.assertEqual(model.rowCount(), 2)
+            index = model.index(model.indexOfEn("No"), 0)
+            self.assertEqual(model.data(index, ROLES["scopeKey"]), shakes)
+            self.assertEqual(model.data(index, ROLES["layerLabel"]), "自动补译")
+            with patch.object(backend, "_hot_reload_notify"):
+                message = backend.saveScopedDictEntry(shakes, "不环绕")
+                self.assertTrue(message.startswith("已保存"), message)
+                self.assertEqual(model.data(index, ROLES["zh"]), "不环绕")
+                self.assertEqual(model.data(index, ROLES["layerLabel"]), "补译锁定")
+                self.assertIsNone(backend._store.lookup("No"))
+                self.assertEqual(backend._store.auto_popup_entries()[puddle], "否")
+                backend.undoAutoTranslation(batch["id"])
+                self.assertEqual(model.rowCount(), 1)
+                message = backend.saveScopedDictEntry(puddle, "无")
+                self.assertTrue(message.startswith("无法保存"), message)
+                self.assertEqual(DictStore.load(path).auto_popup_entries(), {shakes: "不环绕"})
+
     def test_edit_then_clear_reverts_to_lower_layer(self):
         self.b._store.set_builtin({"Blur Amount": "模糊量"})
         self.b.refreshDict()

@@ -211,7 +211,7 @@ ColumnLayout {
             Layout.minimumWidth: 100
             Layout.maximumWidth: 324
             leftPadding: 32
-            placeholderText: "搜索参数名或下拉值"
+            placeholderText: "搜索词条或所属效果"
             onTextChanged: if (root.backend) root.backend.filterDict(text)
 
             Text {
@@ -397,7 +397,8 @@ ColumnLayout {
 
         delegate: Item {
             width: dictList.width
-            height: Theme.roomy ? 34 : 30
+            height: model.scopeLabel.length ? Math.max(42, Theme.fontSmall * 2 + Theme.spaceSm)
+                                             : (Theme.roomy ? 34 : 30)
 
             Rectangle {
                 anchors.left: parent.left
@@ -415,13 +416,35 @@ ColumnLayout {
                 anchors.rightMargin: root.tableMargin
                 spacing: Theme.spaceMd
 
-                Text {
+                ColumnLayout {
+                    Layout.fillWidth: false
+                    Layout.minimumWidth: 0
                     Layout.preferredWidth: root.englishWidth
-                    text: model.en
-                    color: Theme.textPrimary
-                    font.family: Theme.fontFamily
-                    font.pixelSize: Theme.fontSmall
-                    elide: Text.ElideRight
+                    spacing: 1
+
+                    Text {
+                        Layout.fillWidth: true
+                        text: model.en
+                        textFormat: Text.PlainText
+                        color: Theme.textPrimary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSmall
+                        elide: Text.ElideRight
+                    }
+                    Text {
+                        id: scopeText
+                        Layout.fillWidth: true
+                        visible: text.length > 0
+                        text: model.scopeLabel
+                        textFormat: Text.PlainText
+                        color: Theme.textSecondary
+                        font.family: Theme.fontFamily
+                        font.pixelSize: Theme.fontSmall
+                        elide: Text.ElideRight
+                        Basic.ToolTip.visible: scopeHover.hovered && truncated
+                        Basic.ToolTip.text: text
+                        HoverHandler { id: scopeHover }
+                    }
                 }
 
                 Item {
@@ -444,10 +467,14 @@ ColumnLayout {
 
                         onEditingFinished: {
                             if (!root.backend || text === model.zh) return
-                            // 保存会同步发出 dictChanged，单行已更新，无需重建列表。
+                            // 保存同步更新单行，保留列表位置。
+                            var scopeKey = model.scopeKey
                             root.suppressDictReload = true
-                            root.tip = root.backend.saveDictEntry(model.en, text)
+                            root.tip = scopeKey ? root.backend.saveScopedDictEntry(scopeKey, text)
+                                                 : root.backend.saveDictEntry(model.en, text)
                             root.suppressDictReload = false
+                            if (scopeKey && !root.tip.startsWith("已保存"))
+                                text = Qt.binding(function() { return model.zh })
                         }
 
                         Text {
@@ -473,7 +500,7 @@ ColumnLayout {
                 Text {
                     Layout.preferredWidth: root.layerWidth
                     text: model.layerLabel
-                    color: model.layer === "user_locked" ? Theme.warn
+                    color: model.layer === "user_locked" || model.layer === "auto_locked" ? Theme.warn
                          : model.layer === "user" ? Theme.success
                          : Theme.textSecondary
                     font.family: Theme.fontFamily

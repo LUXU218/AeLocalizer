@@ -10,16 +10,39 @@
 
 数据来源：
   · 插件清单  -> Inventory（当前 AE 版本扫描结果）
-  · 当前译文  -> DictStore.resolve()
+  · 当前译文  -> 与运行时共用的效果名映射
   · 槽位长度  -> PiPL name 字段（决定译文能不能放下）
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Dict, List, Optional
+from typing import Dict, List, Mapping
+
+from .workflow import build_effect_mapping
 
 _CJK = re.compile(r"[\u4e00-\u9fff]")
+
+
+class EffectNameLookup:
+    """精确优先，旧词典的大小写和首尾空白变体只在唯一时命中。"""
+
+    def __init__(self, mapping: Mapping[str, str]):
+        self._mapping = mapping
+        self._aliases: dict[str, str | None] = {}
+        for original in mapping:
+            normalized = original.strip().lower()
+            if normalized:
+                self._aliases[normalized] = None if normalized in self._aliases else original
+
+    def source_key(self, name: str) -> str | None:
+        if name in self._mapping:
+            return name
+        return self._aliases.get(name.strip().lower())
+
+    def get(self, name: str, default: str | None = None) -> str | None:
+        original = self.source_key(name)
+        return default if original is None else self._mapping[original]
 
 
 @dataclass
@@ -50,6 +73,7 @@ class NameRow:
     #:   现在按 en 去重（改一条 = 全部同名生效，因为词典就是按 en 存的），
     #:   多出来的文件用 file_count 标注，信息不丢。
     extra_files: int = 0
+    name_verified: bool = False  # 至少有一个文件提供了真实 PiPL 名称
 
     @property
     def gbk_len(self) -> int:
@@ -102,21 +126,18 @@ def suite_of(group) -> str:
     return label or vendor or "未分组"
 
 
-def collect_rows(inv, store, *, only_zh: bool = False) -> List[NameRow]:
-    """从插件清单 + 字典生成编辑器行。
+def collect_rows(inv, store, *, only_zh=False, groups=None, verified_only=False) -> List[NameRow]:
+    """从插件清单和生效词典生成效果名行。
 
-    only_zh=True 时只返回"当前译文是中文"的行（用户想改的时候通常只看这些）。
+    翻译任务可以传入选中组，并排除只有文件名作为占位的行。
     """
-    try:
-        mapping = {k: r.zh for k, r in store.resolve().items() if r.zh}
-    except Exception:
-        mapping = {}
-
     if inv is None:
         return []
+    lookup = EffectNameLookup(build_effect_mapping(store))
+    resolved = store.resolve()
     # ★ 按英文名分组（同一效果可能有多个 aex 文件）
     buckets: Dict[str, List] = {}
-    for g in inv.groups:
+    for g in (inv.groups if groups is None else groups):
         for f in g.files:
             en = (f.display_name or "").strip()
             if not en:
@@ -125,26 +146,27 @@ def collect_rows(inv, store, *, only_zh: bool = False) -> List[NameRow]:
 
     rows: List[NameRow] = []
     for en, items in buckets.items():
-        g, f = items[0]
-        # PiPL name 槽位长度：扫描时已随 PluginInfo.strings 解析进内存。
-        # ★ 2026-11-01 性能：原来这里对每个唯一英文名重读整个 .aex 并全字节
-        #   扫 PiPL（~1220 个文件，数百 MB IO），是每次切页卡顿的主因 ——
-        #   库存对象里本来就有，直接读内存，零磁盘 IO。
-        slot = 0
-        for s in (f.strings or ()):
-            if s.key == "name":
-                slot = s.length
-                break
-        zh = mapping.get(en) or mapping.get(en.strip()) or ""
+        verified = [(group, plugin) for group, plugin in items if plugin.name_editable]
+        if not verified and verified_only:
+            continue
+        g, f = (verified or items)[0]
+        # 按同名真实 PiPL 中最紧的已知槽位提供参考。
+        slots = (next((item.length for item in (plugin.strings or ()) if item.key == "name"), 0)
+                 for _, plugin in verified)
+        slot = min((length for length in slots if length > 0), default=0)
+        zh = lookup.get(en, "")
         if only_zh and not _CJK.search(zh or ""):
             continue
+        resolution = resolved.get(lookup.source_key(en))
         rows.append(NameRow(
             en=en, zh=zh, slot=slot,
             file=f.file_name, path=f.path,
             vendor=g.vendor or g.label,
             suite=suite_of(g),
             match_name=f.match_name or "",
+            locked=bool(resolution and resolution.locked),
             extra_files=max(0, len(items) - 1),
+            name_verified=bool(verified),
         ))
     # 先按厂商，再按套装，套装内部按英文名 —— 这样列表里同一个套装是连续的一段，
     # ListView 的 section（按 suite 分组）才能正确显示成一块一块的。

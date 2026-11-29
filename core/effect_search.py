@@ -8,7 +8,7 @@ import re
 import unicodedata
 
 from .effects import resolve_effect_name
-from .nameeditor import suite_of
+from .nameeditor import EffectNameLookup, suite_of
 
 
 _HAN = re.compile(r"[\u3400-\u9fff]")
@@ -171,6 +171,7 @@ class Effect:
 
 
 def index_catalog(catalog, inventory, translations):
+    lookup = EffectNameLookup(translations)
     names_for_translation = defaultdict(set)
     for original, translated in translations.items():
         if _HAN.search(translated):
@@ -222,8 +223,9 @@ def index_catalog(catalog, inventory, translations):
         if legacy:
             original = _without_legacy_suffix(original)
         prefix, body = _prefix_and_body(original)
-        translated = (translations.get(original_key) or translations.get(original) or translations.get(match) or
-                      resolve_effect_name(original, match, translations) or translations.get(body))
+        exact = translations.get(original_key) or translations.get(original) or translations.get(match)
+        translated = (exact or lookup.get(original_key) or lookup.get(original) or lookup.get(match)
+                      or resolve_effect_name(original, match, translations) or translations.get(body))
         if vendor == "Adobe" and translated and _name_family(translated):
             translated = None
         translated = _display_title(chinese_title(original, translated or (display if _HAN.search(display) else "")))

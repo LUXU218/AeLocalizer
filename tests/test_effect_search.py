@@ -70,6 +70,32 @@ class SearchCatalogTest(unittest.TestCase):
         results = find_effects(self.catalog, "bcc_ambient_trans", False, [], [])
         self.assertEqual([effect.match for effect, _ in results], ["BCC_AMBIENT_TRANS"])
 
+    def test_unique_legacy_alias_keeps_locked_title_and_effect_identity(self):
+        effects = [
+            {"matchName": "BCC_INFRARED", "displayName": "BCC+Infrared", "category": "BCC Stylize"},
+            {"matchName": "BCC_COLORINFRARED", "displayName": "BCC+Color Infrared", "category": "BCC Stylize"},
+            {"matchName": "ADBE Infrared", "displayName": "Infrared", "category": "Stylize"},
+            {"matchName": "S_Blur", "displayName": "S_Blur", "category": "Sapphire Blur+Sharpen"},
+        ]
+        names = {" BCC+Infrared": "BCC+红外", " s_blur ": "S_自定义模糊"}
+        catalog = index_catalog(effects, {}, names)
+        by_match = {effect.match: effect for effect in catalog}
+        self.assertEqual(by_match["BCC_INFRARED"].chinese, "BCC+红外")
+        self.assertEqual(by_match["S_Blur"].chinese, "S_自定义模糊")
+        self.assertEqual(by_match["BCC_COLORINFRARED"].chinese, "")
+        self.assertEqual(by_match["ADBE Infrared"].chinese, "")
+        for query in ("BCC+红外", "BCC+Infrared", "BCC_INFRARED"):
+            self.assertEqual([effect.match for effect, _ in find_effects(catalog, query, False, [], [])],
+                             ["BCC_INFRARED"])
+
+    def test_exact_match_id_has_priority_over_legacy_alias(self):
+        effects = [{"matchName": "BCC_INFRARED", "displayName": "BCC+Infrared", "category": "BCC Stylize"}]
+        names = {" bcc+infrared ": "BCC+别名红外"}
+        translated, = index_catalog(effects, {}, {**names, "BCC_INFRARED": "BCC+原标识红外"})
+        self.assertEqual(translated.chinese, "BCC+原标识红外")
+        unresolved, = index_catalog(effects, {}, {**names, " BCC+Infrared": "BCC+另一译名"})
+        self.assertEqual(unresolved.chinese, "")
+
     def test_localized_adobe_unsharp_does_not_borrow_the_bcc_title(self):
         catalog = index_catalog([
             {"matchName": "BCC3Unsharp Mask", "displayName": "BCC Unsharp Mask", "category": "BCC Blur"},

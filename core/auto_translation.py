@@ -2,21 +2,41 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from types import SimpleNamespace
+import uuid
 
-from . import adapter, paramcatalog, paramnative, proc
-from .ai.pipeline import BudgetExceeded, Cache, Translator
+from . import adapter, paramnative, proc
+from .ai.pipeline import BudgetExceeded, Cache, Cancelled, Translator
 from .diag import is_placeholder
 
+_LANGUAGE_TEST_MARKER = re.compile(r"(?:[0-9]+\.\s*)?AELOC_LANGUAGE_(?:[01]|OWNED)", re.I)
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _NUMBER = re.compile(r"-?\d+(?:\.\d+)?(?:\s*[-×x]\s*\d+(?:\.\d+)?)*\s*(?:%|°|st|nd|rd|th|[A-Za-z]{1,6})?", re.I)
 _FILE = re.compile(r"\.[a-z][a-z\d]{1,4}(?:$|\s)", re.I)
+_FILTER_CODE = re.compile(r"CC[0-9]{2}[BCGMRY]", re.I)
+_COMPOUND = re.compile(r"[A-Za-z][A-Za-z0-9 -]*(?:/[ A-Za-z0-9-]+)+")
+# Exact display names and IDs verified in AE 25.5 with compatible BCC builds.
+# Keep these local suggestions scoped; never turn them into general aliases.
+_VERIFIED_BCC = {
+    ("BCC_DUALGRADIENT", "BCC_DUALGRADIENT-1000", "Color 1"): "颜色 1",
+    ("BCC_DUALGRADIENT", "BCC_DUALGRADIENT-1005", "Color 2"): "颜色 2",
+    ("BCC4Color Choker", "BCC4Color Choker-7929862", "Red Input Black"): "红色输入黑场",
+    ("BCC4Color Choker", "BCC4Color Choker-7929863", "Red Input White"): "红色输入白场",
+    ("BCC4Color Choker", "BCC4Color Choker-7929868", "Red Choke 1"): "红色收缩 1",
+    ("BCC4Color Choker", "BCC4Color Choker-7929870", "Red Choke Mode"): "红色收缩模式",
+    ("BCC4Color Choker", "BCC4Color Choker-7929871", "Red Post Blur"): "红色后置模糊",
+    ("BCC Particle Illusion", "BCC Particle Illusion-11993108", "Transform / Tracking"): "变换／跟踪",
+    ("BCC Particle Illusion", "BCC Particle Illusion-11993146", "Offset Mask / Text"): "偏移蒙版／文本",
+    ("BCC Particle Illusion", "BCC Particle Illusion-11993150", "Mask/Text Layer"): "蒙版／文本图层",
+    ("BCC Particle Illusion", "BCC Particle Illusion-11993154", "Emission Mask / Text"): "发射蒙版／文本",
+}
 _KEEP = frozenset({
     "alpha", "rgb", "rgba", "srgb", "ycbcr", "hdr", "lut", "hsl", "hsv",
     "cmyk", "mocha", "mocha ae", "twixtor", "rsmb pro", "cosmo ii",
@@ -38,18 +58,33 @@ class Term:
 
     @property
     def automatic_key(self):
-        if self.kind == "enum":
+        if self.kind in ("enum", "checkbox"):
             return self.kind, self.effect, self.parameter, self.en
         return "param", self.effect, self.parameter
 
 
-def good_label(text: str) -> bool:
+def good_label(text: str, *, owned: bool = False) -> bool:
+    compound = owned and " " in text and _COMPOUND.fullmatch(text)
     return (2 <= len(text) <= 120 and re.search(r"[A-Za-z]", text) is not None
             and not _CJK.search(text) and not is_placeholder(text)
+            and not _LANGUAGE_TEST_MARKER.fullmatch(text.strip())
+            and not _FILTER_CODE.fullmatch(text.strip())
+            and ("/" not in text or compound)
             and text.casefold() not in _KEEP
             and not _NUMBER.fullmatch(text) and not _FILE.search(text)
-            and not any(ch in text for ch in "\\/:|\x1f\x00\n\r")
+            and not any(ch in text for ch in "\\:|\x1f\x00\n\r")
             and not text.startswith(("<", "%", "{", "ADBE_")))
+
+
+def local_label(row):
+    if row.kind == "param":
+        return _VERIFIED_BCC.get((row.effect, row.parameter, row.en))
+    return None
+
+
+def good_term(row):
+    return local_label(row) is not None or good_label(
+        row.en, owned=_valid_identity(row.effect, row.parameter))
 
 
 def _valid_identity(effect, parameter):
@@ -84,11 +119,14 @@ class MenuEvidence:
     definitions: tuple[MenuDefinition, ...] = ()
     unowned: int = 0
     unconfirmed: int = 0
+    known_not_queued: int = 0
 
     def note(self):
         parts = []
         if self.unowned:
-            parts.append("当前 AE 会话有 %d 个下拉项尚未确认归属。" % self.unowned)
+            parts.append("当前 AE 会话有 %d 种下拉文字尚未确认归属（不含已有归属的文字和滤镜编号），可展开对应菜单后再试。" % self.unowned)
+        if self.known_not_queued:
+            parts.append("另有 %d 种下拉文字已识别归属，但不在本次补译队列。" % self.known_not_queued)
         if self.unconfirmed:
             parts.append("有 %d 个下拉参数尚未确认完整选项或显示路径，可展开对应菜单后再试。" % self.unconfirmed)
         return " ".join(parts)
@@ -112,10 +150,26 @@ class MenuEvidence:
 
 
 def terms_with_options(params, snapshot):
-    """Use confirmed dropdown rows whose exact owner appears in the requested AE effects."""
+    """Use verified AE captions and dropdown options from the requested effects."""
     params = set(params)
-    terms = set(params)
-    valid_params = {(row.effect, row.parameter) for row in params}
+    effects = {row.effect for row in params}
+    captions = defaultdict(set)
+    for observed in snapshot.get("rows", ()):
+        if not isinstance(observed, dict) or observed.get("kind") not in ("param", "checkbox"):
+            continue
+        effect, parameter, en = (observed.get(key) for key in ("effect", "parameter", "en"))
+        if (not _valid_identity(effect, parameter) or effect not in effects
+                or not isinstance(en, str)):
+            continue
+        candidate = Term(observed["kind"], effect, parameter, en)
+        if good_term(candidate):
+            captions[effect, parameter].add(candidate)
+    # A checkbox can draw a caption even when the native parameter list has
+    # an empty name or a different name for that control.
+    displayed = {owner: next(iter(rows)) for owner, rows in captions.items() if len(rows) == 1}
+    terms = {row for row in params if row.kind == "enum" or (row.effect, row.parameter) not in displayed}
+    terms.update(displayed.values())
+    valid_params = {(row.effect, row.parameter) for row in terms}
     definitions = set()
     unconfirmed = set()
     confirmed_options = set()
@@ -137,7 +191,7 @@ def terms_with_options(params, snapshot):
         confirmed_options.update((effect, param, option.strip()) for option in options)
 
     for effect, param, en in confirmed_options:
-        if good_label(en):
+        if good_label(en, owned=True):
             terms.add(Term("enum", effect, param, en))
 
     for row in snapshot.get("scopes", ()):
@@ -145,18 +199,29 @@ def terms_with_options(params, snapshot):
             continue
         effect, param, label = (row.get(key) for key in ("effect", "parameter", "en"))
         if (not _valid_identity(effect, param) or (effect, param) not in valid_params
-                or not isinstance(label, str) or not good_label(label)):
+                or not isinstance(label, str) or not good_label(label, owned=True)):
             continue
         if row.get("source") == "paint":
             terms.add(Term("enum", effect, param, label))
         elif (effect, param, label) not in confirmed_options:
             unconfirmed.add((effect, param))
 
-    unowned = {row["en"] for row in snapshot.get("rows", ()) if isinstance(row, dict)
-               and row.get("kind") == "enum" and isinstance(row.get("en"), str)
-               and good_label(row["en"]) and not _valid_identity(row.get("effect"), row.get("parameter"))}
+    known_menu_text = {row.en for row in terms if row.kind == "enum"}
+    # Same-session paint evidence can explain a raw label even when its
+    # parameter is outside this request. Never add that parameter to terms.
+    known_session_text = known_menu_text | {
+        row["en"] for row in snapshot.get("scopes", ()) if isinstance(row, dict)
+        and row.get("source") == "paint" and isinstance(row.get("en"), str)
+        and _valid_identity(row.get("effect"), row.get("parameter"))
+    }
+    raw_labels = {row["en"] for row in snapshot.get("rows", ()) if isinstance(row, dict)
+                  and row.get("kind") == "enum" and isinstance(row.get("en"), str)
+                  and good_label(row["en"])
+                  and not _valid_identity(row.get("effect"), row.get("parameter"))}
+    unowned = raw_labels - known_session_text
+    known_not_queued = (raw_labels & known_session_text) - known_menu_text
     return sorted(terms, key=lambda x: (x.effect, x.parameter, x.kind, x.en)), MenuEvidence(
-        tuple(definitions), len(unowned), len(unconfirmed))
+        tuple(definitions), len(unowned), len(unconfirmed), len(known_not_queued))
 
 
 def host_key(row):
@@ -206,13 +271,19 @@ def parameter_terms(rows, *, expected_effect=None):
 def foreground_editor(pid):
     """A relay is allowed only while this editor is already in front."""
     try:
-        from ctypes import WinDLL, wintypes
-
-        foreground = WinDLL("user32").GetForegroundWindow
-        foreground.restype = wintypes.HWND
-        return bool(foreground() == proc.main_window(pid))
-    except (ImportError, OSError, RuntimeError):
+        return bool(paramnative.host_has_foreground(pid) and proc.main_window(pid))
+    except RuntimeError:
         return False
+
+
+def _capture_profile(host, data_root):
+    version = str(host.get("fileVersion") or "")
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version):
+        raise RuntimeError("无法确认当前 AE 的完整版本")
+    try:
+        return adapter.get_profile(version, data_root=data_root)
+    except RuntimeError:
+        return SimpleNamespace(version=version)
 
 
 def current_composition_terms(data_root, capture_path, *, cancelled=None, only_host=None, only_effects=None):
@@ -221,15 +292,11 @@ def current_composition_terms(data_root, capture_path, *, cancelled=None, only_h
         raise RuntimeError("请保持一个 AE 编辑窗口，并打开要补译的合成")
     host = hosts[0]
     expected_host = host_key(host)
-    version = str(host.get("fileVersion") or "")
-    if expected_host is None or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version):
-        raise RuntimeError("无法确认当前 AE 的进程身份或完整版本")
+    if expected_host is None:
+        raise RuntimeError("无法确认当前 AE 的进程身份")
     with proc.Process(host["pid"], write=False) as process:
         _check_process(process, expected_host)
-        try:
-            profile = adapter.get_profile(version, data_root=data_root)
-        except RuntimeError:
-            profile = SimpleNamespace(version=version)
+        profile = _capture_profile(host, data_root)
         if only_host is not None and (only_host != expected_host or not foreground_editor(host["pid"])):
             raise RuntimeError("AE 当前不在前台，未读取新增效果")
         result = paramnative.run_native(process, [], action="catalog", timeout=20,
@@ -252,102 +319,137 @@ def current_composition_terms(data_root, capture_path, *, cancelled=None, only_h
     return expected_host, terms, evidence
 
 
-@dataclass(frozen=True)
-class EffectSnapshot:
-    signature: tuple
-    scan_at: float
-    names: dict
-    parades: set
-    roots: dict
-    added: set
-    unreadable: frozenset = frozenset()
+class CompositionWatch:
+    """Read confirmed additions reported by a scheduled task in the active AE editor."""
 
+    def __init__(self, data_root, editor, effects):
+        self._root = Path(data_root)
+        self._editor = editor
+        self._host = host_key(editor)
+        if self._host is None:
+            raise RuntimeError("无法确认当前 AE 的进程身份")
+        self._effects = frozenset(effects)
+        self._token = uuid.uuid4().hex
+        folder = self._root / "auto-watch"
+        self._lease = folder / (self._token + ".lease")
+        self._output = folder / (self._token + ".json")
+        self._closed = threading.Event()
+        self._lock = threading.Lock()
+        self._started = False
+        self._renew_at = 0.0
+        self._sequence = 0
+        self._last_report = 0.0
+        self._stalled_since = None
 
-def new_effect_terms(host, data_root, capture_path, previous, *, cancelled=None):
-    """Measure applied roots using the validated read-only parameter catalog."""
-    expected_host = host_key(host)
-    if expected_host is None:
-        raise RuntimeError("无法确认当前 AE 的进程身份")
-    with proc.Process(host["pid"], write=False) as process:
-        _check_process(process, expected_host)
-        options = {"known_names": previous.names if previous else {}}
-        try:
-            catalog = paramcatalog.ParameterCatalog(process, data_root, **options)
-        except RuntimeError as exc:
-            if "缺少 TDB 布局" not in str(exc):
-                raise
-            from .livenames import Registry
-            from .paramdiscovery import profile_with_pool
-
-            registry = Registry(process, data_root)
-            profile = profile_with_pool(process, registry.profile, deadline=time.monotonic() + 2.0)
-            catalog = paramcatalog.ParameterCatalog(process, data_root, profile=profile, **options)
-        profile = catalog.profile
-        signature = (expected_host, catalog.flt, catalog.tdb, profile.flt_sha, profile.tdb_sha,
-                     profile.root_vtable, profile.group_vector, profile.named_map, profile.match_pool,
-                     profile.named_tree, profile.named_vector, profile.display_cache, profile.encoding)
-        if previous and previous.signature != signature:
-            previous = None
+    def renew(self):
         now = time.monotonic()
-        if previous is None or now >= previous.scan_at + 12:
-            catalog.names = catalog.match_pool()
-            parades = catalog.scan_parades(cancelled=cancelled)
-            scan_at = now
-        else:
-            parades = previous.parades
-            scan_at = previous.scan_at
-
-        roots = {}
-        for address in catalog.roots(parades=parades):
-            if cancelled and cancelled():
-                raise RuntimeError("读取已取消")
+        with self._lock:
+            if self._closed.is_set() or now < self._renew_at:
+                return
+            self._renew_at = now + 2.0
             try:
-                guid = process.read(address + 8, 16)
-                if guid not in catalog.names:
-                    catalog.names = catalog.match_pool()
-                effect = catalog.names.get(guid)
-                if effect:
-                    roots[address] = (effect, process.u64(address + 32))
-            except (OSError, RuntimeError):
-                continue
+                os.utime(self._lease, None)
+            except OSError:
+                # The observer stops if a lease cannot be updated. A later
+                # probe reports the timeout, including during AE shutdown.
+                pass
 
-        # A newly discovered parade can already hold effects from another
-        # project. Require a surviving effect on that layer before charging
-        # for a newly observed root. Keep tracked roots for late menu evidence.
-        added = set()
-        if previous is not None:
-            known_layers = {identity[1] for address, identity in roots.items()
-                            if previous.roots.get(address) == identity}
-            added = {address for address, identity in roots.items()
-                     if (previous.roots.get(address) == identity and address in previous.added)
-                     or (previous.roots.get(address) != identity and identity[1] in known_layers)}
-        params = []
-        for address in sorted(added):
-            if cancelled and cancelled():
-                raise RuntimeError("读取已取消")
+    def close(self):
+        with self._lock:
+            self._closed.set()
+            paramnative.safe_unlink(self._lease)
+            paramnative.safe_unlink(self._output)
+
+    def _start(self, cancelled):
+        pid = self._host[0]
+        if not paramnative.host_has_foreground(pid):
+            return False
+        hwnd = proc.main_window(pid)
+        with proc.Process(pid, write=False) as process:
+            _check_process(process, self._host)
+            profile = _capture_profile(self._editor, self._root)
+            with self._lock:
+                if cancelled():
+                    return False
+                self._lease.parent.mkdir(parents=True, exist_ok=True)
+                self._lease.touch()
+            result = paramnative.run_native(
+                process, [], action="watchEffects", timeout=12, profile=profile,
+                data_root=self._root, editor_hwnd=hwnd, cancelled=cancelled,
+                watch={"token": self._token, "lease": self._lease.as_posix(),
+                       "output": self._output.as_posix(), "effects": sorted(self._effects)})
+        if result.get("error"):
+            raise RuntimeError(str(result["error"]))
+        self._started = True
+        self._last_report = time.monotonic()
+        return True
+
+    def sample(self, capture_path, *, cancelled=None):
+        def stopped():
+            return self._closed.is_set() or (cancelled is not None and cancelled())
+
+        empty = "connecting", [], MenuEvidence()
+        if stopped() or (not self._started and not self._start(stopped)) or stopped():
+            return empty
+        try:
+            report = json.loads(self._output.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            report = None  # AE may still be writing this sample.
+
+        now = time.monotonic()
+        if isinstance(report, dict) and report.get("token") == self._token:
+            state, sequence, rows = (report.get(key) for key in ("state", "sequence", "parameters"))
+            if (state in ("watching", "waiting", "reading") and type(sequence) is int and sequence > 0
+                    and sequence >= self._sequence and isinstance(rows, list)):
+                if sequence > self._sequence:
+                    self._sequence = sequence
+                    self._last_report = now
+                    self._stalled_since = None
+                if now - self._last_report < 12.0:
+                    if state != "watching":
+                        return state, [], MenuEvidence()
+                    params = [row for row in parameter_terms(rows) if row.effect in self._effects]
+                    menus = menu_snapshot(capture_path, self._host) if capture_path and params else {}
+                    terms, evidence = terms_with_options(params, menus)
+                    return state, terms, evidence
+        if now - self._last_report >= 12.0:
+            # AE pauses scheduled scripts during modal dialogs. Keep the
+            # baseline long enough for a scheduled tick after the dialog closes.
             try:
-                rows = catalog.rows(roots=[address])
-            except (OSError, RuntimeError):
-                continue
-            for row in rows:
-                en = (row.get("pfName") or row.get("name") or "").strip()
-                effect, parameter = row.get("effectMatchName"), row.get("matchName")
-                if effect == roots[address][0] and _valid_identity(effect, parameter) and en:
-                    params.append(Term("param", effect, parameter, en))
-        readable = {row.effect for row in params}
-        unreadable = frozenset((address, roots[address][0]) for address in added
-                               if roots[address][0] not in readable)
-        snapshot = EffectSnapshot(signature, scan_at, catalog.names, parades, roots, added, unreadable)
-    menus = menu_snapshot(capture_path, expected_host) if capture_path and params else {}
-    terms, evidence = terms_with_options(params, menus)
-    return snapshot, terms, evidence
+                proc.main_window(self._host[0])
+            except RuntimeError:
+                self._stalled_since = now
+                return "waiting", [], MenuEvidence()
+            if self._stalled_since is None:
+                self._stalled_since = now
+            if now - self._stalled_since < 2.0:
+                return "waiting", [], MenuEvidence()
+            raise RuntimeError("AE 暂未返回新增效果监测结果，稍后重新连接。")
+        return empty
+
+
+@dataclass
+class TermTranslationResult:
+    accepted: list[tuple[Term, str]] = field(default_factory=list)
+    pending: dict[Term, str] = field(default_factory=dict)
+    message: str = ""
+    blocking_status: int = 0
+    service_confirmed: bool = False
 
 
 def translate_terms(config, glossary, terms, cancelled, on_progress, on_translator):
     """Keep same-spelling terms separate while sharing the request budget."""
+    terms = list(terms)
     groups = []
     occurrences = defaultdict(int)
+    outcome = TermTranslationResult()
     for row in terms:
+        if cancelled.is_set():
+            break
+        zh = local_label(row)
+        if zh is not None:
+            outcome.accepted.append((row, zh))
+            continue
         index = occurrences[row.en]
         if index == len(groups):
             groups.append({})
@@ -355,11 +457,12 @@ def translate_terms(config, glossary, terms, cancelled, on_progress, on_translat
         occurrences[row.en] += 1
 
     total = len(terms)
-    finish = 0
+    finish = len(outcome.accepted)
+    if finish:
+        on_progress(finish, total)
     cost = 0.0
-    accepted = []
-    issue = ""
     cache = Cache()
+    service_confirmed = False
 
     def safe_detail(detail):
         text = detail.splitlines()[0] if detail else "翻译中断"
@@ -371,7 +474,7 @@ def translate_terms(config, glossary, terms, cancelled, on_progress, on_translat
         if cancelled.is_set():
             break
         if cost >= config.budget_usd:
-            issue = "达到翻译预算上限"
+            outcome.message = "达到翻译预算上限"
             break
         translator = Translator(replace(config, budget_usd=config.budget_usd - cost),
                                 cache=cache, glossary=glossary)
@@ -381,21 +484,50 @@ def translate_terms(config, glossary, terms, cancelled, on_progress, on_translat
             break
         contexts = {en: {"kind": row.kind, "effect": row.effect, "parameter": row.parameter}
                     for en, row in group.items()}
+        stop = False
         try:
             result = translator.translate(group, contexts=contexts,
                                           on_progress=lambda p: on_progress(finish + p.done, total))
-        except BudgetExceeded:
-            issue = "达到翻译预算上限"
-            break
+        except (BudgetExceeded, Cancelled) as exc:
+            result = exc.result
+            outcome.message = "达到翻译预算上限" if isinstance(exc, BudgetExceeded) else "补译已取消"
+            stop = True
         except Exception as exc:
-            issue = safe_detail(str(exc))
+            outcome.message = safe_detail(str(exc))
             break
-        finish += len(group)
-        cost += result.progress.cost_usd
-        issue = issue or (safe_detail(result.errors[0]) if result.errors else "")
-        for entry in result.accepted_entries:
-            row = group.get(entry.en)
-            zh = (entry.used_zh or entry.zh).strip()
-            if row and _CJK.search(zh) and len(zh) <= 120 and not any(ch in zh for ch in "|\x1f\x00\n\r"):
-                accepted.append((row, zh))
-    return accepted, issue
+        if result is not None:
+            finish += result.progress.done
+            cost += result.progress.cost_usd
+            service_confirmed = service_confirmed or result.service_confirmed
+            issue = safe_detail(result.errors[0]) if result.errors else ""
+            if result.blocking_status:
+                outcome.blocking_status = result.blocking_status
+                outcome.message = (safe_detail(result.progress.message) if result.progress.message
+                                   else issue or "翻译服务暂时无法接收请求")
+                stop = True
+            elif not outcome.message:
+                outcome.message = issue
+            for en, reason in result.pending.items():
+                if en in group:
+                    outcome.pending[group[en]] = safe_detail(reason)
+            for report in result.reports:
+                for entry in report.entries:
+                    row = group.get(entry.en)
+                    if row is None:
+                        continue
+                    zh = (entry.used_zh or entry.zh).strip()
+                    if (entry.accepted and _CJK.search(zh) and len(zh) <= 120
+                            and not any(ch in zh for ch in "|\x1f\x00\n\r")):
+                        outcome.accepted.append((row, zh))
+                    elif entry.reason:
+                        outcome.pending.setdefault(row, safe_detail(entry.reason))
+        if stop:
+            break
+    saved = {row for row, _ in outcome.accepted}
+    for row in terms:
+        if row in saved:
+            outcome.pending.pop(row, None)
+        else:
+            outcome.pending.setdefault(row, outcome.message or "未取得可保存的译文")
+    outcome.service_confirmed = service_confirmed and not outcome.message and not cancelled.is_set()
+    return outcome

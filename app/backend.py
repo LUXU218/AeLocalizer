@@ -13,6 +13,7 @@ import re
 import sys
 import threading
 import time
+from collections import Counter
 from dataclasses import replace
 from typing import Dict, List, Optional
 
@@ -29,7 +30,7 @@ from app.namemodel import NameListModel
 
 from core.ai.client import ChatClient
 from core.ai.gates import check_blacklist
-from core.ai.pipeline import Cache, Translator
+from core.ai.pipeline import BudgetExceeded, Cache, Cancelled, TranslateResult, Translator
 from core.ai.prompt import TermContext
 from core.ai.providers import AIConfig, PRESETS, mask_key
 from core import engine, enginedict, guardruntime
@@ -119,6 +120,16 @@ _EFFECT_NAME_PREFIXES = (
 
 def _looks_like_effect_name(s: str) -> bool:
     return s.startswith(_EFFECT_NAME_PREFIXES)
+
+
+def _fits_live_effect_title(text: str) -> bool:
+    # GetName reads and writes a separately allocated UTF-16 title buffer.
+    if not isinstance(text, str) or not text or "\x00" in text:
+        return False
+    try:
+        return len(text.encode("utf-16-le")) <= 512 * 2
+    except UnicodeError:
+        return False
 
 
 # 守护原样写回 PreBlur 等同形占位时也会记为改名成功。
@@ -400,6 +411,10 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         self._aiCost = 0.0
         self._aiDraft: List[dict] = []
         self._aiDraftSummary = ""
+        self._aiDraftIssue = ""
+        self._aiDraftContexts: Dict[str, TermContext] = {}
+        self._aiDraftBase = {}
+        self._aiDraftScope = None
         #: 草稿是否已过期（勾选变了但没重新翻译）
         self._aiDraftStale = False
         self._translator: Optional[Translator] = None
@@ -647,15 +662,18 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
     @Slot(result=str)
     def batchClearNames(self):
         """把勾选的行恢复成词典原值（删掉用户/锁定层里的词条）。"""
+        from core.nameeditor import EffectNameLookup
+
         names = self._nameModel.selectedEn()
         if not names:
             self.toast.emit("warn", "请先勾选要处理的效果名")
             return "未勾选"
         n = 0
         try:
+            lookup = EffectNameLookup(self._live_mapping())
             for en in names:
                 try:
-                    if self._store.remove_user(en):
+                    if self._store.remove_user(lookup.source_key(en) or en):
                         n += 1
                 except Exception:
                     pass
@@ -665,11 +683,13 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             msg = "批量清空失败：%s" % str(exc)[:80]
             self.toast.emit("error", msg)
             return msg
-        # 内存行同步
+        lookup = EffectNameLookup(self._live_mapping())
         for r in self._nameRows:
             if r.en in names:
-                r.zh = ""
-                r.locked = False
+                r.zh = lookup.get(r.en) or ""
+                resolution = self._store.lookup(lookup.source_key(r.en) or r.en)
+                r.locked = bool(resolution and resolution.locked)
+                self._nameModel.updateByEn(r.en, r.zh)
         self._nameModel.clearSelection()
         self.nameSelectionChanged.emit()
         self._bump_dict()
@@ -679,22 +699,13 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
 
     @Slot()
     def retranslateSelected(self):
-        """把勾选的效果名交给 AI 重译 —— 结果进「翻译」页的草稿区待确认。"""
-        if self._busy:
-            # ★ 并发防护（2026-10-28）：测试套件共用 backend 且不等待
-            #   Worker,所以只给有真实花费的 AI 入口加闸;测试不调这三个槽
-            self.toast.emit("warn", "有任务正在进行，请等它完成")
+        """把勾选的效果名交给 AI 重译，结果进入翻译草稿。"""
+        if not self._has_current_translation_inventory():
             return
         names = self._nameModel.selectedEn()
         if not names:
             self.toast.emit("warn", "请先勾选要重译的效果名")
             return
-        cfg = self._ai_config()
-        problems = cfg.validate()
-        if problems:
-            self.toast.emit("warn", "配置不完整：" + problems[0])
-            return
-
         contexts: Dict[str, TermContext] = {en: {"kind": "effect"} for en in names}
         for row in self._nameRows:
             if row.en in contexts:
@@ -702,64 +713,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
                 context["plugin"] = row.suite
                 if row.slot:
                     context["gbk_bytes"] = row.slot
-        glossary = self._terms_for_ai()
-        for en in names:
-            glossary.pop(en, None)
-        tr = Translator(cfg, cache=self._aiCache, glossary=glossary)
-        self._translator = tr
-        self._aiProgress = 0
-        self._aiCost = 0.0
-        self._aiProgressText = "准备重译 %d 条…" % len(names)
-        self.aiProgressChanged.emit()
-        n_total = len(names)
-
-        def work():
-            def on_prog(p):
-                self._aiProgress = p.percent
-                self._aiCost = p.cost_usd
-                self._aiProgressText = "%d/%d · %s" % (p.done, p.total, p.message[:40])
-                self.aiProgressChanged.emit()
-
-            return tr.translate(names, contexts=contexts, on_progress=on_prog)
-
-        def done(res):
-            if res is None:
-                self.toast.emit("warn", "没有需要重译的条目")
-                return
-            draft = [{
-                "en": e.en,
-                "zh": e.used_zh or e.zh,
-                "status": e.status,
-                "reason": e.reason or "",
-            } for e in res.accepted_entries]
-            rejected = []
-            for rep in res.reports:
-                for e in rep.entries:
-                    if not e.accepted:
-                        rejected.append({
-                            "en": e.en, "zh": "", "status": e.status,
-                            "reason": e.reason or "",
-                        })
-            seen = {}
-            for d in draft + rejected:
-                if d["en"] not in seen or (not seen[d["en"]]["zh"] and d["zh"]):
-                    seen[d["en"]] = d
-            self._aiDraft = list(seen.values())
-            self._aiDraftStale = False
-            self._aiDraftSummary = (
-                "（重译所选）通过 %d · 拒绝 %d · 缓存命中 %d · 花费 $%.4f"
-                % (len(draft), len(rejected), res.cache_hits, res.progress.cost_usd))
-            self._aiProgress = 100
-            self._aiProgressText = "重译完成"
-            self.aiDraftChanged.emit()
-            self.aiProgressChanged.emit()
-            if res.errors:
-                self.toast.emit("error", "重译部分失败：" + res.errors[0][:140])
-            self.toast.emit("info", "已生成 %d 条草稿 —— 去「翻译」页草稿区确认"
-                            % len(self._aiDraft))
-            self.nameSelectionChanged.emit()
-
-        self._run(work, done, _busy_text="正在重译 %d 条…" % n_total)
+        self._start_ai_draft(lambda: (contexts, {}), glossary_exclude=names)
 
     @Slot(str, str, result=str)
     def saveName(self, en: str, zh: str):
@@ -773,16 +727,19 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         zh = (zh or "").strip()
         if not en:
             return "缺少英文原名"
+        from core.nameeditor import EffectNameLookup
+
         try:
+            original = EffectNameLookup(self._live_mapping()).source_key(en) or en
+            prior = self._store.lookup(original)
             if zh:
-                self._store.upsert_user(en, zh, locked=True)
+                target = original if prior and prior.layer in ("user", "user_locked") else en
+                self._store.upsert_user(target, zh, locked=True)
             else:
-                # 空 = 撤销这条用户词条，回到词典包原值
-                self._store.remove_user(en)
+                self._store.remove_user(original)
             self._store.save(os.path.join(DATA_ROOT, "store.json"))
             self._hot_reload_notify()
-            # 刷新模型里所有同 en 的行
-            self._nameModel.updateByEn(en, zh)
+            self._nameModel.updateByEn(en, EffectNameLookup(self._live_mapping()).get(en) or "")
             self._bump_dict()
             return "已保存：%s → %s" % (en, zh or "（恢复词典原值）")
         except Exception as exc:
@@ -862,12 +819,19 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             if getattr(self, "_dictRowsRev", None) != rev:
                 world = self._pipl_world()
                 names = self._effect_name_keys()
-                rows = (
+                rows = [
                     {"en": k, "zh": r.zh, "layer": r.layer,
                      "gauge": describe(k, r.zh, world)}
                     for k, r in self._store.resolve().items()
                     if not self._is_effect_name(k, names)
-                )
+                ]
+                for key, (zh, locked) in self._store.auto_scope_entries().items():
+                    effect, parameter, en = key.split("\x1f")[-3:]
+                    rows.append({
+                        "en": en, "zh": zh, "layer": "auto_locked" if locked else "auto",
+                        "scopeKey": key, "scopeLabel": f"{effect} / {parameter}",
+                        "gauge": "按效果和参数应用",
+                    })
                 self._dictTotal = self._dictModel.setRows(rows)
                 self._dictRowsRev = rev
             return "共 %d 条参数/下拉译名（效果名在「效果名」子页改）" % int(
@@ -883,8 +847,28 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
 
     @Slot(str)
     def filterDict(self, keyword: str):
-        """词典搜索框过滤（英文或中文都匹配）。"""
+        """按原文、译文或专属译名的效果与参数过滤。"""
         self._dictModel.setFilter(keyword or "")
+
+    @Slot(str, str, result=str)
+    def saveScopedDictEntry(self, key: str, zh: str):
+        """按效果、参数和原文定位并锁定专属译名。"""
+        if getattr(self, "_dictionaryClearing", False):
+            return "正在清空词典，请稍后保存"
+        zh = zh.strip()
+        if not zh:
+            return "请填写中文译名"
+        revision = self._store.revision
+        try:
+            if not self._store.edit_auto_scope(os.path.join(DATA_ROOT, "store.json"), key, zh):
+                return "无法保存该词条，请核对译名后重试"
+            if (getattr(self, "_dictRowsRev", None) == revision
+                    and self._dictModel.updateScopedEntry(key, zh, "auto_locked")):
+                self._dictRowsRev = self._store.revision
+            self._auto_publish()
+            return "已保存并锁定译名"
+        except (OSError, ValueError) as exc:
+            return "保存失败：%s" % str(exc)[:80]
 
     @Slot(str, str, result=str)
     def saveDictEntry(self, en: str, zh: str):
@@ -1351,6 +1335,8 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
     def setVersion(self, ver: str):
         for v, r in self._installs:
             if v == ver:
+                if self._version != v:
+                    self._invalidateAiDraft()
                 self._version, self._root = v, r
                 # ★★ 2026-10-22：把选择存盘，否则下次启动又回默认版本。
                 try:
@@ -1812,10 +1798,11 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         if not self._inv:
             self.toast.emit("warn", "请先扫描插件")
             return
-        for g in self._inv.groups:
-            g.selected = not g.builtin_adobe
+        third_party = [group for group in self._inv.groups if not group.builtin_adobe]
+        for group in third_party:
+            group.selected = True
         self._plugin_selection_changed()
-        self.toast.emit("info", "已选 %d 组第三方插件" % len(self._inv.selected()))
+        self.toast.emit("info", "已选 %d 组第三方插件" % len(third_party))
 
     @Slot()
     def selectNone(self):
@@ -1861,12 +1848,21 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
 
     @Slot(str)
     def loadEffects(self, path: str):
+        if getattr(self, "_dictionaryClearing", False):
+            return
         table = load_effect_names(path)
         if not table:
             self.toast.emit("warn", "效果名表为空或不存在：%s" % path)
             return
-        added = merge_into_store(self._store, table)
+        try:
+            added = merge_into_store(self._store, table, path=os.path.join(DATA_ROOT, "store.json"))
+        except (OSError, ValueError):
+            self.toast.emit("error", "保存效果名表失败")
+            return
         self._effectsPath = path
+        if added:
+            self.refreshNames()
+            self._hot_reload_notify()
         self.stateChanged.emit()
         self._bump_dict()
         self.toast.emit("info", "已载入效果名 %d 条（新增 %d）" % (len(table), added))
@@ -3607,11 +3603,20 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
 
     @Property("QVariantList", notify=aiDraftChanged)
     def aiDraft(self):
-        return self._aiDraft[:300]
+        return self._aiDraft
 
     @Property(int, notify=aiDraftChanged)
     def aiDraftCount(self):
         return len(self._aiDraft)
+
+    @Property(int, notify=aiDraftChanged)
+    def aiDraftAcceptableCount(self):
+        return sum(bool(row.get("zh")) and row.get("status") != "conflict" for row in self._aiDraft)
+
+    @Property(bool, notify=aiDraftChanged)
+    def aiDraftCanRetry(self):
+        return not self._aiDraftStale and any(
+            not row.get("zh") and row["en"] in self._aiDraftContexts for row in self._aiDraft)
 
     def _terms_for_ai(self) -> Dict[str, Dict[str, object]]:
         """从当前词典选出短术语供 AI 参考，排除已知错译。"""
@@ -3646,6 +3651,117 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             budget_usd=self._aiBudget,
         )
 
+    def _ai_scope(self):
+        groups = self._inv.selected() if self._inv else ()
+        return self._version, self._root, tuple(group.group_id for group in groups)
+
+    def _has_current_translation_inventory(self):
+        if self._inv and (not self._inv.ae_version or self._inv.ae_version == self._version):
+            return True
+        self.toast.emit("warn", "请先扫描当前 AE 版本的插件")
+        return False
+
+    @staticmethod
+    def _draft_resolutions(resolved, contexts):
+        from core.nameeditor import EffectNameLookup
+
+        names = EffectNameLookup({en: row.zh for en, row in resolved.items() if row.zh})
+        return {en: resolved.get(names.source_key(en) if context.get("kind") == "effect" else en)
+                for en, context in contexts.items()}
+
+    def _start_ai_draft(self, collect, *, retry=False, glossary_exclude=()):
+        if self._busy or self.autoTranslationRunning:
+            self.toast.emit("warn", "有翻译任务正在进行，请稍候")
+            return
+        cfg = self._ai_config()
+        scope = self._ai_scope()
+        base = self._store.resolve()
+        glossary = self._terms_for_ai()
+        for en in glossary_exclude:
+            glossary.pop(en, None)
+        old = {row["en"]: row for row in self._aiDraft} if retry else {}
+        tr = Translator(cfg, cache=self._aiCache, glossary=glossary)
+        self._translator = tr
+        self._aiProgress = 0
+        self._aiCost = 0.0
+        self._aiProgressText = "正在统计待译条目…"
+        self.aiProgressChanged.emit()
+
+        def progress(p):
+            self._aiProgress = p.percent
+            self._aiCost = p.cost_usd
+            self._aiProgressText = "%d/%d · %s" % (p.done, p.total, p.message)
+            self.aiProgressChanged.emit()
+
+        def work():
+            contexts, local = collect()
+            pending = [en for en in contexts if en not in local]
+            result = TranslateResult()
+            if pending:
+                problems = cfg.validate()
+                if problems:
+                    detail = "请先配置翻译服务 · " + problems[0]
+                    result.errors.append(detail)
+                    result.pending.update(dict.fromkeys(pending, detail))
+                else:
+                    try:
+                        result = tr.translate(pending, contexts=contexts, on_progress=progress)
+                    except (BudgetExceeded, Cancelled) as exc:
+                        result = exc.result
+            return contexts, local, result
+
+        def done(outcome):
+            contexts, local, result = outcome
+            self._translator = None
+            if result.blocking_status or result.service_confirmed:
+                self._auto_service_outcome(cfg, result.blocking_status, result.progress.message, explicit=True)
+            rows = dict(old)
+            received = {}
+            for report in result.reports:
+                for entry in report.entries:
+                    received[entry.en] = {
+                        "en": entry.en, "zh": (entry.used_zh or entry.zh) if entry.accepted else "",
+                        "status": entry.status, "reason": entry.reason or "",
+                    }
+            for en, zh in local.items():
+                received[en] = {"en": en, "zh": zh, "status": "local", "reason": "来自本地效果名表"}
+            for en in contexts:
+                rows[en] = received.get(en) or {
+                    "en": en, "zh": "", "status": "pending",
+                    "reason": result.pending.get(en, "服务未返回此词条"),
+                }
+            self._aiDraft = sorted(rows.values(), key=lambda row: not bool(row["zh"]))
+            if not retry:
+                self._aiDraftContexts = contexts
+                self._aiDraftBase = self._draft_resolutions(base, contexts)
+            self._aiDraftScope = scope
+            self._aiDraftStale = scope != self._ai_scope()
+            self._aiDraftIssue = (result.progress.message if result.blocking_status else
+                                  result.errors[0] if result.errors else "")
+            ready = self.aiDraftAcceptableCount
+            unfinished = self.aiDraftCount - ready
+            self._aiDraftSummary = ("可接受 %d · 待处理 %d · 花费 $%.4f" %
+                                    (ready, unfinished, result.progress.cost_usd))
+            if self._aiDraftIssue:
+                self._aiDraftSummary += " · " + self._aiDraftIssue
+            self._aiProgress = result.progress.percent if unfinished else 100
+            self._aiProgressText = "还有待处理词条" if unfinished else "完成"
+            if not self._aiDraft:
+                self._aiDraftSummary = "勾选的插件没有待译条目"
+                self._aiProgressText = self._aiDraftSummary
+            self.aiDraftChanged.emit()
+            self.aiProgressChanged.emit()
+            self.toast.emit("warn" if self._aiDraftIssue else "info",
+                            self._aiDraftIssue or self._aiDraftSummary)
+
+        def fail(_msg):
+            self._translator = None
+            self._aiProgressText = "翻译任务未完成"
+            self.aiProgressChanged.emit()
+            self.toast.emit("error", self._aiProgressText)
+
+        self._run(work, done, _busy_text="正在翻译…", _on_fail=fail, _toast_fail=False)
+
     @Slot()
     def testAiConnection(self):
         if self._busy:
@@ -3671,204 +3787,73 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
 
     @Slot()
     def startTranslate(self):
-        if self._busy:
-            # ★ 并发防护:翻译要花钱,跑着的时候再点会排队烧两份预算
-            self.toast.emit("warn", "有任务正在进行，请等它完成")
+        if not self._has_current_translation_inventory():
             return
-        if not self._inv:
-            self.toast.emit("warn", "请先扫描插件")
-            return
-        cfg = self._ai_config()
-        problems = cfg.validate()
-        if problems:
-            self.toast.emit("warn", "配置不完整：" + problems[0])
-            return
-
-        # ★ 开始新翻译前清掉旧草稿，避免用户以为「勾选没生效」
-        self._aiDraft = []
-        self._aiDraftStale = False
-        self._aiDraftSummary = ""
-        self.aiDraftChanged.emit()
-
-        # ★★ 收集 + 过滤必须放【后台线程】（2026-10-22 卡死事故）
-        #   实测：60 组全选 = 1037 个文件 / 848MB，
-        #   参数名归属过滤在主线程里要跑 15 秒以上 -> 界面「Python 未响应」。
-        #   现在主线程只做配置校验和清草稿，重的活全进 work()。
-        resolved = self._store.resolve()
         inv = self._inv
-        sel_groups = list(inv.selected())
+        groups = tuple(inv.selected())
+        resolved = self._store.resolve()
 
-        def collect_names():
-            """后台：收集待译名（效果名 + 属于勾选插件的参数名）。"""
-            from core.nameeditor import suite_of
+        def collect():
+            from core import nameeditor, paramfilter
+            from core.ai.gates import run_gates
+            from core.diag import is_placeholder
 
-            contexts: Dict[str, TermContext] = {}
+            contexts = {}
+            local = []
+            data_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
+            continuum = nameeditor.EffectNameLookup(load_effect_names(os.path.join(data_dir, "bcc_zh.json")))
+            for row in nameeditor.collect_rows(inv, self._store, groups=groups, verified_only=True):
+                if row.locked or _CJK_RE.search(row.en) or (row.zh and row.zh.casefold() != row.en.casefold()):
+                    continue
+                context = {"kind": "effect", "plugin": row.suite}
+                if row.slot:
+                    context["gbk_bytes"] = row.slot
+                contexts[row.en] = context
+                if row.suite == "Continuum":
+                    zh = continuum.get(row.en)
+                    if zh:
+                        local.append({"en": row.en, "zh": zh})
 
-            def _already_zh(s: str) -> bool:
-                return any("\u4e00" <= ch <= "\u9fff" for ch in s)
+            # The runtime's observation stream can also contain effect titles.
+            effect_names = {f.display_name.strip() for g in inv.groups for f in g.files if f.display_name}
+            candidates = [en for en in engine.seen_param_names()
+                          if en not in effect_names and not is_placeholder(en) and
+                          (en not in resolved or resolved[en].zh == en)]
+            if candidates:
+                hit, _, _ = paramfilter.filter_for_groups(groups, candidates)
+                for en in sorted(hit):
+                    contexts.setdefault(en, {"kind": "enum" if "|" in en else "param"})
+            approved = run_gates(local, world=None, contexts=contexts).accepted
+            return contexts, {entry.en: entry.used_zh or entry.zh for entry in approved}
 
-            for g in sel_groups:
-                suite = suite_of(g)
-                for f in g.files:
-                    dn = f.display_name.strip()
-                    if not f.name_editable or not dn:
-                        continue
-                    if dn in resolved or _already_zh(dn):
-                        continue
-                    context = contexts.setdefault(dn, {"kind": "effect", "plugin": suite})
-                    slot = next((s.length for s in (f.strings or ()) if s.key == "name"), 0)
-                    if slot:
-                        context["gbk_bytes"] = min(slot, context.get("gbk_bytes", slot))
-            n_effect = len(contexts)
+        self._start_ai_draft(collect)
 
-            n_param = 0
-            n_other = 0
-            try:
-                from core import engine as _eng
-                from core import paramfilter
-
-                cand = [p for p in _eng.seen_param_names() if p not in resolved]
-                if cand:
-                    hit, miss, _trunc = paramfilter.filter_for_groups(
-                        sel_groups, cand)
-                    for pname in sorted(hit):
-                        contexts.setdefault(pname, {"kind": "enum" if "|" in pname else "param"})
-                    n_param = len(hit)
-                    n_other = len(miss)
-            except Exception:
-                pass
-
-            return contexts, n_effect, n_param, n_other
-
-        # 向 Translator 传入词典术语。缺少词表时，模型曾将表示甩镜或扫掠的
-        # Swish 译成拟声词。_pick_glossary 通过整名和词级匹配只选本批相关术语。
-        tr = Translator(cfg, cache=self._aiCache, glossary=self._terms_for_ai())
-        self._translator = tr
-        self._aiProgress = 0
-        self._aiCost = 0.0
-        self._aiProgressText = "正在统计待译条目…"
-        self.aiProgressChanged.emit()
-
-        def work():
-            contexts, n_effect, n_param, n_other = collect_names()
-            if not contexts:
-                return None
-            if n_param or n_other:
-                txt = "待译：效果名 %d 条 + 参数名 %d 条（属于勾选的插件）" % (
-                    n_effect, n_param)
-                if n_other:
-                    txt += "；另有 %d 条属于未勾选的插件，已跳过" % n_other
-                self.toast.emit("info", txt)
-            self._aiProgressText = "准备翻译 %d 条…" % len(contexts)
-            self.aiProgressChanged.emit()
-
-            def on_prog(p):
-                self._aiProgress = p.percent
-                self._aiCost = p.cost_usd
-                self._aiProgressText = "%d/%d · %s" % (p.done, p.total, p.message[:40])
-                self.aiProgressChanged.emit()
-
-            return tr.translate(contexts.keys(), contexts=contexts, on_progress=on_prog)
-
-        def done(res):
-            if res is None:
-                # collect_names() 返回空 -> 没有需要翻的
-                self._aiProgress = 0
-                self._aiProgressText = "没有需要翻译的条目"
-                self.aiProgressChanged.emit()
-                self.toast.emit("info", "勾选的插件都已命中词典，无需翻译")
-                return
-            # 只收 accepted_entries 会遗漏被校验拒绝的条目。
-            # 草稿保留通过、拒绝和未译的条目，供查看原因和手动补译。
-            draft = []
-            for e in res.accepted_entries:
-                draft.append({
-                    "en": e.en,
-                    "zh": e.used_zh or e.zh,
-                    "status": e.status,
-                    "reason": e.reason or "",
-                })
-            for rep in res.reports:
-                for e in rep.entries:
-                    if e.accepted:
-                        continue
-                    draft.append({
-                        "en": e.en,
-                        "zh": "",
-                        "status": e.status,
-                        "reason": e.reason or ("未翻译" if e.status == "untranslated" else ""),
-                    })
-            # 同一英文只留一条（优先保留有译文的）
-            seen = {}
-            for d in draft:
-                k = d["en"]
-                if k not in seen or (not seen[k]["zh"] and d["zh"]):
-                    seen[k] = d
-            draft = list(seen.values())
-            self._aiDraft = draft
-            acc = res.progress.accepted
-            rej = res.progress.rejected
-            self._aiDraftSummary = (
-                "通过 %d · 拒绝 %d · 缓存命中 %d · 花费 $%.4f"
-                % (acc, rej, res.cache_hits, res.progress.cost_usd)
-            )
-
-            # 请求全部失败时，草稿为空且统计为零。展示 res.errors，
-            # 让全量请求失败能和无需翻译的结果区分。
-            if res.errors:
-                n_err = len(res.errors)
-                self._aiDraftSummary += " · ⚠ %d 批失败" % n_err
-                self._aiProgressText = "部分批次失败（%d 条已出稿）" % len(draft)
-                self.aiDraftChanged.emit()
-                self.aiProgressChanged.emit()
-                self.toast.emit("info", self._aiDraftSummary)
-                # 把真实原因直接抛给用户（认证/余额/网络都能一眼看出）
-                self.toast.emit("error", "翻译未完成：" + res.errors[0][:160])
-                return
-
-            if not draft:
-                self._aiProgress = 100
-                self._aiProgressText = "没有产出"
-                self.aiDraftChanged.emit()
-                self.aiProgressChanged.emit()
-                self.toast.emit("warn",
-                                "API 没有返回可用译文（未产生任何草稿），"
-                                "请检查 API Key / 余额 / 模型名")
-                return
-
-            self._aiProgress = 100
-            self._aiProgressText = "完成"
+    @Slot()
+    def retryDraft(self):
+        if self._busy or self.autoTranslationRunning:
+            self.toast.emit("warn", "有翻译任务正在进行，请稍候")
+            return
+        if not self.aiDraftCanRetry or self._aiDraftScope != self._ai_scope():
+            self.toast.emit("warn", "请按当前插件勾选重新生成草稿")
+            return
+        contexts = {row["en"]: self._aiDraftContexts[row["en"]] for row in self._aiDraft
+                    if not row.get("zh") and row["en"] in self._aiDraftContexts}
+        current = self._draft_resolutions(self._store.resolve(), contexts)
+        finished = {en for en, resolution in current.items()
+                    if resolution and resolution != self._aiDraftBase.get(en)
+                    and (resolution.locked or resolution.zh.casefold() != en.casefold())}
+        if finished:
+            self._aiDraft = [row for row in self._aiDraft if row["en"] not in finished]
+            for en in finished:
+                contexts.pop(en)
+                self._aiDraftContexts.pop(en, None)
+                self._aiDraftBase.pop(en, None)
+            self._aiDraftSummary = "已有译文 %d 条 · 待处理 %d 条" % (
+                len(finished), self.aiDraftCount - self.aiDraftAcceptableCount)
             self.aiDraftChanged.emit()
-            self.aiProgressChanged.emit()
-            self.toast.emit("info", self._aiDraftSummary)
-
-        def fail(msg):
-            self._aiProgress = 0
-            self._aiProgressText = "失败"
-            self.aiProgressChanged.emit()
-            self.toast.emit("error", msg.splitlines()[0][:200])
-
-        self._busy = True
-        self._busyText = "正在翻译…"
-        self.stateChanged.emit()
-        w = Worker(work)
-        self._workers.append(w)
-
-        def wrap(res):
-            self._busy = False
-            self._busyText = ""
-            self.stateChanged.emit()
-            done(res)
-
-        def wrap_fail(msg):
-            self._busy = False
-            self._busyText = ""
-            self.stateChanged.emit()
-            fail(msg)
-
-        w.done.connect(wrap)
-        w.failed.connect(wrap_fail)
-        w.start()
+        if not contexts:
+            return
+        self._start_ai_draft(lambda: (contexts, {}), retry=True, glossary_exclude=contexts)
 
     @Slot()
     def cancelTranslate(self):
@@ -3880,30 +3865,63 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
 
     @Slot()
     def acceptDraft(self):
-        if not self._aiDraft:
-            self.toast.emit("warn", "没有待接受的草稿")
+        if self._busy or getattr(self, "_dictionaryClearing", False):
             return
-        n = 0
-        for d in self._aiDraft:
-            if d.get("zh"):
-                self._store.upsert_user(d["en"], d["zh"])
-                n += 1
-        self._store.save(os.path.join(DATA_ROOT, "store.json"))
-        self._hot_reload_notify()
-        self._bump_dict()
-        self._aiDraft = []
-        self._aiDraftSummary = "已接受 %d 条到我的词典" % n
+        entries = {}
+        remaining = []
+        current = self._draft_resolutions(self._store.resolve(), self._aiDraftContexts)
+        for row in self._aiDraft:
+            en = row["en"]
+            if not row.get("zh") or row.get("status") == "conflict":
+                remaining.append(row)
+            elif en in self._aiDraftBase and current.get(en) != self._aiDraftBase[en]:
+                remaining.append(dict(row, status="conflict", reason="生成草稿后该词条已有改动"))
+            else:
+                entries[en] = row["zh"]
+        if entries:
+            targets = {}
+            for en in entries:
+                resolution = current.get(en)
+                targets[en] = (resolution.key if resolution and resolution.layer in ("user", "user_locked")
+                               else en)
+            counts = Counter(targets.values())
+            saved = {(targets[en] if counts[targets[en]] == 1 else en): zh for en, zh in entries.items()}
+            try:
+                self._store.save_user_entries(os.path.join(DATA_ROOT, "store.json"), saved)
+            except (OSError, ValueError):
+                self.toast.emit("error", "保存词典失败，草稿已保留")
+                return
+        self._aiDraft = remaining
+        for en in entries:
+            self._aiDraftContexts.pop(en, None)
+            self._aiDraftBase.pop(en, None)
+        self._aiDraftSummary = "已接受 %d 条到我的词典" % len(entries)
+        if remaining:
+            self._aiDraftSummary += " · 待处理 %d 条" % len(remaining)
+            if self._aiDraftIssue:
+                self._aiDraftSummary += " · " + self._aiDraftIssue
+        else:
+            self._aiDraftIssue = ""
+        if entries:
+            self.refreshNames()
+            self._hot_reload_notify()
+            self._bump_dict()
         self.aiDraftChanged.emit()
         self.stateChanged.emit()
-        self.toast.emit("info", self._aiDraftSummary)
+        self.toast.emit("info" if entries else "warn", self._aiDraftSummary)
 
     @Slot()
     def discardDraft(self):
-        if not self._aiDraft:
+        if self._busy or not self._aiDraft:
             self.toast.emit("warn", "没有待丢弃的草稿")
             return
         n = len(self._aiDraft)
         self._aiDraft = []
+        self._aiDraftContexts = {}
+        self._aiDraftBase = {}
+        self._aiDraftIssue = ""
+        self._aiDraftScope = None
+        self._aiDraftStale = False
         self._aiDraftSummary = "已丢弃 %d 条草稿" % n
         self.aiDraftChanged.emit()
         self.toast.emit("info", self._aiDraftSummary)
@@ -3915,13 +3933,17 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         被拒/未译的条目就地改完,点「全部接受」时一起入典 ——
         之前 UI 文案说"手填后也能一起接受"但草稿行是只读的,名不副实。
         """
-        if row < 0 or row >= len(self._aiDraft):
+        if self._busy or row < 0 or row >= len(self._aiDraft):
             return
         zh = (zh or "").strip()
-        if self._aiDraft[row].get("zh") == zh:
+        entry = self._aiDraft[row]
+        if entry.get("zh") == zh:
             return
-        self._aiDraft[row]["zh"] = zh
-        # 顺手改写摘要里没有别的状态要动;只刷新草稿列表
+        if entry.get("status") == "conflict":
+            en = entry["en"]
+            self._aiDraftBase.update(self._draft_resolutions(
+                self._store.resolve(), {en: self._aiDraftContexts.get(en, {})}))
+        entry.update(zh=zh, status="ok" if zh else "pending", reason="")
         self.aiDraftChanged.emit()
 
     # ============================================================
@@ -4414,8 +4436,8 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
                 if was_ready:
                     self.engineSessionChanged.emit()
                 table = {key: value for key, value in (self._live_mapping() or {}).items()
-                         if key and value and value != key and "|" not in key
-                         and len(key) <= 47 and len(value) <= 47}
+                         if _fits_live_effect_title(key) and _fits_live_effect_title(value)
+                         and value != key and "|" not in key}
                 if not self._live_intent_ok(gen, True):
                     return
                 if hook is None:

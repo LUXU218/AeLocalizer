@@ -199,16 +199,26 @@
             }catch(readError){result.parameters=null;}
         }
     }
-    function collectParameter(effect,param,nested,budget){
-        if(!permitted())throw new Error('请求已取消');
-        if(budget&&(budget.remaining--<=0||new Date().getTime()>=budget.until))throw new Error('已达到参数读取上限');
-        if(param.name)result.parameters.push({id:'['+quoted(effect.matchName)+','+quoted(param.matchName)+']',name:String(param.name)});
-        if(nested&&param.propertyType!==PropertyType.PROPERTY){
-            for(var child=1;child<=param.numProperties;child++)collectParameter(effect,param.property(child),true,budget);
+    function checkReadBudget(budget) {
+        if (budget && (budget.remaining-- <= 0 || new Date().getTime() >= budget.until)) {
+            throw new Error('已达到参数读取上限');
         }
     }
-    function collectEffectParameters(effect,nested,budget){
-        for(var paramIndex=1;paramIndex<=effect.numProperties;paramIndex++)collectParameter(effect,effect.property(paramIndex),nested,budget);
+    function collectParameter(matchName,param,nested,budget,parameters,checkAllowed){
+        if(checkAllowed&&!checkAllowed())throw new Error('请求已取消');
+        checkReadBudget(budget);
+        var name=param.name;
+        if(name)parameters.push({id:'['+quoted(matchName)+','+quoted(param.matchName)+']',name:String(name)});
+        if(nested&&param.propertyType!==PropertyType.PROPERTY){
+            for(var child=1;child<=param.numProperties;child++)collectParameter(matchName,param.property(child),true,budget,parameters,checkAllowed);
+        }
+    }
+    function collectEffectParameters(effect,nested,budget,parameters,checkAllowed){
+        if(!parameters){parameters=result.parameters;checkAllowed=permitted;}
+        var matchName=effect.matchName, count=effect.numProperties;
+        for(var paramIndex=1;paramIndex<=count;paramIndex++){
+            collectParameter(matchName,effect.property(paramIndex),nested,budget,parameters,checkAllowed);
+        }
     }
     function collectParameters(layer,nested,effectFilter){
         if(!permitted())throw new Error('请求已取消');
@@ -226,6 +236,227 @@
             collectEffectParameters(effect,nested);
         }
     }
+
+    function watchLeaseLive(path) {
+        try {
+            var lease = new File(path);
+            var modified = lease.exists && lease.modified;
+            var age = modified && new Date().getTime() - modified.getTime();
+            return Boolean(modified && age >= -2000 && age < 12000);
+        } catch (unavailable) { return false; }
+    }
+    function readLayerId(layer) {
+        try {
+            var id = layer.id;
+            return typeof id === 'number' ? '$' + id : '';
+        } catch (unsupported) { return ''; }
+    }
+    function watchBudgetReady(budget) {
+        return budget.remaining > 0 && new Date().getTime() < budget.until;
+    }
+    function matchPreviousWatchLayer(entry, previous, index, budget) {
+        if (typeof entry.prior !== 'undefined') return true;
+        if (!previous || entry.id) {
+            entry.prior = previous ? previous.ids[entry.id] || null : null;
+            return true;
+        }
+        var rows = previous.layers, layer = entry.row.layer;
+        if (entry.nextPrior === 0 && rows[index] && sameAeReference(rows[index].layer, layer)) {
+            entry.prior = rows[index];
+            return true;
+        }
+        // Older builds lack Layer.id. Resume the reference search after a reordering.
+        while (entry.nextPrior < rows.length) {
+            if (!watchBudgetReady(budget)) return false;
+            budget.remaining--;
+            var old = rows[entry.nextPrior++];
+            if (sameAeReference(old.layer, layer)) {
+                entry.prior = old;
+                return true;
+            }
+        }
+        entry.prior = null;
+        return true;
+    }
+    function sampleEffectWatch(scan, previous, allowed, budget) {
+        var snapshot = scan.snapshot, candidates = scan.candidates;
+        while (scan.index <= scan.layerCount) {
+            if (!watchBudgetReady(budget)) return false;
+            if (!scan.layer) {
+                budget.remaining--;
+                var layer = snapshot.comp.layer(scan.index), id = readLayerId(layer);
+                var stack = layer.property('ADBE Effect Parade');
+                scan.layer = {row: {layer: layer, counts: {}, tracked: {}}, id: id, nextPrior: 0,
+                              stack: stack, effectCount: stack ? stack.numProperties : 0,
+                              nextEffect: 1, instances: {}};
+            }
+            var entry = scan.layer, row = entry.row, instances = entry.instances;
+            if (!matchPreviousWatchLayer(entry, previous, scan.index - 1, budget)) return false;
+            while (entry.nextEffect <= entry.effectCount) {
+                if (!watchBudgetReady(budget)) return false;
+                budget.remaining--;
+                var effect = entry.stack.property(entry.nextEffect++), key = '$' + effect.matchName;
+                if (!allowed[key]) continue;
+                if (!instances[key]) instances[key] = [];
+                instances[key].push(effect);
+            }
+            for (var name in instances) {
+                if (!Object.prototype.hasOwnProperty.call(instances, name)) continue;
+                var current = row.counts[name] = instances[name].length;
+                if (!previous) continue; // Opening a composition only establishes the baseline.
+                var oldCount = entry.prior ? entry.prior.counts[name] || 0 : 0;
+                var oldTracks = entry.prior && entry.prior.tracked[name] || [];
+                // The effect group's wrappers can change when an instance is added or removed.
+                // Compare counts by match name and keep only the surviving confirmed additions.
+                var tracked = Math.max(0, oldTracks.length + current - oldCount);
+                if (tracked) {
+                    var tracks = row.tracked[name] = current < oldCount ? [] : oldTracks.slice();
+                    for (var j = 0; j < tracked; j++) {
+                        if (!tracks[j]) tracks[j] = {parameters: []};
+                        candidates.push({effect: instances[name][current - tracked + j], readback: tracks[j]});
+                    }
+                }
+            }
+            snapshot.layers.push(row);
+            if (entry.id) snapshot.ids[entry.id] = row;
+            scan.layer = null;
+            scan.index++;
+        }
+        return true;
+    }
+    function parameterJson(parameters) {
+        var entries = [];
+        for (var i = 0; i < parameters.length; i++) {
+            var row = parameters[i];
+            entries.push('{"id":'+quoted(row.id)+',"name":'+quoted(row.name)+'}');
+        }
+        return entries;
+    }
+    function watchPathIsAbsolute(path) {
+        if (typeof path !== 'string') return false;
+        // ExtendScript can parse a slash inside a regexp character class as a delimiter.
+        var normalized = path.replace(/\\/g, '/');
+        if (normalized.slice(0, 2) === '//') {
+            var components = normalized.slice(2).split('/');
+            return Boolean(components[0] && components[1]);
+        }
+        return /^[a-z]:/i.test(normalized) && normalized.charAt(2) === '/';
+    }
+    function startEffectWatch() {
+        var watch = request.watch;
+        if (!watch || typeof watch.token !== 'string' || !/^[a-f0-9]{32}$/.test(watch.token) ||
+                !watchPathIsAbsolute(watch.lease) || !watchPathIsAbsolute(watch.output) ||
+                watch.output === watch.lease || !(watch.effects instanceof Array) || !watchLeaseLive(watch.lease)) {
+            throw new Error('新增效果观察请求无效或已过期');
+        }
+        var allowed = {};
+        for (var i = 0; i < watch.effects.length; i++) allowed['$' + watch.effects[i]] = true;
+        var old = $.global.AeLocalizerEffectWatch;
+        if (old) old.stop();
+
+        var snapshot = null, scan = null, sequence = 0, task = null, nextCandidate = 0;
+        var listener = {token: watch.token, stop: stop, tick: tick};
+        function stop() {
+            snapshot = null;
+            scan = null;
+            if ($.global.AeLocalizerEffectWatch === listener) $.global.AeLocalizerEffectWatch = null;
+            if (task !== null) {
+                try { app.cancelTask(task); } catch (unavailable) {}
+                task = null;
+            }
+            try {
+                var output = new File(watch.output);
+                if (output.exists) output.remove();
+            } catch (unavailable) {}
+        }
+        function publish(status, parameters) {
+            var file = new File(watch.output);
+            file.encoding = 'UTF-8';
+            if (!file.open('w')) return;
+            try {
+                file.write('{"token":'+quoted(watch.token)+',"sequence":'+(++sequence)+
+                           ',"state":'+quoted(status)+',"parameters":['+parameterJson(parameters).join(',')+']}');
+            } finally { file.close(); }
+        }
+        function tick() {
+            if ($.global.AeLocalizerEffectWatch !== listener) return;
+            if (!watchLeaseLive(watch.lease)) { stop(); return; }
+            var status = 'waiting', parameters = [];
+            try {
+                var project = app.project, comp = project && project.activeItem;
+                // Observing a different composition invalidates the old baseline, even if its read fails.
+                if (snapshot && !sameAeReference(snapshot.comp, comp)) {
+                    snapshot = null;
+                    nextCandidate = 0;
+                }
+                if (comp instanceof CompItem && !project.renderQueue.rendering) {
+                    // Read a large composition over several ticks. A revision
+                    // change invalidates the partial pass before it can be used.
+                    var revision = project.revision;
+                    if (!scan || typeof revision !== 'number' || scan.revision !== revision ||
+                            !sameAeReference(scan.snapshot.comp, comp)) {
+                        scan = {snapshot: {comp: comp, layers: [], ids: {}}, candidates: [], revision: revision,
+                                index: 1, layerCount: comp.numLayers, layer: null, complete: false};
+                    }
+                    var budget = {remaining: 6000, until: new Date().getTime() + 75};
+                    if (!scan.complete) scan.complete = sampleEffectWatch(scan, snapshot, allowed, budget);
+                    if (!sameAeReference(comp, app.project.activeItem) || revision !== app.project.revision) {
+                        scan = null;
+                    } else if (!scan.complete) {
+                        status = 'reading';
+                    } else {
+                        snapshot = scan.snapshot;
+                        status = 'watching';
+                        var candidates = scan.candidates, count = candidates.length;
+                        nextCandidate = count ? nextCandidate % count : 0;
+                        // A large effect may consume the available time. Start after it on the next tick.
+                        for (var i = 0; i < count && watchBudgetReady(budget); i++) {
+                            var candidate = candidates[nextCandidate], rows = [];
+                            nextCandidate = (nextCandidate + 1) % count;
+                            try {
+                                collectEffectParameters(candidate.effect, true, budget, rows, null);
+                                candidate.readback.parameters = rows;
+                            } catch (unavailable) {
+                                if (rows.length > candidate.readback.parameters.length) candidate.readback.parameters = rows;
+                            }
+                        }
+                        // A full scan may consume the last operation. Give the
+                        // confirmed candidates the next tick while the revision holds.
+                        if (!count || i > 0 || typeof revision !== 'number') scan = null;
+                        var seen = {};
+                        for (var c = 0; c < count; c++) {
+                            var saved = candidates[c].readback.parameters;
+                            for (var p = 0; p < saved.length; p++) {
+                                var key = saved[p].id + '\x1f' + saved[p].name;
+                                if (seen[key]) continue;
+                                seen[key] = true;
+                                parameters.push(saved[p]);
+                            }
+                        }
+                    }
+                } else {
+                    scan = null;
+                }
+            } catch (unavailable) { scan = null; } // Keep the last complete baseline after an interrupted read.
+            if (!watchLeaseLive(watch.lease)) { stop(); return; }
+            try { publish(status, parameters); } catch (unavailable) {}
+        }
+        $.global.AeLocalizerEffectWatch = listener;
+        try {
+            tick();
+            if ($.global.AeLocalizerEffectWatch !== listener) throw new Error('新增效果观察许可已过期');
+            // A queued call belonging to an older lease must not sample for the replacement.
+            var call = "if($.global.AeLocalizerEffectWatch&&$.global.AeLocalizerEffectWatch.token==='"+
+                watch.token+"')$.global.AeLocalizerEffectWatch.tick()";
+            var registered = app.scheduleTask(call, 750, true);
+            if (typeof registered !== 'number' || !isFinite(registered) || registered <= 0 ||
+                    Math.floor(registered) !== registered) throw new Error('AE 未确认新增效果观察任务');
+            task = registered;
+        } catch (failure) {
+            stop();
+            throw failure;
+        }
+    }
     try{
         if(!permitted())throw new Error('请求已过期或取消，未执行');
         // Older ExtendScript engines do not guarantee a global JSON object. Parse only our helper's fixed record.
@@ -238,7 +469,7 @@
         result.hostIdentity=actual;stage('start');
         if((request.hostVersion===null&&request.action!=='addEffect')||(request.hostVersion!==null&&String(app.version)!==request.hostVersion))throw new Error('AE 构建不匹配');
         if(request.qaProjects){var owned=false;for(var qi=0;qi<request.qaProjects.length;qi++)if(app.project.file&&app.project.file.fsName.toLowerCase()===new File(request.qaProjects[qi]).fsName.toLowerCase())owned=true;if(!owned)throw new Error('验证只能操作软件自有QA工程');}
-        if(request.action!=='effectSearch'&&app.project.renderQueue.rendering){
+        if(request.action!=='effectSearch'&&request.action!=='watchEffects'&&app.project.renderQueue.rendering){
             if (request.action === 'applyEffect' || request.action === 'removeEffect') {
                 throw new Error('请停止渲染后再操作图层效果');
             }
@@ -286,6 +517,9 @@
                     }
                 }finally{if(targets.length)app.endUndoGroup();}
             }
+        }else if(request.action==='watchEffects'){
+            stage('collect');
+            startEffectWatch();
         }else if(request.action==='effectSearch'){
             stage('collect');
             readSearchSession();
@@ -363,7 +597,7 @@
     stage('result');
     var file=new File(request.output);file.encoding='UTF-8';
     if(file.open('w')){
-        var entries=[];if(result.parameters)for(var r=0;r<result.parameters.length;r++)entries.push('{"id":'+quoted(result.parameters[r].id)+',"name":'+quoted(result.parameters[r].name)+'}');
+        var entries=result.parameters?parameterJson(result.parameters):[];
         var instanceEntries=[];if(result.instances)for(var ri=0;ri<result.instances.length;ri++){var row=result.instances[ri];instanceEntries.push('{"compId":'+row.compId+',"layerIndex":'+row.layerIndex+',"layerId":'+row.layerId+',"layerName":'+quoted(row.layerName)+',"effectIndex":'+row.effectIndex+',"matchName":'+quoted(row.matchName)+',"name":'+quoted(row.name)+'}');}
         file.write('{"hostIdentity":'+(result.hostIdentity?'{"pid":'+result.hostIdentity.pid+',"creationTime":'+quoted(result.hostIdentity.creationTime)+',"image":'+quoted(result.hostIdentity.image)+'}':'null')+',"changed":'+result.changed+',"requestId":'+quoted(request.requestId||'')+',"action":'+quoted(request.action)+(result.codec?',"codec":'+result.codec:'')+(typeof result.skipped==='number'?',"skipped":'+result.skipped:'')+(result.projectToken?',"projectToken":'+quoted(result.projectToken):'')+(result.readScope?',"readScope":'+quoted(result.readScope):'')+(result.selectionSnapshot?',"selectionSnapshot":'+selectionJson(result.selectionSnapshot):'')+(result.effects?',"effects":['+result.effects.join(',')+']':'')+(result.instances?',"instances":['+instanceEntries.join(',')+']':'')+(result.parameters?',"parameters":['+entries.join(',')+']':'')+(result.error?',"error":'+quoted(result.error)+',"rollbackFailed":'+result.rollbackFailed:'')+'}');file.close();
     }

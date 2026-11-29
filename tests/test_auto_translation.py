@@ -12,6 +12,9 @@ from PySide6.QtCore import QObject, Signal
 
 from app.backend_parts.auto_translation import AutoTranslationMixin
 from core import auto_translation as auto
+from core.ai.client import AIError, ChatClient, ChatResult, Usage
+from core.ai.gates import run_gates
+from core.ai.pipeline import BudgetExceeded, Progress, TranslateResult
 from core.ai.providers import AIConfig
 from core.dictstore import DictStore
 
@@ -130,7 +133,7 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
             self.assertTrue(backend.autoTranslationRunning)
             self.assertEqual([row["en"] for row in backend.autoTranslationPending], [PARAM.en])
             translation_done = backend._run_auto.call_args.args[1]
-            translation_done(([(PARAM, "辉光范围")], ""))
+            translation_done(auto.TermTranslationResult([(PARAM, "辉光范围")]))
             self.assertEqual(backend._store.auto_history()[0]["count"], 1)
             self.assertIn("已保存 1 条", backend.autoTranslationStatus)
             self.assertEqual(legacy.read_bytes(), corrupt)
@@ -191,11 +194,92 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
             "scopes": [missing_count], "rows": [unowned], "popup_definitions": [single]})
         self.assertEqual(terms, [PARAM])
         self.assertEqual((evidence.unowned, evidence.unconfirmed), (1, 1))
-        self.assertIn("1 个下拉项尚未确认归属", evidence.note())
+        self.assertIn("1 种下拉文字尚未确认归属", evidence.note())
         self.assertIn("1 个下拉参数尚未确认完整选项", evidence.note())
         terms, _ = auto.terms_with_options([PARAM], {
             "scopes": [dict(missing_count, source="paint")]})
         self.assertEqual(set(terms), {PARAM, ENUM})
+
+    def test_scoped_bcc_labels_can_translate_without_provider(self):
+        rows = [
+            auto.Term("param", "BCC_DUALGRADIENT", "BCC_DUALGRADIENT-1000", "Color 1"),
+            auto.Term("param", "BCC4Color Choker", "BCC4Color Choker-7929862", "Red Input Black"),
+            auto.Term("param", "BCC Particle Illusion", "BCC Particle Illusion-11993108", "Transform / Tracking"),
+        ]
+        with patch.object(auto, "Translator") as provider:
+            result = auto.translate_terms(AIConfig(), {}, rows, threading.Event(), Mock(), Mock())
+        provider.assert_not_called()
+        self.assertEqual([zh for _, zh in result.accepted], ["颜色 1", "红色输入黑场", "变换／跟踪"])
+        self.assertFalse(result.pending)
+        self.assertFalse(auto.good_term(auto.Term("param", "Other", "p", "Color 1")))
+        self.assertTrue(auto.good_term(auto.Term("param", "Other", "p", "Mask/Text Layer")))
+        self.assertFalse(auto.good_term(auto.Term("param", "Other", "p", "folder/file.png")))
+        self.assertFalse(auto.good_label("AELOC_LANGUAGE_OWNED"))
+
+    def test_unowned_status_counts_only_labels_without_confirmed_owner(self):
+        labels = ["Unknown Label", "CC05R", "Lens Factor", "Unconfirmed Definition", "Other Scope"]
+        owner = {"effect": ENUM.effect, "parameter": ENUM.parameter}
+        terms, evidence = auto.terms_with_options([PARAM], {
+            "rows": [{"kind": "enum", "en": name} for name in labels],
+            "scopes": [dict(owner, en=ENUM.en, source="paint"),
+                       dict(owner, en="Unconfirmed Definition", source="definition"),
+                       {"effect": "Other FX", "parameter": "p", "en": "Other Scope", "source": "paint"}],
+        })
+        self.assertEqual(set(terms), {PARAM, ENUM})
+        self.assertEqual((evidence.unowned, evidence.unconfirmed, evidence.known_not_queued), (2, 1, 1))
+
+    def test_language_test_markers_never_enter_automatic_terms(self):
+        labels = ("1. AELOC_LANGUAGE_1", "2. AELOC_LANGUAGE_0",
+                  " AELOC_LANGUAGE_1 ", "3. aeloc_language_0")
+        for label in labels:
+            self.assertFalse(auto.good_label(label))
+        self.assertTrue(auto.good_label("Language"))
+        owner = {"effect": PARAM.effect, "parameter": PARAM.parameter}
+        terms, evidence = auto.terms_with_options([PARAM], {
+            "rows": [{"kind": "enum", "en": label} for label in (*labels, "Unknown Label")],
+            "scopes": [dict(owner, en=label, source="paint") for label in (*labels, "Left")],
+            "popup_definitions": [dict(owner, options=[*labels, "Right"], encoding="utf8", capacity=100)],
+        })
+        self.assertEqual({term.en for term in terms}, {PARAM.en, "Left", "Right"})
+        self.assertEqual(evidence.unowned, 1)
+        self.assertEqual(len(evidence.definitions), 1)
+
+    def test_verified_checkbox_captions_join_the_applied_effect_only(self):
+        light_burst = "CC Light Burst 2.5"
+        checkbox = auto.Term("checkbox", light_burst, light_burst + "-0005", "Halo Alpha")
+        unnamed = auto.Term("checkbox", light_burst, light_burst + "-0006", "Set Color")
+        regular = auto.Term("param", light_burst, light_burst + "-0003", "Ray Length")
+        popup = auto.Term("param", light_burst, light_burst + "-0004", "Burst")
+        option = auto.Term("enum", light_burst, popup.parameter, "Fade")
+        native_alias = auto.Term("param", light_burst, checkbox.parameter, "Checkbox")
+        known = lambda term: {"kind": term.kind, "effect": term.effect, "parameter": term.parameter,
+                              "en": term.en, "painted": False}
+        other = auto.Term("checkbox", "CC Griddler", "CC Griddler-0005", "Cut Tiles")
+        terms, evidence = auto.terms_with_options([regular, native_alias, popup, option], {
+            "rows": [known(checkbox), known(checkbox), known(unnamed), known(other),
+                     {"kind": "checkbox", "en": "Unverified caption"},
+                     dict(known(regular), painted=True), known(popup)],
+        })
+        self.assertEqual(set(terms), {regular, checkbox, unnamed, popup, option})
+        self.assertEqual(evidence, auto.MenuEvidence())
+
+    def test_late_checkbox_caption_is_saved_after_native_alias_was_attempted(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            alias = auto.Term("param", PARAM.effect, PARAM.parameter, "Checkbox")
+            checkbox = auto.Term("checkbox", PARAM.effect, PARAM.parameter, "Halo Alpha")
+            backend._autoAttempted.add(alias.automatic_key)
+            rows = [{"kind": "checkbox", "effect": checkbox.effect,
+                     "parameter": checkbox.parameter, "en": checkbox.en}]
+            terms, menus = auto.terms_with_options([alias], {"rows": rows})
+            backend._auto_start(HOST_KEY, terms, "新增效果", menus=menus)
+            self.assertEqual([row["en"] for row in backend.autoTranslationPending], ["Halo Alpha"])
+            done = backend._run_auto.call_args.args[1]
+            done(auto.TermTranslationResult([(checkbox, "光晕透明度")]))
+            self.assertEqual(backend._store.auto_param_entries(),
+                             {"param\x1f" + checkbox.scope_key: "光晕透明度"})
+            self.assertEqual(backend._store.auto_history()[0]["rows"][0]["kind"], "checkbox")
+            self.assertFalse(backend.autoTranslationPending)
 
     def test_capacity_accounts_for_other_current_options_and_display_only_path(self):
         menu = auto.MenuDefinition(ENUM.effect, ENUM.parameter, (ENUM.en, "", "Other", "RGB"),
@@ -218,69 +302,161 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
                 backend._poll_auto_translation([HOST])
             self.assertEqual(backend._run_auto.call_args.kwargs["run"].mode, "probe")
 
-    def test_background_keeps_baseline_through_script_relay_process(self):
+    def test_background_keeps_watch_during_relay_and_releases_it_when_host_leaves(self):
         with TemporaryDirectory() as root:
             backend = _Backend(root)
             backend.setAutoTranslateNewEffects(True)
-            backend._autoHost = HOST_KEY
-            baseline = SimpleNamespace(roots={1: ("FX Glow", 100)}, signature=("layout",))
-            backend._autoSnapshot = baseline
+            watch = Mock()
             relay = {**HOST, "pid": 432, "creation_time": 2027}
-            backend._poll_auto_translation([HOST, relay])
-            backend._poll_auto_translation([])
-            backend._run_auto.assert_not_called()
-            self.assertIs(backend._autoSnapshot, baseline)
-            self.assertEqual(backend._autoHost, HOST_KEY)
-            backend._poll_auto_translation([HOST])
-            run = backend._run_auto.call_args.kwargs["run"]
-            self.assertEqual(run.mode, "probe")
-            self.assertIs(backend._autoSnapshot, baseline)
-
-    def test_empty_native_scan_is_not_reported_as_tracking_known_layers(self):
-        with TemporaryDirectory() as root:
-            backend = _Backend(root)
-            backend.setAutoTranslateNewEffects(True)
-            backend._poll_auto_translation([HOST])
-            done = backend._run_auto.call_args.args[1]
-            done((SimpleNamespace(roots={}), [], auto.MenuEvidence(), set(), ""))
-            self.assertIsNone(backend._autoSnapshot)
-            self.assertIn("还没有确认可跟踪的效果图层", backend.autoTranslationStatus)
-
-    def test_unreadable_new_native_roots_use_one_exact_foreground_composition_read(self):
-        with TemporaryDirectory() as root:
-            backend = _Backend(root)
-            backend.setAutoTranslateNewEffects(True)
-            backend._effect_in_scope.side_effect = lambda effect, channel, **kwargs: effect == "S_Blur"
-            term = auto.Term("param", "S_Blur", "S_Blur-01", "Blur Width")
-            snapshot = SimpleNamespace(roots={1: ("FX Glow", 5), 2: ("S_Blur", 5), 3: ("BCC", 5)},
-                                       signature=("layout",), unreadable={(2, "S_Blur"), (3, "BCC")})
-            with patch.object(auto, "new_effect_terms", return_value=(snapshot, [], auto.MenuEvidence())), \
-                    patch.object(auto, "foreground_editor", side_effect=[False, True]) as foreground, \
-                    patch.object(auto, "current_composition_terms",
-                                 return_value=(HOST_KEY, [term], auto.MenuEvidence())) as relay, \
-                    patch("app.backend._collect_merged_layers", return_value={}):
+            with patch.object(auto, "CompositionWatch", return_value=watch) as make_watch:
                 backend._poll_auto_translation([HOST])
-                work, done = backend._run_auto.call_args.args
-                done(work())
-                relay.assert_not_called()
-                self.assertIn("返回 AE 前台", backend.autoTranslationStatus)
+                probe = backend._autoRun
+                backend._poll_auto_translation([HOST, relay])
+                self.assertIs(backend._autoRun, probe)
+                watch.close.assert_not_called()
+                make_watch.assert_called_once()
 
+                backend._run_auto.call_args.args[1](("watching", [], auto.MenuEvidence()))
+                backend._poll_auto_translation([])
+                watch.close.assert_called_once()
+                self.assertIsNone(backend._autoWatch)
+                self.assertIn("等待一个可确认的 AE 编辑会话", backend.autoTranslationStatus)
+
+    def test_first_effect_on_empty_composition_is_dispatched_without_manual_read(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            backend.setAutoTranslateNewEffects(True)
+            backend._effect_scope.return_value = frozenset({PARAM.effect})
+            watch = Mock()
+            ignored = auto.Term("param", "Excluded Effect", "slot", "Ignore Label")
+            watch.sample.side_effect = [("connecting", [], auto.MenuEvidence()),
+                                        ("waiting", [], auto.MenuEvidence()),
+                                        ("watching", [], auto.MenuEvidence()),
+                                        ("watching", [PARAM, ignored], auto.MenuEvidence()),
+                                        ("watching", [PARAM, ignored], auto.MenuEvidence())]
+            with (patch.object(auto, "CompositionWatch", return_value=watch) as make_watch,
+                  patch.object(auto, "current_composition_terms") as manual,
+                  patch("app.backend._collect_merged_layers", return_value={})):
+                for expected in ("等待 AE 前台", "等待 AE 打开", "正在监听", "正在补译"):
+                    backend._autoPollAt = 0
+                    backend._poll_auto_translation([HOST])
+                    work, done = backend._run_auto.call_args.args
+                    done(work())
+                    self.assertIn(expected, backend.autoTranslationStatus)
+
+                self.assertEqual([row["en"] for row in backend.autoTranslationPending], [PARAM.en])
+                backend._run_auto.call_args.args[1](auto.TermTranslationResult([(PARAM, "辉光范围")]))
                 backend._autoPollAt = 0
                 backend._poll_auto_translation([HOST])
                 work, done = backend._run_auto.call_args.args
                 done(work())
-                self.assertEqual(relay.call_args.kwargs["only_effects"], {"S_Blur"})
-                self.assertEqual(relay.call_args.kwargs["only_host"], HOST_KEY)
-                self.assertEqual([row["effect"] for row in backend.autoTranslationPending], ["S_Blur"])
-                translation_done = backend._run_auto.call_args.args[1]
-                translation_done(([], ""))
-                backend._autoAttempted.clear()  # Verify the read is still one-shot even without a saved term.
+
+                self.assertIn("已保存 1 条", backend.autoTranslationStatus)
+                self.assertFalse(backend.autoTranslationRunning)
+                self.assertEqual(backend._store.auto_history()[0]["rows"][0]["en"], PARAM.en)
+                self.assertEqual(backend._run_auto.call_count, 6)
+                make_watch.assert_called_once_with(Path(root), HOST, effects=frozenset({PARAM.effect}))
+                manual.assert_not_called()
+
+    def test_failed_watch_releases_lease_and_retries_after_a_short_delay(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            backend.setAutoTranslateNewEffects(True)
+            failed, recovered = Mock(), Mock()
+            failed.sample.side_effect = RuntimeError("AE 暂未返回监测结果")
+            recovered.sample.return_value = "watching", [], auto.MenuEvidence()
+            now = [10.0]
+            with (patch.object(auto, "CompositionWatch", side_effect=[failed, recovered]) as make_watch,
+                  patch("app.backend_parts.auto_translation.time.monotonic", side_effect=lambda: now[0])):
+                backend._poll_auto_translation([HOST])
+                with self.assertRaisesRegex(RuntimeError, "监测结果") as error:
+                    backend._run_auto.call_args.args[0]()
+                backend._run_auto.call_args.kwargs["fail"](str(error.exception))
+                failed.close.assert_called_once()
+                self.assertIn("暂时无法监听新增效果", backend.autoTranslationStatus)
+
+                now[0] = 13.9
+                backend._poll_auto_translation([HOST])
+                make_watch.assert_called_once()
+                now[0] = 14.0
+                backend._poll_auto_translation([HOST])
+                work, done = backend._run_auto.call_args.args
+                done(work())
+                self.assertEqual(make_watch.call_count, 2)
+                self.assertIn("正在监听", backend.autoTranslationStatus)
+
+    def test_scope_change_cancels_old_watch_and_ignores_its_late_result(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            backend.setAutoTranslateNewEffects(True)
+            old, new = Mock(), Mock()
+            backend._effect_scope.return_value = frozenset({PARAM.effect})
+            with patch.object(auto, "CompositionWatch", side_effect=[old, new]) as make_watch:
+                backend._poll_auto_translation([HOST])
+                probe, old_done = backend._autoRun, backend._run_auto.call_args.args[1]
+                backend._effect_scope.return_value = frozenset({"S_Blur"})
+                backend._poll_auto_translation([HOST])
+                old.close.assert_called_once()
+                self.assertTrue(probe.cancel.is_set())
+                make_watch.assert_called_with(Path(root), HOST, effects=frozenset({"S_Blur"}))
+                old_done(("watching", [PARAM], auto.MenuEvidence()))
+                self.assertEqual(backend._run_auto.call_count, 2)
+                self.assertFalse(backend.autoTranslationPending)
+
+                backend._effect_scope.return_value = frozenset()
+                backend._poll_auto_translation([HOST])
+                new.close.assert_called_once()
+                self.assertIn("勾选要补译的插件", backend.autoTranslationStatus)
+
+    def test_manual_read_keeps_watch_lease_and_disabling_releases_it(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            watch = Mock()
+            watch.sample.return_value = "watching", [], auto.MenuEvidence()
+            backend.setAutoTranslateNewEffects(True)
+            with patch.object(auto, "CompositionWatch", return_value=watch):
+                backend._poll_auto_translation([HOST])
+                work, done = backend._run_auto.call_args.args
+                backend.translateCurrentComposition()
+                self.assertEqual(backend._autoQueued, "composition")
+                backend._busy = True
+                done(work())
+                self.assertEqual(backend._autoQueued, "composition")
+                self.assertIsNone(backend._autoRun)
+                backend._busy = False
+                backend._poll_auto_translation([HOST])
+                manual = backend._autoRun
+                self.assertEqual(manual.mode, "composition")
+                backend._poll_auto_translation([HOST])
+                self.assertIs(backend._autoRun, manual)
+                self.assertEqual(watch.renew.call_count, 3)
+                backend.setAutoTranslateNewEffects(False)
+                watch.close.assert_called_once()
+                self.assertIs(backend._autoRun, manual)
+                self.assertFalse(manual.cancel.is_set())
+
+    def test_probe_completed_during_manual_translation_waits_to_send_new_terms(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            backend.setAutoTranslateNewEffects(True)
+            watch = Mock()
+            watch.sample.return_value = "watching", [PARAM], auto.MenuEvidence()
+            with (patch.object(auto, "CompositionWatch", return_value=watch),
+                  patch("app.backend._collect_merged_layers", return_value={})):
+                backend._poll_auto_translation([HOST])
+                work, done = backend._run_auto.call_args.args
+                backend._busy = True
+                done(work())
+                self.assertFalse(backend.autoTranslationPending)
+                backend._run_auto.assert_called_once()
+
+                backend._busy = False
                 backend._autoPollAt = 0
                 backend._poll_auto_translation([HOST])
                 work, done = backend._run_auto.call_args.args
                 done(work())
-                relay.assert_called_once()
-                self.assertEqual(foreground.call_count, 2)
+                self.assertEqual(backend._run_auto.call_count, 3)
+                self.assertEqual([row["en"] for row in backend.autoTranslationPending], [PARAM.en])
 
     def test_verified_addition_waits_for_probe_and_merges_same_parameter_once(self):
         with TemporaryDirectory() as root:
@@ -293,18 +469,17 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
             backend.queue_auto_addition(epoch, HOST_KEY, "addition", [PARAM])
             self.assertEqual(backend._run_auto.call_count, 1)
             native = auto.Term("param", PARAM.effect, PARAM.parameter, "Native Alias")
-            snapshot = SimpleNamespace(roots={1: ("FX Glow", 100)}, signature=("layout",))
             with patch("app.backend._collect_merged_layers", return_value={}):
-                probe_done((snapshot, [native], auto.MenuEvidence(), set(), ""))
+                probe_done(("watching", [native], auto.MenuEvidence()))
                 self.assertEqual(backend._run_auto.call_count, 2)
                 self.assertEqual([row["en"] for row in backend.autoTranslationPending], [PARAM.en])
                 translation_done = backend._run_auto.call_args.args[1]
-                translation_done(([(PARAM, "辉光范围")], ""))
+                translation_done(auto.TermTranslationResult([(PARAM, "辉光范围")]))
                 self.assertEqual(backend._store.auto_history()[0]["count"], 1)
                 backend._start_auto_additions(HOST_KEY, None, [native])
                 self.assertEqual(backend._run_auto.call_count, 2)
 
-    def test_unchecked_effect_receipt_does_not_enqueue_terms_or_interrupt_probe(self):
+    def test_unchecked_effect_receipt_does_not_enqueue_terms(self):
         with TemporaryDirectory() as root:
             backend = _Backend(root)
             backend.setAutoTranslateNewEffects(True)
@@ -313,11 +488,11 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
             epoch = backend.auto_addition_epoch()
             excluded = auto.Term("param", "Unchecked Effect", "slot-01", "Glow Width")
             backend.queue_auto_addition(epoch, HOST_KEY, "unchecked", [excluded])
-            self.assertFalse(pending_probe.addition_received.is_set())
+            self.assertIs(backend._autoRun, pending_probe)
             self.assertFalse(backend._autoAdditionTerms)
 
             backend.queue_auto_addition(epoch, HOST_KEY, "checked", [excluded, PARAM])
-            self.assertTrue(pending_probe.addition_received.is_set())
+            self.assertIs(backend._autoRun, pending_probe)
             self.assertEqual(list(backend._autoAdditionTerms.values()), [PARAM])
             backend._effect_in_scope.assert_called_with(PARAM.effect, "param", selected_only=True)
 
@@ -376,55 +551,223 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
                 requests.append(contexts)
                 on_progress(SimpleNamespace(done=len(labels)))
                 zh = "镜头系数" if contexts[ENUM.en]["effect"] == ENUM.effect else "擦除系数"
-                return SimpleNamespace(
-                    progress=SimpleNamespace(cost_usd=0.2), errors=[],
-                    accepted_entries=[SimpleNamespace(en=ENUM.en, used_zh=zh, zh=zh)])
+                return TranslateResult(
+                    progress=Progress(done=len(labels), cost_usd=0.2),
+                    reports=[run_gates([{"en": ENUM.en, "zh": zh}], world=None)])
 
         progress = Mock()
         with patch.object(auto, "Translator", FakeTranslator):
-            accepted, error = auto.translate_terms(
+            outcome = auto.translate_terms(
                 AIConfig(budget_usd=0.5), {}, [ENUM, second], threading.Event(), progress, Mock())
-        self.assertEqual(accepted, [(ENUM, "镜头系数"), (second, "擦除系数")])
-        self.assertFalse(error)
+        self.assertEqual(outcome.accepted, [(ENUM, "镜头系数"), (second, "擦除系数")])
+        self.assertFalse(outcome.pending)
+        self.assertFalse(outcome.message)
         self.assertEqual(configs, [0.5, 0.3])
         self.assertEqual([req[ENUM.en]["parameter"] for req in requests], [ENUM.parameter, second.parameter])
         self.assertEqual([call.args for call in progress.call_args_list], [(1, 2), (2, 2)])
 
-    def test_background_baselines_then_uses_read_only_new_effect_roots(self):
-        process = MagicMock()
-        process.__enter__.return_value = process
-        process.pid = HOST["pid"]
-        process.creation_time = HOST["creation_time"]
-        process.image = HOST["image"]
-        process.read.side_effect = lambda addr, size: addr.to_bytes(size, "little")
-        process.u64.return_value = 100
-        catalog = MagicMock()
-        catalog.profile = SimpleNamespace(flt_sha="flt", tdb_sha="tdb", root_vtable=1,
-                                          group_vector=2, named_map=3, match_pool=4, named_tree=False,
-                                          named_vector=False, display_cache=0, encoding="utf8")
-        catalog.match_pool.return_value = {(root + 8).to_bytes(16, "little"): "FX Glow" for root in (1, 2, 3)}
-        catalog.scan_parades.return_value = {100}
-        catalog.roots.side_effect = [[1], [1, 2, 3]]
-        process.u64.side_effect = lambda address: 101 if address == 3 + 32 else 100
-        catalog.rows.return_value = [{"effectMatchName": PARAM.effect, "matchName": PARAM.parameter,
-                                      "pfName": PARAM.en}]
-        with patch.object(auto.proc, "Process", return_value=process) as open_process, \
-                patch.object(auto.paramcatalog, "ParameterCatalog", return_value=catalog), \
-                patch.object(auto.paramnative, "run_native") as relay:
-            baseline, terms, _ = auto.new_effect_terms(HOST, "", None, None)
-            self.assertFalse(terms)
-            newer, terms, _ = auto.new_effect_terms(HOST, "", None, baseline)
-            self.assertEqual(newer.added, {2})
-            self.assertEqual(terms, [PARAM])
-            catalog.rows.assert_called_once_with(roots=[2])
-            catalog.scan_parades.assert_called_once_with(cancelled=None)
-            relay.assert_not_called()
-            self.assertTrue(all(call.kwargs == {"write": False} for call in open_process.call_args_list))
-            catalog.roots.side_effect = None
-            catalog.roots.return_value = [1, 2]
-            catalog.rows.return_value = []
-            missing, _, _ = auto.new_effect_terms(HOST, "", None, newer)
-            self.assertEqual(missing.unreadable, {(2, "FX Glow")})
+    def test_blocking_service_error_keeps_partial_results_and_stops_other_groups(self):
+        second = auto.Term("enum", "FX Wipe", "wipe-slot-99", ENUM.en)
+        detail = "翻译服务余额不足（HTTP 402）"
+        blocked = TranslateResult(
+            reports=[run_gates([{"en": PARAM.en, "zh": "辉光范围"}], world=None)],
+            progress=Progress(done=1, message=detail), errors=["前一批存在未匹配词条", detail],
+            pending={ENUM.en: detail}, blocking_status=402)
+        with patch.object(auto, "Translator") as translator:
+            translator.return_value.translate.return_value = blocked
+            outcome = auto.translate_terms(AIConfig(), {}, [PARAM, ENUM, second],
+                                           threading.Event(), Mock(), Mock())
+        self.assertEqual(outcome.blocking_status, 402)
+        self.assertEqual(outcome.message, detail)
+        self.assertEqual(outcome.accepted, [(PARAM, "辉光范围")])
+        self.assertEqual(outcome.pending, {ENUM: detail, second: detail})
+        translator.assert_called_once()
+
+    def test_budget_exception_keeps_partial_results_in_current_group(self):
+        partial = TranslateResult(
+            reports=[run_gates([{"en": PARAM.en, "zh": "辉光范围"}], world=None)],
+            progress=Progress(done=1))
+        error = BudgetExceeded("limit")
+        error.result = partial
+        with patch.object(auto, "Translator") as translator:
+            translator.return_value.translate.side_effect = error
+            outcome = auto.translate_terms(AIConfig(), {}, [PARAM, ENUM], threading.Event(), Mock(), Mock())
+        self.assertEqual(outcome.accepted, [(PARAM, "辉光范围")])
+        self.assertIn(ENUM, outcome.pending)
+        self.assertIn("预算", outcome.message)
+        self.assertFalse(outcome.service_confirmed)
+
+    def test_service_confirmation_requires_completed_live_reply(self):
+        config = AIConfig(provider="deepseek", api_key="qa", budget_usd=0.05)
+
+        def translate(rows, cancelled=None):
+            return auto.translate_terms(config, {}, rows, cancelled or threading.Event(), Mock(), Mock())
+
+        with patch.object(auto, "Cache", return_value=auto.Cache()), patch.object(ChatClient, "chat") as chat:
+            chat.return_value = ChatResult('[{"en":"Glow Range","zh":"辉光范围"}]')
+            self.assertTrue(translate([PARAM]).service_confirmed)
+
+            chat.reset_mock()
+            cached = translate([PARAM])
+            self.assertEqual(cached.accepted, [(PARAM, "辉光范围")])
+            self.assertFalse(cached.service_confirmed)
+            chat.assert_not_called()
+
+            for failure in (AIError("", status=503), AIError("请求超时")):
+                chat.side_effect = failure
+                partial = translate([PARAM, ENUM])
+                self.assertEqual(partial.accepted, cached.accepted)
+                self.assertIn(ENUM, partial.pending)
+                self.assertFalse(partial.service_confirmed)
+
+            chat.side_effect = None
+            chat.return_value = ChatResult('[{"en":"Lens Factor","zh":"镜头系数"}]',
+                                           Usage(1_000_000, 1_000_000))
+            over_budget = translate([ENUM])
+            self.assertEqual(over_budget.accepted, [(ENUM, "镜头系数")])
+            self.assertIn("预算", over_budget.message)
+            self.assertFalse(over_budget.service_confirmed)
+
+            cancelled = threading.Event()
+            cancelled.set()
+            self.assertFalse(translate([PARAM], cancelled).service_confirmed)
+
+    def test_same_account_pauses_and_explicit_retry_only_sends_unsaved_selected_terms(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            backend.setAutoTranslateNewEffects(True)
+            detail = "翻译服务余额不足（HTTP 402）"
+            backend._auto_start(HOST_KEY, [PARAM, ENUM], "新增效果")
+            done = backend._run_auto.call_args.args[1]
+            done(auto.TermTranslationResult([(PARAM, "辉光范围")], {ENUM: detail}, detail, 402))
+            self.assertTrue(backend.autoTranslationCanRetry)
+            self.assertIn("自动补译已暂停", backend.autoTranslationStatus)
+            self.assertEqual(backend.autoTranslationPending[0]["reason"], detail)
+
+            new_term = auto.Term("param", "S_Blur", "blur-slot-2", "Blur Width")
+            backend._effect_in_scope.return_value = True
+            backend._effect_in_scope.side_effect = None
+            backend._ai_config.return_value = AIConfig(provider="ollama", model="alternate-test-model")
+            backend._auto_start(HOST_KEY, [new_term], "新增效果")
+            backend._run_auto.assert_called_once()
+            self.assertEqual([row["en"] for row in backend.autoTranslationPending], [ENUM.en, new_term.en])
+
+            backend._effect_in_scope.side_effect = lambda effect, *_a, **_kw: effect == ENUM.effect
+            backend.retryAutoTranslation()
+            work, done = backend._run_auto.call_args.args
+            accepted = auto.TermTranslationResult([(ENUM, "镜头系数")], service_confirmed=True)
+            with patch.object(auto.proc, "list_ae_hosts", return_value=[HOST]), \
+                    patch.object(auto, "translate_terms", return_value=accepted) as translate:
+                done(work())
+            self.assertEqual(translate.call_args.args[2], [ENUM])
+            self.assertFalse(backend.autoTranslationPending)
+            self.assertFalse(backend.autoTranslationCanRetry)
+            self.assertFalse(backend._autoAccountBlocks)
+            self.assertEqual([batch["count"] for batch in backend.autoTranslationHistory], [1, 1])
+
+    def test_failed_explicit_retry_leaves_account_paused_for_new_effects(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            backend.setAutoTranslateNewEffects(True)
+            detail = "翻译服务余额不足（HTTP 402）"
+            backend._auto_start(HOST_KEY, [PARAM], "新增效果")
+            backend._run_auto.call_args.args[1](auto.TermTranslationResult(
+                pending={PARAM: detail}, message=detail, blocking_status=402))
+
+            backend.retryAutoTranslation()
+            work, done = backend._run_auto.call_args.args
+            with patch.object(auto.proc, "list_ae_hosts", return_value=[HOST]), \
+                    patch.object(ChatClient, "chat", side_effect=AIError("", status=503)) as chat:
+                done(work())
+            chat.assert_called_once()
+
+            backend._auto_start(HOST_KEY, [ENUM], "新增效果")
+            self.assertEqual(backend._run_auto.call_count, 2)
+            self.assertIn("余额不足", backend.autoTranslationStatus)
+            self.assertIn("HTTP 503", backend.autoTranslationPending[0]["reason"])
+            self.assertEqual(backend.autoTranslationPending[1]["reason"], detail)
+
+    def test_verified_recovery_updates_pending_status_without_dropping_terms(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            backend.setAutoTranslateNewEffects(True)
+            detail = "翻译服务余额不足（HTTP 402）"
+            parameter = auto.Term("param", PARAM.effect, "fx-slot-02", "Glow Width")
+            backend._auto_start(HOST_KEY, [PARAM, ENUM, parameter], "新增效果")
+            backend._run_auto.call_args.args[1](auto.TermTranslationResult(
+                pending={PARAM: detail, ENUM: "尚未发送。" + detail, parameter: "请求超时"},
+                message=detail, blocking_status=402))
+
+            config = backend._ai_config()
+            backend._auto_service_outcome(config, 0, "完成", explicit=True)
+
+            self.assertIn("翻译服务已恢复。待处理 3 条", backend.autoTranslationStatus)
+            self.assertEqual([row["en"] for row in backend.autoTranslationPending],
+                             [PARAM.en, ENUM.en, parameter.en])
+            self.assertEqual([row["reason"] for row in backend.autoTranslationPending], ["", "", "请求超时"])
+            self.assertTrue(backend.autoTranslationCanRetry)
+
+    def test_pending_survives_toggle_but_is_fenced_by_a_new_host(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            backend.setAutoTranslateNewEffects(True)
+            detail = "翻译服务余额不足（HTTP 402）"
+            backend._auto_start(HOST_KEY, [PARAM], "新增效果")
+            backend._run_auto.call_args.args[1](auto.TermTranslationResult(
+                pending={PARAM: detail}, message=detail, blocking_status=402))
+            backend.setAutoTranslateNewEffects(False)
+            self.assertTrue(backend.autoTranslationCanRetry)
+            backend.setAutoTranslateNewEffects(True)
+            self.assertIn(detail, backend.autoTranslationStatus)
+            backend._poll_auto_translation([HOST])
+            self.assertEqual(backend.autoTranslationPending[0]["en"], PARAM.en)
+            self.assertIn(detail, backend.autoTranslationStatus)
+
+            replacement = {**HOST, "creation_time": 2027}
+            backend._poll_auto_translation([replacement])
+            self.assertFalse(backend.autoTranslationPending)
+            self.assertFalse(backend.autoTranslationCanRetry)
+            self.assertTrue(backend._autoAccountBlocks)
+
+    def test_unrelated_success_keeps_prior_failed_term_and_does_not_retry_it_automatically(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            backend._auto_start(HOST_KEY, [PARAM], "新增效果")
+            done = backend._run_auto.call_args.args[1]
+            done(auto.TermTranslationResult(pending={PARAM: "请求超时"}))
+            backend._auto_start(HOST_KEY, [PARAM], "新增效果")
+            backend._run_auto.assert_called_once()
+            backend._auto_start(HOST_KEY, [ENUM], "新增效果")
+            done = backend._run_auto.call_args.args[1]
+            done(auto.TermTranslationResult([(ENUM, "镜头系数")]))
+            self.assertEqual([row["en"] for row in backend.autoTranslationPending], [PARAM.en])
+            self.assertEqual(backend.autoTranslationPending[0]["reason"], "请求超时")
+
+    def test_retry_checks_host_before_request_and_reuses_menu_capacity(self):
+        with TemporaryDirectory() as root:
+            backend = _Backend(root)
+            menu = auto.MenuDefinition(ENUM.effect, ENUM.parameter, (ENUM.en, "Off"), "utf8", 17, False)
+            backend._auto_start(HOST_KEY, [ENUM], "当前合成", menus=auto.MenuEvidence((menu,)))
+            backend._run_auto.call_args.args[1](auto.TermTranslationResult(pending={ENUM: "请求超时"}))
+            backend.retryAutoTranslation()
+            work, done = backend._run_auto.call_args.args
+            fail = backend._run_auto.call_args.kwargs["fail"]
+            with patch.object(auto.proc, "list_ae_hosts", return_value=[{**HOST, "creation_time": 2027}]), \
+                    patch.object(auto, "translate_terms") as translate:
+                with self.assertRaisesRegex(RuntimeError, "会话已变化"):
+                    work()
+                translate.assert_not_called()
+            fail("AE 会话已变化，本次补译已取消。")
+            self.assertTrue(backend.autoTranslationCanRetry)
+
+            backend.retryAutoTranslation()
+            work, done = backend._run_auto.call_args.args
+            accepted = auto.TermTranslationResult([(ENUM, "极其冗长的镜头特效选项文字")])
+            with patch.object(auto.proc, "list_ae_hosts", return_value=[HOST]), \
+                    patch.object(auto, "translate_terms", return_value=accepted):
+                done(work())
+            self.assertFalse(backend._store.auto_popup_entries())
+            self.assertIn("下拉容量", backend.autoTranslationPending[0]["reason"])
 
     def test_clear_invalidates_late_translation_from_older_generation(self):
         with TemporaryDirectory() as root:
@@ -436,7 +779,8 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
                 self.assertEqual(backend.autoTranslationPending[0]["en"], PARAM.en)
                 work, done = backend._run_auto.call_args.args
                 with patch.object(auto.proc, "list_ae_hosts", return_value=[HOST]), \
-                        patch.object(auto, "translate_terms", return_value=([(PARAM, "辉光范围")], "")):
+                        patch.object(auto, "translate_terms",
+                                     return_value=auto.TermTranslationResult([(PARAM, "辉光范围")])):
                     stale_response = work()
                 backend._invalidate_auto_translation()
                 self.assertFalse(backend.autoTranslateNewEffects)
@@ -451,7 +795,7 @@ const app = {version: "26.3x87", project: {activeItem: active, numItems: 2,
                 backend._auto_start(HOST_KEY, [PARAM, ENUM], "当前合成")
                 done = backend._run_auto.call_args.args[1]
                 backend._store.upsert_user(PARAM.en, "本人译名", locked=True)
-                done(([(PARAM, "模型译名"), (ENUM, "镜头系数")], ""))
+                done(auto.TermTranslationResult([(PARAM, "模型译名"), (ENUM, "镜头系数")]))
                 history = backend._store.auto_history()
                 self.assertEqual(history[0]["count"], 1)
                 self.assertEqual(backend._store.auto_popup_entries(), {ENUM.scope_key: "镜头系数"})

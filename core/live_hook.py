@@ -31,17 +31,20 @@ function lookupBase(name) {
     return Object.prototype.hasOwnProperty.call(LOW, lower) ? LOW[lower] : null;
 }
 
-function translationCandidate(caption) {
+function translationCandidates(caption) {
     var name = trimName(caption);
-    // A registered complete name ending in a number is not a duplicate instance.
+    var candidates = [];
     if (Object.prototype.hasOwnProperty.call(REAL, name)) {
         var exact = lookupBase(name);
-        return exact ? {name: name, translation: exact} : null;
+        if (exact) candidates.push({name: name, translation: exact});
     }
+    // A full registered title can also be the caption of another effect's second instance.
     var suffix = /^(.*\S)\s+(\d{1,4})$/.exec(name);
-    if (!suffix || !Object.prototype.hasOwnProperty.call(REAL, suffix[1])) return null;
-    var base = lookupBase(suffix[1]);
-    return base ? {name: suffix[1], translation: base + ' ' + suffix[2]} : null;
+    if (suffix && Object.prototype.hasOwnProperty.call(REAL, suffix[1])) {
+        var base = lookupBase(suffix[1]);
+        if (base) candidates.push({name: suffix[1], translation: base + ' ' + suffix[2]});
+    }
+    return candidates;
 }
 """
 
@@ -76,14 +79,15 @@ JS_GETNAME_HOOK = r"""
 
             st.nameCalls++;
             var registry = REAL;
-            var candidate = translationCandidate(original);
-            if (!candidate) return;
+            var candidates = translationCandidates(original);
+            if (!candidates.length) return;
             var effect = readTitleOwner(pane);
             if (!effect || PAUSED || (EFFECT_SCOPE && !EFFECT_SCOPE.has(effect))) return;
-            if (registry !== REAL) candidate = translationCandidate(original);
+            if (!Object.prototype.hasOwnProperty.call(TITLE_NAMES, effect)) return;
+            var registeredName = TITLE_NAMES[effect];
+            if (registry !== REAL) candidates = translationCandidates(original);
+            var candidate = candidates.find(function (item) { return item.name === registeredName; });
             if (!candidate || candidate.translation === original || candidate.translation.length > 512) return;
-            if (!Object.prototype.hasOwnProperty.call(TITLE_NAMES, effect) || TITLE_NAMES[effect] !== candidate.name)
-                return;
             var translation = candidate.translation;
             var topic = paneTopic(pane);
             if (topic.isNull() || readTopicCaption(topic) !== original) return;
@@ -112,7 +116,8 @@ var MAIN_WINDOW = ptr(WINDOW_HANDLE_JSON);
 var LOW = Object.create(null);
 Object.keys(MAP).forEach(function (name) {
     var key = trimName(name).toLowerCase();
-    if (key && !Object.prototype.hasOwnProperty.call(LOW, key)) LOW[key] = MAP[name];
+    // The name editor resolves normalized aliases only when the source key is unique.
+    if (key) LOW[key] = Object.prototype.hasOwnProperty.call(LOW, key) ? null : MAP[name];
 });
 LOOKUP_JS
 

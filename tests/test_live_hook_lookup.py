@@ -306,16 +306,62 @@ assert.equal(getName(late), 'Loaded Later');
 assert.equal(rpc.exports.restoreTitles().pending, 0);
 """, {"Old": "开机", "Loaded Later": "后加载"}, {"startup": "Old"}, scope=["startup", "late"])
 
-    def test_numeric_registered_names_are_not_duplicate_suffixes(self):
+    def test_ambiguous_legacy_aliases_do_not_cross_translate_effect_titles(self):
         run_injected(self, r"""
 rpc.exports.setpaused(false);
-const trueName = makePane({caption: 'Noise 2'}, effectPath('numeric'));
-const collision = makePane({caption: 'Noise 2'}, effectPath('base'));
-const duplicate = makePane({caption: 'Noise 3'}, effectPath('base'));
-const manual = makePane({caption: 'My Noise'}, effectPath('base'));
-[trueName, collision, duplicate, manual].forEach(pane => getName(pane));
-assert.deepEqual(nativeWrites, [[trueName.base, '噪波二'], [duplicate.base, '噪波 3']]);
-""", {"Noise": "噪波", "Noise 2": "噪波二"}, {"base": "Noise", "numeric": "Noise 2"})
+const ambiguous = makePane({caption: 'BCC+Infrared 2'}, effectPath('infrared'));
+const exact = makePane({caption: 'BCC+Film Glow 2'}, effectPath('glow'));
+const unique = makePane({caption: 'BCC+Light Wrap 2'}, effectPath('wrap'));
+[ambiguous, exact, unique].forEach(pane => getName(pane));
+assert.equal(nativeCaption(ambiguous), 'BCC+Infrared 2');
+assert.equal(nativeCaption(exact), 'BCC+电影辉光 2');
+assert.equal(nativeCaption(unique), 'BCC+光线包裹 2');
+assert.equal(rpc.exports.restoreTitles().pending, 2);
+[ambiguous, exact, unique].forEach(pane => getName(pane));
+assert.equal(nativeCaption(ambiguous), 'BCC+Infrared 2');
+assert.equal(nativeCaption(exact), 'BCC+Film Glow 2');
+assert.equal(nativeCaption(unique), 'BCC+Light Wrap 2');
+assert.equal(rpc.exports.restoreTitles().pending, 0);
+""", {" BCC+Infrared": "BCC+红外", "bcc+infrared ": "BCC+夜视",
+      "bcc+film glow": "BCC+胶片", "BCC+Film Glow": "BCC+电影辉光",
+      " BCC+Light Wrap ": "BCC+光线包裹"},
+                     {"infrared": "BCC+Infrared", "glow": "BCC+Film Glow", "wrap": "BCC+Light Wrap"})
+
+    def test_numeric_titles_follow_the_verified_effect_owner(self):
+        run_injected(self, r"""
+rpc.exports.setpaused(false);
+const originalEffect = 'ADBE DepthScanner', sequelEffect = 'ADBE DepthScanner 2';
+const oldDuplicate = makePane({caption: 'Depth Scanner 2'}, effectPath(originalEffect));
+const sequel = makePane({caption: 'Depth Scanner 2'}, effectPath(sequelEffect));
+const sequelDuplicate = makePane({caption: 'Depth Scanner 2 2'}, effectPath(sequelEffect));
+const manual = makePane({caption: 'My Depth Scanner'}, effectPath(originalEffect));
+const unverified = makePane({caption: 'Depth Scanner 2'}, effectPath('unknown'));
+[oldDuplicate, sequel, sequelDuplicate, manual, unverified].forEach(pane => getName(pane));
+assert.deepEqual(nativeWrites, [[oldDuplicate.base, '深度扫描 2'], [sequel.base, '深度扫描新版'],
+                               [sequelDuplicate.base, '深度扫描新版 2']]);
+
+manualName(sequelDuplicate, 'My updated title');
+assert.equal(rpc.exports.restoreTitles('0x201').pending, 3);
+dispatch(...wakeups.shift());
+assert.equal(nativeCaption(oldDuplicate), 'Depth Scanner 2');
+assert.equal(nativeCaption(sequel), 'Depth Scanner 2');
+assert.equal(nativeCaption(sequelDuplicate), 'My updated title');
+assert.equal(nativeCaption(manual), 'My Depth Scanner');
+assert.equal(nativeCaption(unverified), 'Depth Scanner 2');
+assert.equal(rpc.exports.restoreTitles('0x201').pending, 0);
+""", {"Depth Scanner": "深度扫描", "Depth Scanner 2": "深度扫描新版"},
+                     {"ADBE DepthScanner": "Depth Scanner", "ADBE DepthScanner 2": "Depth Scanner 2"})
+
+    def test_numeric_registered_title_without_translation_does_not_shadow_old_duplicates(self):
+        run_injected(self, r"""
+rpc.exports.setpaused(false);
+const duplicate = makePane({caption: 'Depth Scanner 2'}, effectPath('ADBE DepthScanner'));
+const sequel = makePane({caption: 'Depth Scanner 2'}, effectPath('ADBE DepthScanner 2'));
+[duplicate, sequel].forEach(pane => getName(pane));
+assert.deepEqual(nativeWrites, [[duplicate.base, '深度扫描 2']]);
+assert.equal(nativeCaption(sequel), 'Depth Scanner 2');
+""", {"Depth Scanner": "深度扫描"},
+                     {"ADBE DepthScanner": "Depth Scanner", "ADBE DepthScanner 2": "Depth Scanner 2"})
 
     def test_live_layout_mismatch_and_absent_module_are_distinct_and_install_no_hook(self):
         cases = (

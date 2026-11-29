@@ -143,7 +143,7 @@ def resolve_effect_name_instance(
     return hit + suffix
 
 
-def merge_into_store(store, table: Dict[str, str]) -> int:
+def merge_into_store(store, table: Dict[str, str], *, path: Optional[str] = None) -> int:
     """把效果名表并进 DictStore 的内置层；返回新增条数。"""
     if not table:
         return 0
@@ -154,6 +154,5 @@ def merge_into_store(store, table: Dict[str, str]) -> int:
             builtin[k] = v
             added += 1
     if added:
-        store._layers["builtin"] = builtin
-        store._invalidate()
+        store.set_builtin(builtin, path=path)
     return added

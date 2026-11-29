@@ -34,7 +34,10 @@ class PluginScopeTest(unittest.TestCase):
         ])
         backend._plugin_selection_changed = mock.Mock()
         self.assertIsNone(backend._effect_scope(CH_PARAM))
-        backend.toggleGroup("continuum")
+        backend.selectNone()
+        self.assertEqual(backend._effect_scope(CH_PARAM), frozenset())
+        backend.toggleGroup("sapphire-render")
+        backend.toggleGroup("sapphire-lighting")
         self.assertEqual([g.group_id for g in backend._inv.selected()],
                          ["sapphire-render", "sapphire-lighting"])
         for channel in (CH_EFFECT, CH_PARAM, CH_ENUM):
@@ -45,9 +48,24 @@ class PluginScopeTest(unittest.TestCase):
             self.assertFalse(backend._effect_in_scope("", channel))
         backend.selectAll()
         self.assertIsNone(backend._effect_scope(CH_PARAM))
-        backend.selectNone()
-        self.assertEqual(backend._effect_scope(CH_PARAM), frozenset())
-        self.assertEqual(backend._plugin_selection_changed.call_count, 3)
+        self.assertEqual(backend._plugin_selection_changed.call_count, 4)
+
+    def test_select_all_retains_manual_builtin_selection(self):
+        backend = AppBackend.__new__(AppBackend)
+        QObject.__init__(backend)
+        sapphire = group("sapphire", "Sapphire", "Boris FX", "S_Glow")
+        sapphire.selected = False
+        adobe = group("effects", "Effects", "Adobe", "ADBE Fill")
+        adobe.files[0].path = r"C:\AE\Plug-ins\Effects\Fill.aex"
+        self.assertTrue(adobe.builtin_adobe)
+        backend._inv = Inventory(groups=[sapphire, adobe])
+        backend._plugin_selection_changed = mock.Mock()
+
+        for manual_selection in (False, True):
+            adobe.selected = manual_selection
+            backend.selectAll()
+            self.assertTrue(sapphire.selected)
+            self.assertEqual(adobe.selected, manual_selection)
 
     def test_atomic_payload_filters_shared_words_on_real_lookup_functions(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

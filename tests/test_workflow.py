@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from core.dictstore import DictStore  # noqa: E402
 from core.effects import load_effect_names, resolve_effect_name  # noqa: E402
 from core.inventory import Inventory, PluginGroup  # noqa: E402
-from core.pipl import PluginInfo, read_plugin  # noqa: E402
+from core.nameeditor import EffectNameLookup, collect_rows  # noqa: E402
+from core.pipl import PiplString, PluginInfo, read_plugin  # noqa: E402
 from core.workflow import build_effect_mapping, preflight  # noqa: E402
 
 
@@ -30,6 +31,18 @@ def make_aex(name: str, match: str, pad: int = 0) -> bytes:
 
 
 class TestEffectNames(unittest.TestCase):
+    def test_effect_name_lookup_accepts_unique_legacy_whitespace(self):
+        lookup = EffectNameLookup({" BCC+Infrared": "BCC+红外", "BCC Infrared": "BCC 红外"})
+        self.assertEqual(lookup.get("BCC+Infrared"), "BCC+红外")
+        self.assertEqual(lookup.source_key("bcc+infrared"), " BCC+Infrared")
+        self.assertEqual(lookup.get("BCC Infrared"), "BCC 红外")
+        self.assertIsNone(lookup.get("Infrared"))
+
+    def test_effect_name_lookup_keeps_exact_keys_and_rejects_ambiguous_aliases(self):
+        lookup = EffectNameLookup({"BCC+Infrared": "BCC+红外", " bcc+infrared ": "另一条译名"})
+        self.assertEqual(lookup.get("BCC+Infrared"), "BCC+红外")
+        self.assertIsNone(lookup.get("bcc+infrared"))
+
     def test_resolve_direct(self):
         self.assertEqual(resolve_effect_name("Blur", "", {"Blur": "模糊"}), "模糊")
 
@@ -136,6 +149,61 @@ class TestWorkflow(unittest.TestCase):
         store.set_builtin({"Amount": "数量"})
         m = build_effect_mapping(store)
         self.assertEqual(m.get("Amount"), "数量")
+
+    def test_name_editor_and_runtime_use_the_same_packaged_sapphire_titles(self):
+        inv = Inventory(groups=[PluginGroup(group_id="v", label="Names", files=[
+            PluginInfo(path="S_Blur.aex", file_name="S_Blur.aex", display_name="S_Blur",
+                       match_name="S_Blur", name_origin="pipl"),
+            PluginInfo(path="Blur.aex", file_name="Blur.aex", display_name="Blur",
+                       match_name="Plain Blur", name_origin="pipl"),
+        ])])
+        store = DictStore()
+        mapping = build_effect_mapping(store)
+        by_name = {row.en: row for row in collect_rows(inv, store)}
+        self.assertEqual(mapping.get("S_Blur"), "S_模糊")
+        self.assertEqual(by_name["S_Blur"].zh, mapping["S_Blur"])
+        self.assertNotIn("Blur", mapping)
+        self.assertEqual(by_name["Blur"].zh, "")
+
+        store.set_user({" s_blur ": "S_用户模糊"}, locked=True)
+        locked = {row.en: row for row in collect_rows(inv, store)}
+        self.assertEqual(locked["S_Blur"].zh, "S_用户模糊")
+        self.assertTrue(locked["S_Blur"].locked)
+
+        store.include_packaged_effect_names = False
+        store.set_user({" Blur ": "用户模糊"}, locked=True)
+        cleared = {row.en: row for row in collect_rows(inv, store)}
+        self.assertEqual(cleared["S_Blur"].zh, "")
+        self.assertEqual(cleared["Blur"].zh, "用户模糊")
+        self.assertTrue(cleared["Blur"].locked)
+
+    def test_selected_catalog_keeps_verified_bcc_names_and_ignores_filename_only(self):
+        continuum = PluginGroup(group_id="bcc", label="Continuum (2 个效果)", selected=True, files=[
+            PluginInfo(path="unverified.aex", file_name="unverified.aex", display_name="BCC 2D Particles",
+                       match_name="Unverified", name_origin="filename"),
+            PluginInfo(path="particles.aex", file_name="particles.aex", display_name="BCC 2D Particles",
+                       match_name="BCC32D Particles", name_origin="pipl",
+                       strings=[PiplString("name", "eman", 8, 24, b"BCC 2D Particles")]),
+            PluginInfo(path="particles2.aex", file_name="particles2.aex", display_name="BCC 2D Particles",
+                       match_name="BCC32D Particles variant", name_origin="pipl",
+                       strings=[PiplString("name", "eman", 8, 16, b"BCC 2D Particles")]),
+            PluginInfo(path="placeholder.aex", file_name="placeholder.aex", display_name="BCCPlaceholder",
+                       name_origin="filename"),
+        ])
+        excluded = PluginGroup(group_id="other", label="Another suite", files=[
+            PluginInfo(path="color.aex", file_name="color.aex", display_name="BCC 3 Way Color Grade",
+                       match_name="BCC6ThreeWayCC", name_origin="pipl"),
+        ])
+        inv = Inventory(groups=[continuum, excluded])
+        store = DictStore()
+        full = {row.en: row for row in collect_rows(inv, store)}
+        self.assertFalse(full["BCCPlaceholder"].name_verified)
+        self.assertTrue(full["BCC 3 Way Color Grade"].name_verified)
+        rows = collect_rows(inv, store, groups=inv.selected(), verified_only=True)
+        self.assertEqual([(row.en, row.match_name) for row in rows],
+                         [("BCC 2D Particles", "BCC32D Particles")])
+        self.assertEqual(rows[0].extra_files, 2)
+        self.assertEqual(rows[0].slot, 16)
 
 
 if __name__ == "__main__":

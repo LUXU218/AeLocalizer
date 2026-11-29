@@ -272,7 +272,7 @@ Item {
                         implicitHeight: 1
                         color: Theme.borderSoft
                     }
-                    RowLayout {
+                    ColumnLayout {
                         Layout.fillWidth: true
                         Layout.margins: Theme.spaceSm
                         Layout.leftMargin: page.panePadding
@@ -280,39 +280,52 @@ Item {
 
                         Text {
                             Layout.fillWidth: true
+                            visible: text.length > 0
                             text: page.backend ? page.backend.aiDraftSummary : ""
                             color: Theme.textOnBgSecondary
                             font.family: Theme.fontFamily
                             font.pixelSize: Theme.fontSmall
-                            elide: Text.ElideRight
-                            Basic.ToolTip.visible: truncated && summaryHover.hovered
-                            Basic.ToolTip.text: text
-                            HoverHandler { id: summaryHover }
+                            wrapMode: Text.Wrap
                         }
 
-                        Button {
-                            objectName: "discardDraftButton"
-                            text: "丢弃"
-                            quiet: true
-                            Layout.minimumWidth: 70
-                            Layout.preferredHeight: 34
-                            enabledButton: page.backend && page.backend.aiDraftCount > 0
-                            onClicked: {
-                                drafts.commitActiveEdit()
-                                page.backend.discardDraft()
+                        RowLayout {
+                            Layout.alignment: Qt.AlignRight
+                            spacing: Theme.spaceSm
+
+                            Button {
+                                objectName: "discardDraftButton"
+                                text: "丢弃"
+                                quiet: true
+                                Layout.minimumWidth: 70
+                                Layout.preferredHeight: 34
+                                enabledButton: page.backend && !page.backend.busy && page.backend.aiDraftCount > 0
+                                onClicked: page.backend.discardDraft()
                             }
-                        }
 
-                        Button {
-                            objectName: "acceptDraftButton"
-                            text: "全部接受"
-                            primary: true
-                            Layout.minimumWidth: 96
-                            Layout.preferredHeight: 34
-                            enabledButton: page.backend && page.backend.aiDraftCount > 0
-                            onClicked: {
-                                drafts.commitActiveEdit()
-                                page.backend.acceptDraft()
+                            Button {
+                                objectName: "retryDraftButton"
+                                text: "重试待处理"
+                                visible: page.backend && page.backend.aiDraftCanRetry
+                                enabledButton: visible && !page.backend.busy
+                                onClicked: {
+                                    drafts.commitActiveEdit()
+                                    page.saveApiKey()
+                                    page.backend.retryDraft()
+                                }
+                            }
+
+                            Button {
+                                objectName: "acceptDraftButton"
+                                readonly property int readyCount: page.backend ? page.backend.aiDraftAcceptableCount : 0
+                                text: readyCount > 0 ? "接受 " + readyCount + " 条" : "接受译文"
+                                primary: true
+                                Layout.minimumWidth: 96
+                                Layout.preferredHeight: 34
+                                enabledButton: page.backend && !page.backend.busy && readyCount > 0
+                                onClicked: {
+                                    drafts.commitActiveEdit()
+                                    page.backend.acceptDraft()
+                                }
                             }
                         }
                     }

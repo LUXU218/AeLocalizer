@@ -389,6 +389,117 @@ class TestBackend(unittest.TestCase):
         self.b.discardDraft()
         self.assertEqual(self.b.aiDraftCount, 0)
 
+    def test_continuum_draft_keeps_unfinished_names_after_partial_acceptance(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import app.backend as backend_mod
+        from core.ai.client import AIError, ChatClient, ChatResult
+        from core.ai.providers import AIConfig
+        from core.dictstore import DictStore
+        from core.inventory import Inventory, PluginGroup
+        from core.pipl import PluginInfo
+
+        originals = ("BCC 2D Particles", "BCC+Infrared", "BCC+Multi-Star Dissolve", "BCC+Net")
+        plugins = [PluginInfo(path=f"{i}.aex", file_name=f"{i}.aex", display_name=en, name_origin="pipl")
+                   for i, en in enumerate(originals)]
+        with TemporaryDirectory() as scratch, patch.object(backend_mod, "DATA_ROOT", scratch):
+            backend = backend_mod.AppBackend()
+            backend._store.include_packaged_effect_names = False
+            backend._inv = Inventory(ae_version=backend.currentVersion, groups=[
+                PluginGroup("continuum", "Continuum", "Boris FX", plugins, selected=True)
+            ])
+            config = AIConfig(provider="ollama")
+            asked = []
+
+            def request(_, messages):
+                asked.append([row["en"] for row in json.loads(messages[-1]["content"])["items"]])
+                if len(asked) == 1:
+                    raise AIError("翻译服务余额不足。", status=402)
+                return ChatResult('[{"en":"BCC+Net","zh":"BCC+网络"}]')
+
+            def run(work, done, *_args, **_kwargs):
+                done(work())
+
+            with (
+                patch.object(backend, "_ai_config", return_value=config),
+                patch.object(backend, "_run", side_effect=run),
+                patch.object(backend, "_hot_reload_notify"),
+                patch.object(backend_mod.engine, "seen_param_names", return_value=[]),
+                patch.object(ChatClient, "chat", new=request),
+            ):
+                backend.startTranslate()
+                self.assertEqual(backend.aiDraftCount, 4)
+                self.assertEqual(backend.aiDraftAcceptableCount, 2)
+                self.assertIn("余额不足", backend.aiDraftSummary)
+                backend.acceptDraft()
+                self.assertEqual([row["en"] for row in backend.aiDraft], ["BCC+Multi-Star Dissolve", "BCC+Net"])
+                self.assertTrue(backend.aiDraftCanRetry)
+                self.assertIn("余额不足", backend.aiDraftSummary)
+                reloaded = DictStore.load(str(Path(scratch) / "store.json"))
+                self.assertFalse(reloaded.include_packaged_effect_names)
+                self.assertEqual(reloaded.lookup("BCC+Infrared").zh, "BCC+红外")
+                self.assertEqual(reloaded.lookup("BCC 2D Particles").zh, "BCC 2D 粒子")
+                self.assertIsNone(reloaded.lookup("BCC+Net"))
+                backend.saveName("BCC+Multi-Star Dissolve", "BCC+多星溶解")
+                backend.retryDraft()
+                self.assertEqual(backend.aiDraftAcceptableCount, 1)
+                backend.acceptDraft()
+                self.assertEqual(asked, [["BCC+Multi-Star Dissolve", "BCC+Net"], ["BCC+Net"]])
+                self.assertEqual(backend.aiDraftCount, 0)
+                self.assertEqual(backend._store.lookup("BCC+Net").zh, "BCC+网络")
+
+    def test_failed_draft_save_leaves_the_pending_and_accepted_rows_intact(self):
+        from unittest.mock import patch
+
+        en = "Unsaved draft label"
+        rows = [{"en": en, "zh": "草稿译文", "status": "ok"},
+                {"en": "Still pending", "zh": "", "status": "pending"}]
+        with (
+            patch.object(self.b, "_aiDraft", rows),
+            patch.object(self.b._store, "_save_dictionary", side_effect=PermissionError),
+            patch.object(self.b, "_hot_reload_notify") as publish,
+        ):
+            self.b.acceptDraft()
+            self.assertIsNone(self.b._store.lookup(en))
+            self.assertEqual(self.b.aiDraft, rows)
+            publish.assert_not_called()
+
+    def test_effect_name_file_import_survives_reopen(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+
+        import app.backend as backend_mod
+        from core.dictstore import DictStore
+
+        with TemporaryDirectory() as scratch, patch.object(backend_mod, "DATA_ROOT", scratch):
+            source = Path(scratch) / "effect-names.json"
+            source.write_text(json.dumps({"BCC+Infrared": "BCC+红外"}), encoding="utf-8")
+            backend = backend_mod.AppBackend()
+            with patch.object(backend, "_hot_reload_notify") as publish:
+                backend.loadEffects(str(source))
+                publish.assert_called_once()
+            reloaded = DictStore.load(str(Path(scratch) / "store.json"))
+            self.assertEqual(reloaded.lookup("BCC+Infrared").zh, "BCC+红外")
+
+    def test_all_draft_rows_remain_available_for_review(self):
+        from unittest.mock import patch
+
+        rows = [{"en": f"Entry {i}", "zh": "", "status": "pending"} for i in range(410)]
+        with patch.object(self.b, "_aiDraft", rows):
+            self.assertEqual(self.b.aiDraftCount, 410)
+            self.assertEqual(self.b.aiDraft[-1]["en"], "Entry 409")
+
+    def test_live_title_text_limit_matches_the_utf16_renderer(self):
+        from app.backend import _fits_live_effect_title
+
+        self.assertTrue(_fits_live_effect_title("BCC+长效果名" * 9))
+        self.assertTrue(_fits_live_effect_title("🙂" * 256))
+        self.assertFalse(_fits_live_effect_title("🙂" * 257))
+        self.assertFalse(_fits_live_effect_title("Broken\x00title"))
+
     def test_describe_entry(self):
         self.b._store.upsert_user("GlowThreshold", "发光阈值")
         s = self.b.describeEntry("GlowThreshold")

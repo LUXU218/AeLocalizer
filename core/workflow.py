@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List
 
 from .dictstore import DictStore
+from .effects import load_effect_names
 from .encoder import WORLD_UTF8
 from .inventory import Inventory
 
@@ -173,51 +174,22 @@ def preflight(
 # ---------------------------------------------------------------- 效果名映射
 
 def build_effect_mapping(store: DictStore, world: str = WORLD_UTF8) -> Dict[str, str]:
-    """整理 {英文: 译名}，供 .aex 改写用。
-
-    ★ 这里**不做长度裁剪**。原因：映射的键可能是去前缀的短名
-      （"ClampChroma" 11 字节），而真实槽位属于完整名（"S_ClampChroma"
-      13 字节）。预裁剪会用错基准，把「色度限制」砍成「色度」。
-      缩短推迟到 plan_file —— 那里拿得到真实槽位长度。
-
-    ★★ 2026-10-21 重大修正：
-      之前只用词典，导致 Sapphire 287 个效果只汉化了 54 个 ——
-      因为词典里没有 S_ 开头的条目，而 data/effect_names.json
-      有 296 条（键是去掉 S_ 前缀的 "Blur"/"Beauty"）。
-      现在自动合并效果名表，并对每个键额外生成「加 S_ 前缀」的变体，
-      让 plan_file 用完整名也能命中。
-    """
+    """按词典优先级生成完整效果名译文，供编辑器和实时显示共用。"""
     mapping = {key: r.zh for key, r in store.resolve().items() if r.zh}
     if not getattr(store, "include_packaged_effect_names", True):
         return mapping
 
-    # 自动加载仓库自带的效果名表（若存在）
-    try:
-        import json as _json
-        import os as _os
-
-        root = _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__)))
-        tbl_path = _os.path.join(root, "data", "effect_names.json")
-        if _os.path.exists(tbl_path):
-            with open(tbl_path, encoding="utf-8") as f:
-                tbl = _json.load(f)
-            if isinstance(tbl, dict):
-                for k, v in tbl.items():
-                    if not isinstance(k, str) or not isinstance(v, str) or not v:
-                        continue
-                    # 原样
-                    if k not in mapping:
-                        mapping[k] = v
-                    # ★★ Sapphire 形态（2026-10-21 修正）：
-                    #   文件里是 S_XXX，表里键是 XXX、值是纯中文。
-                    #   写进去必须是「S_ + 中文」，否则会丢掉 S_ 前缀，
-                    #   菜单里 287 个效果全变成裸中文（实测踩过）。
-                    full = "S_" + k
-                    if full not in mapping:
-                        mapping[full] = "S_" + v
-    except Exception:
-        pass
-
+    # 自带表收录的是 Sapphire 的短名。补上前缀，避免把 Blur 等短名
+    # 当作其他厂商的效果名或参数名共同应用。
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    table = load_effect_names(os.path.join(root, "data", "effect_names.json"))
+    existing_names = {name.strip().lower() for name in mapping}
+    for en, zh in table.items():
+        full_en = en if en.startswith("S_") else "S_" + en
+        full_zh = zh if zh.startswith("S_") else "S_" + zh
+        # 旧词典可能保存同一名字的空白或大小写变体。默认词不能盖过它。
+        if full_en.strip().lower() not in existing_names:
+            mapping.setdefault(full_en, full_zh)
     return mapping
 
 

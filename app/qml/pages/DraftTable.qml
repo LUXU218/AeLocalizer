@@ -72,9 +72,7 @@ FocusScope {
             Item { Layout.fillWidth: true }
             TableText {
                 visible: rows.count > 0
-                text: table.backend && table.backend.aiDraftCount > rows.count
-                      ? "显示前 " + rows.count + " 条 · 共 " + table.backend.aiDraftCount + " 条"
-                      : rows.count + " 条"
+                text: rows.count + " 条"
                 color: Theme.textSecondary
                 font.pixelSize: Theme.fontSmall
             }
@@ -180,6 +178,7 @@ FocusScope {
                             Layout.fillHeight: true
                             Accessible.name: "译文 " + row.original
                             activeFocusOnTab: true
+                            readOnly: table.backend && table.backend.busy
                             verticalAlignment: TextInput.AlignVCenter
                             color: Theme.textPrimary
                             selectionColor: Theme.accent
@@ -223,11 +222,17 @@ FocusScope {
                                 text: ({
                                     ok: "通过",
                                     glossary_fixed: "术语修正",
+                                    local: "本地译名",
+                                    pending: "待处理",
+                                    conflict: "有冲突",
                                     rejected: "被拒",
                                     untranslated: "未译"
                                 })[row.result] || row.result
-                                tone: row.result === "ok" || row.result === "glossary_fixed"
+                                tone: row.result === "ok" || row.result === "glossary_fixed" || row.result === "local"
                                       ? Theme.success : Theme.danger
+                                Basic.ToolTip.visible: reasonHover.hovered && row.reason.length > 0
+                                Basic.ToolTip.text: row.reason
+                                HoverHandler { id: reasonHover }
                             }
                         }
                     }
