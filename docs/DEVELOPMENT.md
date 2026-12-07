@@ -34,7 +34,7 @@ $env:Path = "<MinGW 13.1 x64 bin 目录>;$env:Path"
     -ZipPath (Join-Path $env:AELOC_DIST 'AeLocalizer-1.0.42-win64.zip')
 ```
 
-整包解压后运行 `AeLocalizer.exe`。保留 `AeLocalizerService.exe`、启动和更新助手及整个 `resources/` 的相对位置。AE 脚本桥接使用编入平台库的 ExtendScript 模板。构建脚本检查归档中的 Qt、WebEngine、QML 和 Python 文件。
+把 ZIP 完整解压到新文件夹后运行 `AeLocalizer.exe`。归档根目录放主程序，兼容旧桌面版更新器的安装路径。保留 `AeLocalizerService.exe`、启动和更新助手及整个 `resources/` 的相对位置。AE 脚本桥接使用编入平台库的 ExtendScript 模板。构建脚本检查归档中的 Qt、WebEngine、QML 和 Python 文件。
 
 `AeLocalizerService.exe --self-check` 读取入口状态，`--command <JSON>` 执行单条命令，`--serve` 独立运行并按行返回 `{ok,data}` 或 `{ok,error}`。三种参数也可通过主 EXE 转发。输入 `exit` 或关闭标准输入会触发退出清理。工作台用 `--serve --client-pid <PID>` 启动服务，让更新助手识别需要等待的同包客户端。正常关窗时先请求停用引擎并恢复原文。已有的 `--ui-pid` 仍可用。
 

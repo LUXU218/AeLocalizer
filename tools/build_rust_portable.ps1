@@ -184,7 +184,8 @@ try {
     try {
         $stamp = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
         foreach ($path in $files) {
-            $entryName = 'AeLocalizer/' + $path.Substring($dist.Length + 1).Replace('\', '/')
+            # The Python desktop updater launches AeLocalizer.exe from the archive root.
+            $entryName = $path.Substring($dist.Length + 1).Replace('\', '/')
             $entry = $archive.CreateEntry($entryName, [IO.Compression.CompressionLevel]::Optimal)
             $entry.LastWriteTime = $stamp
             $destination = $entry.Open()
