@@ -116,7 +116,8 @@ fn data_usage_cache_clearing_and_diagnostic_text() {
 
     let diagnostic = call(&mut app, r#"{"command":"diagnostic"}"#);
     let text = diagnostic["text"].as_str().unwrap();
-    assert!(text.contains("AeLocalizer 1.0.42"), "{text}");
+    let version = format!("AeLocalizer {}", aelocalizer_platform::updater::APP_VERSION);
+    assert!(text.contains(&version), "{text}");
     assert!(text.contains("数据目录"), "{text}");
     assert!(text.contains("选定 AE: 未选"), "{text}");
 }

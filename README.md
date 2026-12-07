@@ -4,7 +4,7 @@ AeLocalizer 是 Windows 上的 After Effects 插件本地化工具。选择需�
 
 项目面向 AE 2021–2026。运行条件和停用说明见 [AE 兼容性说明](docs/COMPATIBILITY.md)。AE 本体、第三方插件和翻译服务均需自行安装或配置。
 
-本分支提供 Windows x64 的 Rust + Slint 桌面版源码。完整解压便携包后双击 `AeLocalizer.exe`，Slint 工作台会启动同目录的 Rust 业务服务。 [Windows x64 便携包](https://github.com/LUXU218/AeLocalizer/releases/tag/v1.0.42)
+本分支提供 Windows x64 的 Rust + Slint 桌面版源码。完整解压便携包后双击 `AeLocalizer.exe`，Slint 工作台会启动同目录的 Rust 业务服务。 [Windows x64 便携包](https://github.com/LUXU218/AeLocalizer/releases/latest)
 
 ## 从源码运行
 

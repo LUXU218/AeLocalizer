@@ -24,7 +24,7 @@ pub use install::{
     user_install_dir,
 };
 
-pub const APP_VERSION: &str = "1.0.42";
+pub const APP_VERSION: &str = "1.0.43";
 pub const DEFAULT_UPDATE_REPOSITORY: &str = "LUXU218/AeLocalizer";
 const SHORT_TIMEOUT: Duration = Duration::from_secs(8);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30);

@@ -25,13 +25,13 @@ New-Item -ItemType Directory -Force $env:AELOC_BUILD,$env:AELOC_DIST,$env:TEMP |
 $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
 $env:CARGO_TARGET_DIR = Join-Path $env:AELOC_BUILD 'guard'
 .\tools\build_guard_host.ps1 -OutputDirectory (Join-Path $env:AELOC_BUILD 'guard-portable') `
-    -Version '1.0.42' -FridaDevKit '<Frida Core 17.29.0 DevKit 目录>'
+    -Version '1.0.43' -FridaDevKit '<Frida Core 17.29.0 DevKit 目录>'
 
 # 将 x64 MinGW-w64 GCC 加入 PATH，继续使用 MSVC Rust 工具链。
 $env:Path = "<MinGW 13.1 x64 bin 目录>;$env:Path"
 .\tools\build_rust_portable.ps1 -OutputDirectory (Join-Path $env:AELOC_DIST 'candidate') `
     -GuardDirectory (Join-Path $env:AELOC_BUILD 'guard-portable') `
-    -ZipPath (Join-Path $env:AELOC_DIST 'AeLocalizer-1.0.42-win64.zip')
+    -ZipPath (Join-Path $env:AELOC_DIST 'AeLocalizer-1.0.43-win64.zip')
 ```
 
 把 ZIP 完整解压到新文件夹后运行 `AeLocalizer.exe`。归档根目录放主程序，兼容旧桌面版更新器的安装路径。保留 `AeLocalizerService.exe`、启动和更新助手及整个 `resources/` 的相对位置。AE 脚本桥接使用编入平台库的 ExtendScript 模板。构建脚本检查归档中的 Qt、WebEngine、QML 和 Python 文件。
