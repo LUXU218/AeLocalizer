@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 
 const src = fs.readFileSync(process.argv[2], 'utf8');
-const extra = process.argv[3] ? JSON.parse(process.argv[3]) : null;
+const draw = JSON.parse(process.argv[3]);
+const extra = process.argv[4] ? JSON.parse(process.argv[4]) : null;
 let next = 0x100000;
 const heap = new Map();
 const allocations = [];
@@ -48,9 +49,9 @@ const context = {
     readByteArray(addr, n) {
       const a = addr.address;
       const lib = {
-        [0x400000 + 0xa93ea4]: 'c5fa11442420',
-        [0x400000 + 0xa93eb5]: 'e8665ee4ff',
-        [0x400000 + 0xa93eba]: '90488b942480000000',
+        [0x400000 + draw.pre_rva]: draw.pre_bytes,
+        [0x400000 + draw.call_rva]: draw.call_bytes,
+        [0x400000 + draw.ret_rva]: draw.ret_bytes,
       };
       if (extra) {
         for (const key of ['pre', 'call', 'ret'])
@@ -101,13 +102,13 @@ function putWide(str) {
   obj.add(24).writeU64(Math.max(str.length, 8));
   return obj;
 }
-function slot(rsp) { return new Pointer(rsp + 0x28); }
+function slot(rsp) { return new Pointer(rsp + draw.arg_slot); }
 function initSlot(rsp, obj) { const h = slot(rsp); h.writePointer(obj); return h; }
-function callPre(tid, rsp, site = 0xa93ea4) {
+function callPre(tid, rsp, site = draw.pre_rva) {
   hooks.get(site).onEnter.call(
     {threadId: tid, context: {rsp: new Pointer(rsp)}});
 }
-function callPost(tid, rsp, site = 0xa93eba) {
+function callPost(tid, rsp, site = draw.ret_rva) {
   hooks.get(site).onEnter.call(
     {threadId: tid, context: {rsp: new Pointer(rsp)}});
 }
@@ -118,8 +119,8 @@ const results = {};
 results.probe_hooks = probeHooks;
 results.object_hooks = objectHooks;
 results.leave_traps = leaveTraps;
-results.pre_callback_type = hookTypes.get(0xa93ea4);
-results.post_callback_type = hookTypes.get(0xa93eba);
+results.pre_callback_type = hookTypes.get(draw.pre_rva);
+results.post_callback_type = hookTypes.get(draw.ret_rva);
 const map = {Amount: '强度', Radius: '半径', Brightness: '亮度'};
 rpc.mode(true, 1);
 rpc.setmap(map);
@@ -139,7 +140,7 @@ results.activeMap = rpc.stats().active;
 commitThenThrow = false;
 const objB = putWide('Radius');
 initSlot(0x910000, objB);
-throwAt.add(0x910028);
+throwAt.add(slot(0x910000).address);
 callPre(2, 0x910000);
 results.beforeBPost = rpc.stats();
 callPost(2, 0x910000);
@@ -159,7 +160,7 @@ throwAt.clear();
 commitThenThrow = true;
 const objC = putWide('Brightness');
 initSlot(0x930000, objC);
-throwAt.add(0x930028);
+throwAt.add(slot(0x930000).address);
 callPre(3, 0x930000);
 results.afterC = rpc.stats();
 callPost(3, 0x930000);

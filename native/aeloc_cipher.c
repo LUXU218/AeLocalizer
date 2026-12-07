@@ -8,7 +8,7 @@
  * python 侧(core/legacy/native_cipher.py)在 DLL 缺失/加载失败时回退纯
  * python 实现 —— 两边输出必须逐字节相同(tests/test_native_cipher.py)。
  *
- * 构建:tools/build_native.py(gcc/clang/cl 均可,-O2)。
+ * 旧版 Python 桌面的构建入口随历史发布源码保留。
  * 导出(64 位):
  *   void aeloc_cipher(const unsigned char* key, size_t key_len,
  *                     const unsigned char* blob, size_t blob_len,

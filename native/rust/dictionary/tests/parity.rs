@@ -346,10 +346,8 @@ fn python_baseline_reads_rust_pack_projection_state_and_dat() {
 
     let python = std::env::var_os("AELOC_PARITY_PYTHON")
         .expect("set AELOC_PARITY_PYTHON to a Python executable");
-    let project = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .ancestors()
-        .nth(3)
-        .unwrap();
+    let project = std::env::var_os("AELOC_PARITY_PY_SOURCE")
+        .expect("set AELOC_PARITY_PY_SOURCE to the historical checkout with core/dictpack");
     let output = std::process::Command::new(python)
         .current_dir(project)
         .env("PYTHONDONTWRITEBYTECODE", "1")

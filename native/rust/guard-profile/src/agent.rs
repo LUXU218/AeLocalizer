@@ -1,8 +1,7 @@
 //! Production profile pipeline and rendered Frida agent source.
 //!
-//! The JS template is extracted verbatim from `runtime/param_draw_hook.py` by
-//! this crate's build script; only the same placeholder substitutions the
-//! Python runtime performs are applied here.
+//! The parameter draw agent is compiled into the guard. Rendering fills its
+//! placeholders from the verified host profiles and the active dictionary.
 
 use std::path::{Path, PathBuf};
 
@@ -17,7 +16,7 @@ use crate::{
     },
 };
 
-pub const PARAM_DRAW_HOOK_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/param_draw_hook.js"));
+pub const PARAM_DRAW_HOOK_JS: &str = include_str!("param_draw_hook.js");
 
 #[derive(Debug, Clone)]
 pub struct ProductionProfiles {

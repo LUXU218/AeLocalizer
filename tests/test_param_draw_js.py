@@ -1,9 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Actual ParamDrawHook JS pair behavior (pre/post, pending, wrong RSP, OFF).
-
-Skipped if node is unavailable; the parent's Windows Python host used for the
-real App tests has node (probe_draw_lifetime.mjs).
-"""
+"""Exercise draw-agent attachment and restoration using simulated pointers."""
 import json
 import os
 import shutil
@@ -12,17 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from runtime import param_draw_hook as pdh
-from runtime import build_profile as bp
-
-AE2025_LIB = (r"C:\Program Files\Adobe\Adobe After Effects 2025"
-              r"\Support Files\AfterFXLib.dll")
-
-
-def _profile():
-    if not os.path.exists(AE2025_LIB):
-        raise unittest.SkipTest("AE2025 AfterFXLib.dll unavailable")
-    return bp.draw_candidate(AE2025_LIB, bp.sha256_file(AE2025_LIB))
+GUARD_PROFILE = Path(__file__).resolve().parents[1] / "native/rust/guard-profile"
+AGENT_TEMPLATE = GUARD_PROFILE / "src/param_draw_hook.js"
+DRAW_FIXTURE = GUARD_PROFILE / "tests/fixtures/ae-24.1.0.78.json"
 
 
 class ParamDrawJsTest(unittest.TestCase):
@@ -31,11 +19,8 @@ class ParamDrawJsTest(unittest.TestCase):
         if not node:
             self.skipTest("node unavailable")
         harness = Path(__file__).with_name("js") / "checkbox_attach_harness.mjs"
-        with tempfile.TemporaryDirectory(prefix="aeloc_checkbox_attach_") as td:
-            template = Path(td) / "candidate.js"
-            template.write_text(pdh.JS, encoding="utf-8")
-            proc = subprocess.run([node, str(harness), str(template)], capture_output=True,
-                                  text=True, encoding="utf-8", timeout=20)
+        proc = subprocess.run([node, str(harness), str(AGENT_TEMPLATE)], capture_output=True,
+                              text=True, encoding="utf-8", timeout=20)
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
 
     def test_pre_post_pending_lifetime_and_off(self):
@@ -48,10 +33,10 @@ class ParamDrawJsTest(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("node unavailable")
-        prof = _profile()
+        prof = json.loads(DRAW_FIXTURE.read_text(encoding="utf-8"))["draw"]
         extra_site = {key: prof[key] for key in ("pre_bytes", "call_bytes", "ret_bytes")}
         extra_site.update(pre_rva=0xD03855, call_rva=0xD03866, ret_rva=0xD0386B)
-        src = (pdh.JS.replace("__MAP__", json.dumps({"Amount": "强度"}))
+        src = (AGENT_TEMPLATE.read_text(encoding="utf-8").replace("__MAP__", json.dumps({"Amount": "强度"}))
                .replace("__EXTRA_SITES__", json.dumps([extra_site] if extra else []))
                .replace("__TEXT__", "null")
                .replace("__PRE_RVA__", hex(prof["pre_rva"]))
@@ -68,7 +53,7 @@ class ParamDrawJsTest(unittest.TestCase):
             harness = os.path.join(os.path.dirname(__file__), "js",
                                    "param_pair_harness.mjs")
             try:
-                args = [node, "--expose-gc", harness, js]
+                args = [node, "--expose-gc", harness, js, json.dumps(prof)]
                 if extra:
                     args.append(json.dumps(extra_site))
                 proc = subprocess.run(args,

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Behavioral tests for the dvaui text hook JS (textEnter/textLeave).
 
-The real JS is extracted from runtime/param_draw_hook.py and executed under
-node against a fake wstring/heap model (no Frida, no AE).  Covers inline/heap
+Node executes the real guard agent against a simulated wstring and heap.
+The checks cover inline/heap
 replacement+restore, capacity/invalid skips, no-map, WANT-off, write faults,
 re-entry guard and the restore-time pointer/len/cap recheck.
 """
@@ -12,8 +12,9 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from pathlib import Path
 
-from runtime import param_draw_hook as pdh
+AGENT_TEMPLATE = Path(__file__).resolve().parents[1] / "native/rust/guard-profile/src/param_draw_hook.js"
 
 SIM = r"""
 var T_HITS=0,T_REPLACED=0,T_SKIP_CAP=0,T_SKIP_INVALID=0,T_ERR=0,T_LAST="";
@@ -228,10 +229,13 @@ class DvauiTextJsTest(unittest.TestCase):
         # paintEnter 现在还会把见到的标签记进补词采集（noteSeen/noteEnum/
         # noteMiss/noteApplied）。这些函数在生产脚本里是全局的，抽取子集运行
         # 时必须一起带上，否则 ReferenceError。
-        funcs = "\n".join([pdh.observe_js(),
-                           _extract(pdh.JS, "paintEnter"),
-                           _extract(pdh.JS, "textEnter"),
-                           _extract(pdh.JS, "textLeave")])
+        source = AGENT_TEMPLATE.read_text(encoding="utf-8")
+        observe_start = source.index("// <<AELOC_OBSERVE_START>>")
+        observe_end = source.index("// <<AELOC_OBSERVE_END>>")
+        funcs = "\n".join([source[observe_start:observe_end],
+                           _extract(source, "paintEnter"),
+                           _extract(source, "textEnter"),
+                           _extract(source, "textLeave")])
         body = (SIM.replace("__FUNCS__", funcs)
                    .replace("__TEXT__", json.dumps(text))
                    .replace("__MAP__", json.dumps(

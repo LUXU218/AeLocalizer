@@ -50,27 +50,9 @@ cargo tree --locked --manifest-path native/rust/Cargo.toml -p aelocalizer-deskto
 
 首次正常启动可把旧 Python 版的词典、设置、选择、搜索配置、加密密钥、专属下拉覆盖、按版本保存的模块哈希和 UTF-8 修复层备份复制到 `%LOCALAPPDATA%\AeLocalizer-Rust`。两份配置之后各自保存。进行自动补译验收时，使用独立用户数据目录的正常启动流程和本地模拟服务。旧 Python 版和 Rust 便携包应顺序使用，在其中一版停止引擎并恢复原文后再启动另一版的引擎。
 
-## 旧 Python 桌面版的构建流程
+旧 Python 版 1.0.42 的源码和原构建步骤保存在历史发布提交。 [Python 1.0.42 源码](https://github.com/LUXU218/AeLocalizer/tree/e08da55d1e0cfa8f36c5dbaf0cc1d9c75839cd74)
 
-此流程用于复现或维护已发布的 1.0.42 Python 版本。在对应源码目录创建 Python 3.12 虚拟环境，安装依赖，再把 Python Frida 安装到 `.runtime-deps`。从源码启动时，单独用该解释器运行 `tools/build_rust.py` 后执行 `-m app.main`。
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
-.\.venv\Scripts\python.exe -m pip install --target .runtime-deps -r requirements-runtime.txt
-.\.venv\Scripts\python.exe tools/build_exe.py
-```
-
-打包机需要将 64 位 MinGW-w64 GCC 的 `bin` 目录加入 `PATH`，用于编译开机待机程序和全量枚举使用的宿主身份模块。默认输出为 `dist/AeLocalizer/`。分发时请压缩整个目录，保留 `AeLocalizer.exe`、`AeLocalizerStartup.exe` 和 `_internal/` 的相对位置。
-
-打包命令会调用 Cargo 重建 `core/_rust_core.pyd`。Rust 业务代码在 `native/rust/src/`，Python 扩展在 `native/rust/python/`。仅运行 Rust 业务测试时无需安装 Qt 或 Python 依赖。
-
-```powershell
-cargo test --locked --manifest-path native/rust/Cargo.toml -p aelocalizer-core
-```
-
-使用 64 位 MinGW-w64 GCC 时，可运行 `python tools/build_native.py` 构建 `native/` 下的可选辅助 DLL。`native/utf8fixer/` 中保留修复组件的源码。构建该组件时，请从 [Adobe After Effects 开发者站点](https://developer.adobe.com/after-effects/) 自行取得适当版本的 SDK，按本地工具链配置头文件和构建工具。
+构建 `native/utf8fixer/` 中的 UTF-8 修复组件时，请获取对应版本的 After Effects SDK，并按本地工具链配置头文件。 [Adobe After Effects 开发者站点](https://developer.adobe.com/after-effects/)
 
 ## 本地测试
 
@@ -78,15 +60,24 @@ Rust 服务入口在 `native/rust/desktop/src/main.rs`。Slint 窗口、托盘�
 
 应用的离线回归工具和用法见 [回归记录校验器](SGLOW_REGRESSION.md)。
 
-测试请使用独立的数据根目录。修改 Rust 工作台或平台功能时，按影响范围运行对应 crate 的测试。维护正式版 Python 实现时，先用该解释器运行 `tools/build_rust.py`，再按以下示例选择遗留测试。
+测试请使用独立的数据根目录，按改动范围运行对应 crate 的测试。下例运行桌面服务和 Windows 平台的测试。
 
 ```powershell
 $env:AELOC_DATA_ROOT = Join-Path $PWD '.test-scratch\data'
-$env:QT_QPA_PLATFORM = 'offscreen'
-.\.venv\Scripts\python.exe -m unittest tests.test_window_geometry tests.test_updater tests.test_panel_integration
+cargo test --locked --manifest-path native/rust/Cargo.toml -p aelocalizer-desktop -p aelocalizer-platform
 ```
 
-需要真实 AE、专用旧词典或编译产物的用例，依各用例的前置条件启用。JavaScript 回归用例需要 Node.js。
+参数显示代理的模拟测试使用 Python 和 Node.js，从守卫直接读取 `param_draw_hook.js`。需要真实 AE、专用旧词典或编译产物的用例，依各用例的前置条件启用。
+
+```powershell
+py -3 -m unittest tests.test_param_draw_js tests.test_paint_channels tests.test_dvaui_text_js
+```
+
+词典的可选交叉验证使用历史 Python 参考实现。把 `AELOC_PARITY_PY_SOURCE` 设为参考源码目录，把 `AELOC_PARITY_PYTHON` 设为已安装 `cryptography` 的解释器。可用同一参考源码运行 `native/rust/dictionary/tests/fixtures/generate.py` 重建合成夹具。 [参考源码提交](https://github.com/LUXU218/AeLocalizer/tree/7df770a5922ca1e296c39e4675279de3bbc08fef)
+
+```powershell
+cargo test --locked --manifest-path native/rust/Cargo.toml -p aelocalizer-dictionary python_baseline_reads_rust_pack_projection_state_and_dat -- --ignored
+```
 
 ## 迁移本地数据
 
@@ -97,8 +88,6 @@ $env:QT_QPA_PLATFORM = 'offscreen'
 | `AELOC_LEGACY_DICT_KEY` | 迁移旧词典时本地提供对应的格式密钥，让兼容读写沿用旧格式参数 |
 | `AELOC_LEGACY_AES_MASTER_HEX` | 导入 LXAE2 词典时，本地提供 32 字节主密钥的十六进制表示 |
 | `AELOC_LEGACY_ENUM_PATH` | 指定已有下拉值词典的本地文件位置 |
-| `AELOC_LEGACY_GUARD_PATH` | 指定旧守护脚本的位置，供迁移时检查旧进程锁 |
-| `AELOC_LEGACY_TEST_LOADER` | 本地交叉验证用的旧词典读取脚本路径 |
 
 需要迁移旧词典时，请先备份原文件，并给迁移进程配置对应的格式密钥。新数据目录可以直接使用仓库版本的默认格式参数。
 

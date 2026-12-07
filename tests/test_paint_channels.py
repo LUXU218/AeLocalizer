@@ -1,29 +1,15 @@
-import json, subprocess, sys, unittest, tempfile, shutil
-from unittest import mock
+import json
+import shutil
+import subprocess
+import tempfile
+import unittest
 from pathlib import Path
-ROOT=Path(__file__).resolve().parents[1]
-sys.path.insert(0,str(ROOT))
-from runtime import build_profile as bp, param_draw_hook as ph
-from tests.ae_module_fixtures import is_ae_26_3_0_87
+
+AGENT_TEMPLATE = Path(__file__).resolve().parents[1] / "native/rust/guard-profile/src/param_draw_hook.js"
 
 class PaintTests(unittest.TestCase):
-    def test_popup_layouts_come_from_six_verified_getters(self):
-        for year,offset in [(2021,0x158),(2022,0x1a0),(2023,0x1c0),
-                            (2024,0x1c0),(2025,0x178),(2026,0x180)]:
-            p=Path(r'C:\Program Files\Adobe')/f'Adobe After Effects {year}'/'Support Files/dvaui.dll'
-            local = year == 2026 and is_ae_26_3_0_87(p)
-            if local:
-                with self.assertRaises(bp.BuildMismatch):
-                    bp.popup_draw_profile(p)
-            profile = bp.popup_draw_profile(p, allow_unknown=local)
-            self.assertEqual(profile['verified_build'], not local)
-            self.assertEqual(profile['text_offset'],offset)
-            self.assertEqual(len(profile['draw_exports']),2)
-        with mock.patch.dict(bp.VERIFIED_DVAUI,{},clear=True):
-            with self.assertRaises(bp.BuildMismatch):bp.popup_draw_profile(p)
-
     def test_real_js_paint_restoration_channels_and_drain(self):
-        src=ph.JS
+        src = AGENT_TEMPLATE.read_text(encoding="utf-8")
         layout={'text_offset':0x100,'len_offset':16,'cap_offset':24,
                 'inline_capacity':7,'draw_export':'static','source_draw_export':'source',
                 'source_draw_bytes':'dd','source_class':'.?AVCECStaticTextElement@internal@ecp@@'}
@@ -45,5 +31,4 @@ class PaintTests(unittest.TestCase):
         self.assertEqual(p.returncode,0,p.stderr+p.stdout)
 
 if __name__=='__main__':
-    from unittest import mock
     unittest.main(verbosity=2)

@@ -6,7 +6,7 @@ license = "MIT"
 publish = false
 
 [workspace]
-members = ["python", "dictionary", "translation", "platform", "panels", "engine", "engine-api", "desktop", "workbench", "shell"]
+members = ["dictionary", "translation", "platform", "panels", "engine", "engine-api", "desktop", "workbench", "shell"]
 exclude = ["guard-core", "guard-profile", "popup-scan"]
 resolver = "3"
 

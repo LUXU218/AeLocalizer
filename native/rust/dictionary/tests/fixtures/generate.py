@@ -9,7 +9,7 @@ import zlib
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[4]))
+sys.path.insert(0, str(Path(os.environ["AELOC_PARITY_PY_SOURCE"]).resolve(strict=True)))
 os.environ.pop("AELOC_LEGACY_DICT_KEY", None)
 
 from core.dictpack import build_pack

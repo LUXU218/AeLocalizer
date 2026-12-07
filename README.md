@@ -36,13 +36,12 @@ AeLocalizer 是 Windows 上的 After Effects 插件本地化工具。选择需�
 | --- | --- |
 | `native/rust/workbench/` | Slint 工作台、系统托盘和快捷键 |
 | `native/rust/desktop/` | 独立 Rust 业务服务及逐行 JSON 命令 |
-| `app/`、`core/`、`runtime/` | 遗留 Python / Qt 工作台、业务和汉化引擎 |
 | `native/` | 本机辅助库及 UTF-8 修复组件源码 |
-| `native/rust/` | Rust 桌面入口、守卫、业务与 Windows 平台库，以及旧 Python 版使用的扩展 |
+| `native/rust/` | Rust 桌面入口、守卫、业务与 Windows 平台库 |
 | `jsx/` | AE 内运行的 ExtendScript 桥接脚本 |
 | `data/` | 应用自带的词条数据 |
 | `spec/` | 词典包格式规范 |
-| `tests/` | 测试及合成夹具 |
+| `tests/` | 回归校验工具与 JavaScript 模拟测试 |
 
 构建、测试和旧词典迁移见 [开发指南](docs/DEVELOPMENT.md)。版本记录见 [CHANGELOG](CHANGELOG.md)，依赖的来源和许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
 
