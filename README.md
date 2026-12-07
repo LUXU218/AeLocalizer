@@ -4,7 +4,15 @@ AeLocalizer 是 Windows 上的 After Effects 插件本地化工具。选择需�
 
 项目面向 AE 2021–2026。运行条件和停用说明见 [AE 兼容性说明](docs/COMPATIBILITY.md)。AE 本体、第三方插件和翻译服务均需自行安装或配置。
 
-本分支提供 Windows x64 的 Rust + Slint 桌面版源码。完整解压便携包后双击 `AeLocalizer.exe`，Slint 工作台会启动同目录的 Rust 业务服务。 [Windows x64 便携包](https://github.com/LUXU218/AeLocalizer/releases/latest)
+## 下载与升级
+
+当前 Windows x64 正式版为 **1.0.43**，采用 Rust 后端和 Slint 工作台。
+
+首次安装时，下载 `AeLocalizer-1.0.43-win64.zip`，完整解压到新文件夹后运行 `AeLocalizer.exe`。 [下载 Windows x64 便携包](https://github.com/LUXU218/AeLocalizer/releases/download/v1.0.43/AeLocalizer-1.0.43-win64.zip)
+
+已安装 Python 或 Rust 版 1.0.42 的用户可在「设置 → 更新」中检查、下载并安装新版。
+
+发布页提供更新说明和 SHA-256 校验文件。 [v1.0.43 发布页](https://github.com/LUXU218/AeLocalizer/releases/tag/v1.0.43)
 
 ## 从源码运行
 
@@ -20,7 +28,7 @@ AeLocalizer 是 Windows 上的 After Effects 插件本地化工具。选择需�
 - **面板与脚本**支持扫描兼容的 CEP 面板与明文 JSX，读取词条后可手动编辑、翻译、预览和恢复。明文 JSX 可导出汉化副本。带签名的第三方 CEP 可借助 Adobe 官方 ZXPSignCmd 安装独立汉化副本。
 - **外观**可选择本地图片或视频，调整画面、主题和字体。从旧版迁入实时场景配置时，工作台使用主题背景。
 - **开机自动启动**在「设置 → 常规 → 启动」中开启，默认关闭。登录时启动助手等待 AE 编辑窗口。上次选择了「转入后台」时，工作台尝试在托盘恢复汉化。两分钟后仍未确认就绪，托盘提示「自动恢复超时，点击查看」。
-- **更新**默认读取本仓库的 GitHub Releases。在「设置 → 更新」检查版本、下载并校验更新包。也可填写其他公开仓库，留空恢复官方更新源。
+- **更新源**默认使用本仓库的 GitHub Releases。可在「设置 → 更新」填写其他公开仓库，留空恢复官方更新源。
 
 ## 源码与开发
 
