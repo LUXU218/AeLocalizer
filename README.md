@@ -4,13 +4,11 @@ AeLocalizer 是 Windows 上的 After Effects 插件本地化工具。选择需�
 
 项目面向 AE 2021–2026。运行条件和停用说明见 [AE 兼容性说明](docs/COMPATIBILITY.md)。AE 本体、第三方插件和翻译服务均需自行安装或配置。
 
-本分支提供 Windows x64 的 Rust + Slint 桌面试用版源码。完整解压构建出的便携包后双击 `AeLocalizer.exe`，Slint 工作台会启动同目录的 Rust 业务服务。
-
-Python 桌面正式版 1.0.42 可从 GitHub 下载。 [GitHub Release](https://github.com/LUXU218/AeLocalizer/releases/tag/v1.0.42)
+本分支提供 Windows x64 的 Rust + Slint 桌面版源码。完整解压便携包后双击 `AeLocalizer.exe`，Slint 工作台会启动同目录的 Rust 业务服务。 [Windows x64 便携包](https://github.com/LUXU218/AeLocalizer/releases/tag/v1.0.42)
 
 ## 从源码运行
 
-按 [Rust 便携包构建说明](docs/DEVELOPMENT.md#rust-x64-便携包) 配置工具链，构建后运行输出目录里的 `AeLocalizer.exe`。默认配置位于 `%LOCALAPPDATA%\AeLocalizer-Rust`。首次启动可从正式版迁入词典和设置。离线测试可用 `AELOC_DATA_ROOT` 隔离数据。自动补译监听用隔离账户的正常启动验证。
+按 [Rust 便携包构建说明](docs/DEVELOPMENT.md#rust-x64-便携包) 配置工具链，构建后运行输出目录里的 `AeLocalizer.exe`。默认配置位于 `%LOCALAPPDATA%\AeLocalizer-Rust`。首次启动可从旧 Python 版迁入词典和设置。离线测试可用 `AELOC_DATA_ROOT` 隔离数据。自动补译监听用隔离账户的正常启动验证。
 
 ## 主要功能
 
@@ -32,7 +30,7 @@ Python 桌面正式版 1.0.42 可从 GitHub 下载。 [GitHub Release](https://g
 | `native/rust/desktop/` | 独立 Rust 业务服务及逐行 JSON 命令 |
 | `app/`、`core/`、`runtime/` | 遗留 Python / Qt 工作台、业务和汉化引擎 |
 | `native/` | 本机辅助库及 UTF-8 修复组件源码 |
-| `native/rust/` | Rust 桌面入口、守卫、业务与 Windows 平台库。正式 1.0.42 使用其中的 Python 扩展 |
+| `native/rust/` | Rust 桌面入口、守卫、业务与 Windows 平台库，以及旧 Python 版使用的扩展 |
 | `jsx/` | AE 内运行的 ExtendScript 桥接脚本 |
 | `data/` | 应用自带的词条数据 |
 | `spec/` | 词典包格式规范 |

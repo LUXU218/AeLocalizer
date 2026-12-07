@@ -12,6 +12,8 @@ Rust 工作区位于 `native/rust/`。`workbench/` 负责 Slint 窗口、交互�
 
 复现同一 ZIP 时固定源码提交、`Cargo.lock`、构建路径、Rust、MSVC、MinGW、Frida DevKit 和 PowerShell 版本。可使用 SHA-256 已核对的同版本守卫目录。两个脚本使用固定的链接选项，便携包按固定顺序和时间戳打包。
 
+公开构建可通过 `CARGO_ENCODED_RUSTFLAGS` 传入 `--remap-path-prefix`，将源码、构建目录和 Cargo 缓存的绝对路径映射为通用路径。发布前检查解包内容与二进制中的本机路径和凭据。
+
 ```powershell
 # 从已经加载 vcvars64.bat 的 PowerShell 运行守卫构建。
 $qa = Join-Path $PWD '.test-scratch\rust-portable'
@@ -23,13 +25,13 @@ New-Item -ItemType Directory -Force $env:AELOC_BUILD,$env:AELOC_DIST,$env:TEMP |
 $env:RUSTUP_TOOLCHAIN = 'stable-x86_64-pc-windows-msvc'
 $env:CARGO_TARGET_DIR = Join-Path $env:AELOC_BUILD 'guard'
 .\tools\build_guard_host.ps1 -OutputDirectory (Join-Path $env:AELOC_BUILD 'guard-portable') `
-    -Version '1.0.42-p3-perf' -FridaDevKit '<Frida Core 17.29.0 DevKit 目录>'
+    -Version '1.0.42' -FridaDevKit '<Frida Core 17.29.0 DevKit 目录>'
 
 # 将 x64 MinGW-w64 GCC 加入 PATH，继续使用 MSVC Rust 工具链。
 $env:Path = "<MinGW 13.1 x64 bin 目录>;$env:Path"
 .\tools\build_rust_portable.ps1 -OutputDirectory (Join-Path $env:AELOC_DIST 'candidate') `
     -GuardDirectory (Join-Path $env:AELOC_BUILD 'guard-portable') `
-    -ZipPath (Join-Path $env:AELOC_DIST 'AeLocalizer-1.0.42-rust-slint-win64.zip')
+    -ZipPath (Join-Path $env:AELOC_DIST 'AeLocalizer-1.0.42-win64.zip')
 ```
 
 整包解压后运行 `AeLocalizer.exe`。保留 `AeLocalizerService.exe`、启动和更新助手及整个 `resources/` 的相对位置。AE 脚本桥接使用编入平台库的 ExtendScript 模板。构建脚本检查归档中的 Qt、WebEngine、QML 和 Python 文件。
@@ -46,9 +48,9 @@ cargo tree --locked --manifest-path native/rust/Cargo.toml -p aelocalizer-workbe
 cargo tree --locked --manifest-path native/rust/Cargo.toml -p aelocalizer-desktop --edges normal,build
 ```
 
-首次正常启动把正式版的词典、设置、选择、搜索配置、加密密钥、专属下拉覆盖、按版本保存的模块哈希和 UTF-8 修复层备份复制到 `%LOCALAPPDATA%\AeLocalizer-Rust`。两份配置之后各自保存。进行自动补译验收时，使用独立用户数据目录的正常启动流程和本地模拟服务。正式 1.0.42 和 Rust 便携包应顺序使用，在其中一版停止引擎并恢复原文后再启动另一版的引擎。
+首次正常启动可把旧 Python 版的词典、设置、选择、搜索配置、加密密钥、专属下拉覆盖、按版本保存的模块哈希和 UTF-8 修复层备份复制到 `%LOCALAPPDATA%\AeLocalizer-Rust`。两份配置之后各自保存。进行自动补译验收时，使用独立用户数据目录的正常启动流程和本地模拟服务。旧 Python 版和 Rust 便携包应顺序使用，在其中一版停止引擎并恢复原文后再启动另一版的引擎。
 
-## 1.0.42 正式版的 Python 构建流程
+## 旧 Python 桌面版的构建流程
 
 此流程用于复现或维护已发布的 1.0.42 Python 版本。在对应源码目录创建 Python 3.12 虚拟环境，安装依赖，再把 Python Frida 安装到 `.runtime-deps`。从源码启动时，单独用该解释器运行 `tools/build_rust.py` 后执行 `-m app.main`。
 

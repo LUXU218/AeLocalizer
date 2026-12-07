@@ -50,8 +50,10 @@ $cargoOptions = @('--locked', '--manifest-path', $manifest)
 if ($Offline) { $cargoOptions += '--offline' }
 $packageOptions = foreach ($package in $packages) { '-p'; $package }
 $originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$rustFlags = @('-C', 'link-arg=/Brepro', '-C', 'strip=debuginfo')
+if ($originalFlags) { $rustFlags = ($originalFlags -split [char]31) + $rustFlags }
 try {
-    $env:CARGO_ENCODED_RUSTFLAGS = @('-C', 'link-arg=/Brepro') -join [char]31
+    $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join [char]31
     foreach ($package in $packages) {
         Write-Host "编译 $package"
         & cargo build @cargoOptions --release --target $target --target-dir $build -p $package --bins

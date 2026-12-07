@@ -32,9 +32,11 @@ if (Test-Path -LiteralPath $OutputDirectory) {
 $cargoOptions = @('build', '--locked', '--release', '--manifest-path', $manifest, '--target', $target)
 if ($Offline) { $cargoOptions += '--offline' }
 $originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$rustFlags = @('-C', 'link-arg=/Brepro', '-C', 'strip=debuginfo')
+if ($originalFlags) { $rustFlags = ($originalFlags -split [char]31) + $rustFlags }
 try {
-    # MSVC normally writes build timestamps and debug records into the PE image.
-    $env:CARGO_ENCODED_RUSTFLAGS = @('-C', 'link-arg=/Brepro', '-C', 'strip=debuginfo') -join [char]31
+    # Keep caller-supplied path remapping and use reproducible MSVC linking.
+    $env:CARGO_ENCODED_RUSTFLAGS = $rustFlags -join [char]31
     & cargo @cargoOptions
     if ($LASTEXITCODE -ne 0) { throw 'Rust guard-host 编译失败。' }
 } finally {
