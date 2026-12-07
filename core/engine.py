@@ -27,6 +27,8 @@ import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Set
 
+from .guardruntime import RUST_GUARD_BINARY, rust_guard, rust_guard_selected
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCALAPPDATA = os.environ.get("LOCALAPPDATA", os.path.expanduser("~"))
 # ★ 2026-10-29: 与 app.backend._resolve_data_root 同一契约 —— 测试/脚本设
@@ -100,8 +102,22 @@ class EngineStatus:
         return self.guard_available and self.dict_available
 
 
+def using_rust_guard(status=None) -> bool:
+    if status is None:
+        status = control_status()
+    if profile_runtime_confirmed(status):
+        return status.get("backend") == "rust"
+    return rust_guard_selected()
+
+
 def find_guard() -> tuple:
     """找 guard_uni 引擎。返回 (路径, 原因)。"""
+    if rust_guard_selected():
+        directory = os.path.join(ROOT, "native", "rust-guard")
+        try:
+            return rust_guard(directory, verify=False), ""
+        except (OSError, ValueError) as error:
+            return "", f"Rust Guard 加载失败：{error}"
     for p in GUARD_SRC_CANDIDATES:
         if os.path.exists(p):
             return p, ""
@@ -110,6 +126,8 @@ def find_guard() -> tuple:
 
 def collect_dir() -> str:
     """引擎把采集到的参数名写在哪（guard_uni 的 OUT_DIR）。"""
+    if using_rust_guard():
+        return os.path.join(DATA_ROOT, "guard_runtime", "out")
     gp, _ = find_guard()
     if gp:
         return os.path.join(os.path.dirname(gp), "out")
@@ -363,6 +381,9 @@ def build_engine_command(
     ★ 打包版（PyInstaller）里 `sys.executable` 是 AeLocalizer.exe 自己 ——
       直接当解释器用会再开一个 GUI。所以走 `--run-guard` 自执行入口。
     """
+    if os.path.basename(guard_path).casefold() == RUST_GUARD_BINARY:
+        return [guard_path, "--data-root", DATA_ROOT, "--engine-dict", dict_dir,
+                "--title-backend", "rust", "--popup-backend", "rust"]
     if getattr(sys, "frozen", False):
         return [sys.executable, "--run-guard", guard_path, mode, str(hold_seconds)]
     return [sys.executable, guard_path, mode, str(hold_seconds)]
@@ -389,6 +410,12 @@ def start_engine(
         return False, "引擎不存在：%s" % guard_path
     if not os.path.isdir(dict_dir):
         return False, "词典目录不存在：%s" % dict_dir
+    rust = os.path.basename(guard_path).casefold() == RUST_GUARD_BINARY
+    if rust:
+        try:
+            rust_guard(os.path.dirname(guard_path))
+        except (OSError, ValueError) as error:
+            return False, f"Rust Guard 加载失败：{error}"
 
     # ★ 术语修正层（term_fix）：旧词典也要补上，升级用户不重建词典即生效。
     #   已是最新时零写入；失败不影响启动（译名退化为旧值，但引擎照常工作）。
@@ -429,9 +456,11 @@ def start_engine(
         return False, "旧参数守护停止流程异常，拒绝双注入；请正常停止后重试"
     if not os.environ.get("AELOC_DATA_ROOT") and guard_locks_alive(DATA_ROOT):
         return False, "检测到旧参数守护 lock 仍活，拒绝启动第二个 guard"
+    if not rust and rust_recovery_pending(control_status()):
+        return False, "Rust 引擎仍有 AE 原文需要恢复，请使用 Rust 入口完成恢复。"
 
     # ★ 哈希校验（拒绝在可疑 AE 上写入）
-    if not skip_hash and ae_root:
+    if not rust and not skip_hash and ae_root:
         try:
             from core.modhash import verify
             vr = verify(ae_root, data_root or DATA_ROOT)
@@ -587,11 +616,9 @@ def _pid_liveness(pid: int) -> Optional[bool]:
 
 
 def guard_lock_path() -> str:
-    """守护单实例锁(<hook>/out/guard.lock,§5.23)。找不到守护脚本返回空。"""
-    gp, _why = find_guard()
-    if not gp:
-        return ""
-    return os.path.join(os.path.dirname(gp), "out", "guard.lock")
+    """读取当前守护输出目录中的单实例锁。"""
+    directory = collect_dir()
+    return os.path.join(directory, "guard.lock") if directory else ""
 
 
 _GUARD_ID_CACHE = None
@@ -659,13 +686,19 @@ def _guard_identity_fast(lock: str):
         return 0
 
 
-def _prime_guard_identity(lock: str, pid: int):
-    ident = _guard_side_identity(lock, pid)
-    if ident is None:
-        return
-    global _GUARD_ID_CACHE
-    with _GUARD_ID_LOCK:
-        _GUARD_ID_CACHE = ident
+def _rust_lock_owner(identity):
+    """核对本配置互斥体和实际运行的 Guard 映像，兼容已运行的其他试用包。"""
+    from .aejsx import exe_of_pid
+
+    _, pid, created, _, image = identity
+    if os.path.normcase(exe_of_pid(pid)) != image:
+        return False
+    bundled = os.path.normcase(os.path.join(ROOT, "native", "rust-guard", RUST_GUARD_BINARY))
+    if image != bundled:
+        status = control_status()
+        if status.get("backend") != "rust" or _control_runtime_identity(status) != (pid, created):
+            return False
+    return _profile_runtime_mutex_exists()
 
 
 def read_guard_lock(stale_ok: bool = False) -> int:
@@ -676,6 +709,7 @@ def read_guard_lock(stale_ok: bool = False) -> int:
     stale_ok=True 供“启动恢复”判断：锁文件时间旧但 PID 仍活，不要重复
     spawn 第二个 guard；普通停止/强杀仍用 stale_ok=False。
     """
+    global _GUARD_ID_CACHE
     lock = guard_lock_path()
     if not lock or not os.path.exists(lock):
         return 0
@@ -701,12 +735,18 @@ def read_guard_lock(stale_ok: bool = False) -> int:
             if not got or got != ident[2]:
                 _clear_guard_identity_cache()
                 return 0
-        if not pid_is_guard(pid):
+        if ident and os.path.basename(ident[4]).casefold() == RUST_GUARD_BINARY:
+            confirmed = _rust_lock_owner(ident)
+        else:
+            confirmed = pid_is_guard(pid)
+        if not confirmed:
             _clear_guard_identity_cache()
             return 0
         # Only a strong sidecar identity may prime the cache. Legacy or
         # malformed sidecars keep full conservative validation every time.
-        _prime_guard_identity(lock, pid)
+        if ident is not None:
+            with _GUARD_ID_LOCK:
+                _GUARD_ID_CACHE = ident
         return pid
     except Exception:
         _clear_guard_identity_cache()
@@ -820,6 +860,21 @@ def _stop_receipt_host_gone(status: dict) -> bool:
     return bool(current and current != created) or _pid_liveness(pid) is False
 
 
+def rust_recovery_pending(status: dict) -> bool:
+    """Keep the last native journal owner until its AE session is settled."""
+    if status.get("backend") != "rust":
+        return False
+    incomplete = any(status.get(key) for key in (
+        "effect_restore_pending", "title_restore_unknown", "popup_restore_unknown"))
+    if status.get("state") == "stopped" and not incomplete:
+        return False
+    host = status.get("native_recovery_host")
+    if host is None and (incomplete or (
+            "native_recovery_host" not in status and status.get("mode") == "on")):
+        host = status.get("host")
+    return (incomplete or host is not None) and not _stop_receipt_host_gone({"host": host})
+
+
 def stop_engine(timeout: float = 12.0) -> tuple:
     """Signal this profile's guard to restore native text and wait for its exit."""
     flag = os.path.join(ENGINE_DICT_DIR, STOP_FLAG)
@@ -854,6 +909,7 @@ def stop_engine(timeout: float = 12.0) -> tuple:
             if expected:
                 restored = (status.get("state") == "stopped" and not status.get("pending")
                             and not status.get("effect_restore_pending")
+                            and not status.get("title_restore_unknown")
                             and not status.get("popup_restore_unknown"))
                 if identity != expected or (not restored and not _stop_receipt_host_gone(status)):
                     return False, "引擎已退出，但未确认 AE 原文已恢复。"
@@ -875,20 +931,22 @@ def prepare_dict(
     effect_scope: Optional[Set[str]] = None,
     scoped_in_payload: bool = False,
     fallback_terms: bool = True,
+    effect_titles: Optional[dict] = None,
 ):
     """在当前配置目录生成引擎词典。"""
     from .enginedict import build_engine_dict
 
+    options = {} if effect_titles is None else {"effect_titles": effect_titles}
     return build_engine_dict(entries, ENGINE_DICT_DIR, drop_keys=drop_keys,
                              effect_scope=effect_scope, scoped_in_payload=scoped_in_payload,
-                             fallback_terms=fallback_terms)
+                             fallback_terms=fallback_terms, **options)
 
 
 def control_dir() -> str:
     return os.path.join(DATA_ROOT, "guard_runtime", "control")
 
 
-def send_control(mode: str, gen: int, host: dict, request_id: str = "") -> bool:
+def send_control(mode: str, gen: int, host: dict, request_id: str = "", *, title=None) -> bool:
     """原子写 managed runtime request.json（不停止/不重启 guard）。"""
     if mode not in ("on", "off", "init", "stop"):
         return False
@@ -904,7 +962,12 @@ def send_control(mode: str, gen: int, host: dict, request_id: str = "") -> bool:
                         "ctime": int(host.get("ctime") or 0),
                         "image": str(host.get("image") or "")},
                "mode": mode}
-        import uuid
+        if title is not None and mode in ("on", "off"):
+            if type(title) is not bool:
+                return False
+            req["channels"] = {"language": mode == "on", "title": title}
+            if title:
+                req["mode"] = "on"
 
         tmp = os.path.join(d, "request.json.tmp.%s.%s"
                            % (os.getpid(), uuid.uuid4().hex))
@@ -966,22 +1029,98 @@ def profile_runtime_confirmed(status=None) -> bool:
     return 0 <= age <= 90 and _proc_creation_time(identity[0]) == identity[1]
 
 
+def _guard_unc_root(text):
+    if not text.startswith("\\\\") or text.startswith("\\\\?\\") or text.startswith("\\\\.\\"):
+        return False
+    return len([part for part in text[2:].split("\\") if part]) == 2
+
+
+def _guard_lock_path(data_root):
+    """Keep in sync with runtime.managed_guard.guard_lock_path and mutex.rs."""
+    path = os.path.abspath(os.fspath(data_root)).replace("/", "\\")
+    text = path.rstrip("\\")
+    if not text:
+        return "\\"
+    drive_root = (
+        len(text) == 2
+        and text[1] == ":"
+        and text[0].isascii()
+        and text[0].isalpha()
+    )
+    if drive_root or _guard_unc_root(text):
+        text += "\\"
+    return text.lower()
+
+
+def _guard_mutex_name_for_path(path):
+    import hashlib
+
+    return "Global\\AeLocalizerManagedGuard-" + hashlib.sha256(
+        path.encode("utf-8")).hexdigest()[:24]
+
+
+def _guard_mutex_name(data_root):
+    return _guard_mutex_name_for_path(_guard_lock_path(data_root))
+
+
+def _guard_root(text):
+    drive_root = (
+        len(text) == 2
+        and text[1] == ":"
+        and text[0].isascii()
+        and text[0].isalpha()
+    )
+    return drive_root or _guard_unc_root(text)
+
+
+def _guard_legacy_lock_paths(data_root):
+    """Old Python/Rust DATA_ROOT spellings whose locks must stay exclusive."""
+    raw = os.fsdecode(os.fspath(data_root)).replace("/", "\\")
+    absolute = os.path.abspath(raw).replace("/", "\\")
+    paths = set()
+
+    def add(text):
+        text = text.rstrip("\\")
+        if not text:
+            paths.add("\\")
+            return
+        if _guard_root(text):
+            base = text + "\\"
+            paths.update((base, base.upper(), base.lower()))
+            return
+        for value in (text, text + "\\"):
+            paths.update((value, value.upper(), value.lower()))
+
+    add(absolute)
+    if raw.endswith("\\") and not absolute.endswith("\\"):
+        add(absolute + "\\")
+    return paths
+
+
+def _guard_mutex_names(data_root):
+    names = [_guard_mutex_name(data_root)]
+    for path in sorted(_guard_legacy_lock_paths(data_root)):
+        name = _guard_mutex_name_for_path(path)
+        if name not in names:
+            names.append(name)
+    return names
+
+
 def _profile_runtime_mutex_exists() -> bool:
     """The running service creates this mutex for its actual configuration directory."""
     import ctypes
-    import hashlib
     from ctypes import wintypes
 
-    profile_hash = hashlib.sha256(os.path.abspath(DATA_ROOT).encode("utf-8")).hexdigest()[:24]
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
     kernel.OpenMutexW.restype = wintypes.HANDLE
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-    handle = kernel.OpenMutexW(0x00100000, False, "Global\\AeLocalizerManagedGuard-" + profile_hash)
-    if not handle:
-        return False
-    kernel.CloseHandle(handle)
-    return True
+    for name in _guard_mutex_names(DATA_ROOT):
+        handle = kernel.OpenMutexW(0x00100000, False, name)
+        if handle:
+            kernel.CloseHandle(handle)
+            return True
+    return False
 
 
 def active_language_session():

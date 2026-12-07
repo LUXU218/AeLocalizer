@@ -1,10 +1,12 @@
 """词典包安全与格式测试。"""
 import io
 import json
+import os
 import sys
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -47,6 +49,28 @@ class TestDictPack(unittest.TestCase):
         pack.entries["a"]["zh"] = "被改了"
         ok, msg = verify_pack(pack)
         self.assertFalse(ok)
+
+    def test_rust_archive_and_signatures_interoperate_with_python(self):
+        from core import _rust_core
+
+        options = dict(pack_id="com.test", name="测试包", version="1", author="tester",
+                       entries={"Glow": {"zh": "光晕", "priority": 10}},
+                       glossary={"Mask": {"zh": "蒙版"}}, readme="词典说明",
+                       license_text="MIT", icon_png=b"fixture", sign_key=bytes(range(32)))
+        with patch.dict(os.environ, {"AELOC_ENGINE_BACKEND": "python"}):
+            generated_by_python = read_pack(build_pack(**options))
+        with patch.dict(os.environ, {"AELOC_ENGINE_BACKEND": "rust"}), \
+                patch.dict(sys.modules, {"cryptography.hazmat.primitives.asymmetric.ed25519": None}), \
+                patch.object(_rust_core, "dictionary_archive", wraps=_rust_core.dictionary_archive) as writer:
+            generated_by_rust = read_pack(build_pack(**options))
+            writer.assert_called_once()
+            self.assertEqual(verify_pack(generated_by_python), (True, "签名有效"))
+            altered = read_pack(build_pack(**options))
+            altered.extras["README.md"] += b" changed"
+            self.assertFalse(verify_pack(altered)[0])
+        self.assertEqual(generated_by_rust, generated_by_python)
+        with patch.dict(os.environ, {"AELOC_ENGINE_BACKEND": "python"}):
+            self.assertEqual(verify_pack(generated_by_rust), (True, "签名有效"))
 
     def test_missing_dictionary_hash_is_rejected(self):
         data = build_pack(pack_id="c", name="n", version="1", author="a", entries={})

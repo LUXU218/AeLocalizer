@@ -99,17 +99,10 @@ class SettingsUiMixin:
             tc = str(obj.get("text_color") or "").strip().lower()
             if re.fullmatch(r"#(?:[0-9a-f]{3}|[0-9a-f]{6})", tc):
                 self._textColor = tc
-            # ---- 壁纸引擎背景（2026-11-16）----
-            # 视频背景只存路径（视频动辄几百 MB，不复制）；载入时校验存在性。
             if hasattr(self, "_bgVideo"):
                 vb = str(obj.get("bg_video") or "").strip()
                 self._bgVideo = vb if vb and os.path.isfile(vb) else ""
-                self._bgWeId = str(obj.get("bg_we_id") or "").strip() if (self._bgVideo or self._bgImage) else ""
-                # ---- 画面调节（2026-11-16）：全部中性值兜底，老配置升级观感不变 ----
                 if hasattr(self, "_bgBlur"):
-                    # ★ 缺键时的默认值 = 「磨砂玻璃」档（与 wallpaper_ui._we_init 一致）。
-                    #   默认 0 的话，加了壁纸会先看到一层没磨砂的图压着字，
-                    #   用户还得自己去摸索砂滑块。
                     try:
                         self._bgBlur = max(0, min(60, int(obj.get("bg_blur", 24) or 0)))
                     except (TypeError, ValueError):
@@ -134,55 +127,16 @@ class SettingsUiMixin:
                             self._glassBlur = max(0, min(60, int(obj.get("glass_blur", 0) or 0)))
                         except (TypeError, ValueError):
                             pass
-                    # 每张壁纸自己的画面参数（2026-11-16）：坏值整条丢弃，绝不让
-                    # 设置文件里的一条脏数据把渲染改乱。
-                    # 场景实时渲染（2026-11-17）：只存目录与壁纸 id —— 端口是随机的，
-                    # URL 不能落盘，重启后按目录重新起服务。
-                    if hasattr(self, "_bgSceneUrl"):
-                        self._bgSceneWeId = str(obj.get("bg_scene_we_id") or "").strip()[:32]
-                        d = str(obj.get("bg_scene_dir") or "").strip()
-                        self._bgSceneDir = d if (d and os.path.isdir(d)) else ""
-                        if not self._bgSceneDir:
-                            self._bgSceneWeId = ""
-                        elif self._bgSceneWeId:
-                            self._bgWeId = self._bgSceneWeId
-                    if hasattr(self, "_weSceneFail"):
-                        sf = obj.get("we_scene_fail")
-                        if isinstance(sf, list):
-                            self._weSceneFail = {str(x) for x in sf[:200] if str(x)}
-                    if hasattr(self, "_wePending"):
-                        wp2 = obj.get("we_props_pending")
-                        if isinstance(wp2, dict):
-                            pend = {}
-                            for k, v in list(wp2.items())[:200]:
-                                if isinstance(v, dict) and str(k):
-                                    pend[str(k)] = {str(a): b for a, b in list(v.items())[:40]}
-                            self._wePending = pend
-                    scene_props = obj.get("we_scene_props")
-                    if isinstance(scene_props, dict):
-                        self._weSceneProps = {
-                            wid: props for wid, props in scene_props.items() if isinstance(props, dict)
-                        }
-                    if hasattr(self, "_weTune"):
-                        wt = obj.get("we_tune")
-                        if isinstance(wt, dict):
-                            clean = {}
-                            for k, v in list(wt.items())[:200]:
-                                if isinstance(v, dict) and str(k):
-                                    clean[str(k)] = {str(a): b for a, b in list(v.items())[:8]}
-                            self._weTune = clean
-                    # 旧配置可能只有未模糊的背景图，影响文字可读性。
-                    # 首次迁移缺少画面调节参数的配置时补上默认值。
                     if "bg_blur" not in obj and (self._bgVideo or self._bgImage):
                         if "bg_dim" not in obj:
                             self._bgDim = 0.22
                         self._plate = 0.60
             try:
-                pl = float(obj.get("plate"))
+                plate = float(obj.get("plate"))
             except (TypeError, ValueError):
-                pl = self._plate
-            if 0.0 <= pl <= 1.0:
-                self._plate = pl
+                plate = self._plate
+            if 0.0 <= plate <= 1.0:
+                self._plate = plate
         except Exception:
             pass
 
@@ -203,19 +157,12 @@ class SettingsUiMixin:
             obj["auto_scan"] = self._autoScan
             obj["plate"] = self._plate
             obj["bg_video"] = getattr(self, "_bgVideo", "")
-            obj["bg_we_id"] = getattr(self, "_bgWeId", "")
             obj["bg_blur"] = getattr(self, "_bgBlur", 0)
             obj["bg_brightness"] = getattr(self, "_bgBrightness", 100)
             obj["bg_saturation"] = getattr(self, "_bgSaturation", 100)
             obj["bg_contrast"] = getattr(self, "_bgContrast", 100)
             obj["bg_fit"] = getattr(self, "_bgFit", "cover")
             obj["glass_blur"] = getattr(self, "_glassBlur", 0)
-            obj["we_tune"] = getattr(self, "_weTune", {})
-            obj["we_scene_fail"] = sorted(getattr(self, "_weSceneFail", set()))
-            obj["bg_scene_we_id"] = getattr(self, "_bgSceneWeId", "")
-            obj["bg_scene_dir"] = getattr(self, "_bgSceneDir", "")
-            obj["we_props_pending"] = getattr(self, "_wePending", {})
-            obj["we_scene_props"] = getattr(self, "_weSceneProps", {})
             obj["ui_font"] = getattr(self, "_uiFont", "")
             obj["text_color"] = getattr(self, "_textColor", "")
             _settings.save(_data_root(), obj)
@@ -306,7 +253,7 @@ class SettingsUiMixin:
         except OSError as exc:
             self.toast.emit("error", "背景图读取失败：%s" % exc)
             return
-        self._setMediaBackground(path, "image", "")
+        self._setMediaBackground(path, "image")
 
     @Property(float, notify=bgChanged)  # ★ PySide 类型名是 float（写 real 会 NameError）
     def bgDim(self):

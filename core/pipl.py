@@ -19,17 +19,14 @@ import os
 from dataclasses import dataclass, field
 from typing import Iterator, List, Optional, Tuple
 
+from ._rust_core import pipl_records
+
 #: 属性键（4 字符）
 KEY_NAME = "eman"      # MIB8eman -> name
 KEY_MATCH = "ANMe"     # MIB8ANMe -> matchName
 KEY_CATEGORY = "gtac"  # MIB8gtac -> category
 
 _ATTR_TO_KEY = {KEY_NAME: "name", KEY_MATCH: "matchName", KEY_CATEGORY: "category"}
-
-#: item 头长度：'MIB8'(4) + 属性键(4) + 保留(4) = 12，之后是 4 字节长度
-_HDR = 12
-_MAX_ITEM = 8192
-
 
 @dataclass(frozen=True)
 class PiplString:
@@ -117,26 +114,8 @@ class PluginInfo:
 
     @property
     def is_builtin_adobe(self) -> bool:
-        """Adobe 内置效果（可直接用 AE 官方中文，不需要我们汉化）。
-
-        ★★ 2026-10-22 修正（原判定把一大批第三方误伤成「内置」）：
-          旧规则是「matchName 以 ADBE 开头 或 路径含 \effects\」，
-          结果下面这些全被判成内置、界面上锁死不能选：
-            · DLSS_Neural_Video / DepthScanner / GoodbyeGreenscreen
-              —— 第三方，但包装器把 matchName 写成了 "ADBE xxx"
-            · CycoreFX（CC 系列）/ Mocha / Keylight
-              —— 第三方，只是装在了 Effects 的子目录里
-          实测 10 个「内置」里只有 "Effects (228 个效果)" 是真的。
-
-          现在要求【同时】满足：
-            ① matchName 以 ADBE 开头
-            ② 位于 Plug-ins\Effects\ 下【且没有更深的子目录】
-          这样 MediaCore 里的第三方、以及 Effects 子目录里的第三方
-          都能正常勾选汉化了。
-        """
-        # ★ 只能用路径判断：实测 Adobe 内置效果的 PiPL matchName 是【空串】
-        #   （3DGlasses.aex / AddGrain.aex 等 228 个全是 ''），
-        #   所以「matchName 以 ADBE 开头」这条规则完全不能用。
+        """识别直接安装在 Plug-ins/Effects 下的 Adobe 内置效果。"""
+        # Adobe 内置效果的 PiPL 标识可能为空，第三方也可能使用 ADBE 前缀。
         low = self.path.lower().replace("/", "\\")
         marker = "\\plug-ins\\effects\\"
         i = low.find(marker)
@@ -153,40 +132,15 @@ class PluginInfo:
 
 def iter_pipl_strings(data: bytes) -> Iterator[PiplString]:
     """扫描整个字节串，产出所有可识别的 PiPL 字符串 item。"""
-    pos = 0
-    n = len(data)
-    while True:
-        i = data.find(b"MIB8", pos)
-        if i < 0 or i + _HDR + 5 > n:
-            return
-        attr = data[i + 4:i + 8]
-        try:
-            key = attr.decode("ascii")
-        except Exception:
-            pos = i + 4
-            continue
-
-        if key not in _ATTR_TO_KEY:
-            pos = i + 4
-            continue
-
-        p = i + _HDR
-        item_len = int.from_bytes(data[p:p + 4], "little")
-        strlen = data[p + 4]
-        off = p + 5
-        if off + strlen > n or item_len > _MAX_ITEM or item_len < strlen:
-            pos = i + 4
-            continue
-
+    for attr, offset, length, declared_item_len in pipl_records(bytes(data)):
         yield PiplString(
-            key=_ATTR_TO_KEY[key],
-            attr=key,
-            offset=off,
-            length=strlen,
-            value=data[off:off + strlen],
-            declared_item_len=item_len,
+            key=_ATTR_TO_KEY[attr],
+            attr=attr,
+            offset=offset,
+            length=length,
+            value=data[offset:offset + length],
+            declared_item_len=declared_item_len,
         )
-        pos = i + 4
 
 
 def parse_pipl(data: bytes) -> List[PiplString]:
@@ -307,14 +261,6 @@ def iter_plugin_files(root: str) -> Iterator[str]:
         for fn in filenames:
             if fn.lower().endswith(PLUGIN_EXTS):
                 yield os.path.join(dirpath, fn)
-
-
-def scan_directory(root: str) -> List[PluginInfo]:
-    out: List[PluginInfo] = []
-    for p in iter_plugin_files(root):
-        out.append(read_plugin(p))
-    out.sort(key=lambda x: x.display_name.lower())
-    return out
 
 
 def scan_ae(ae_root: str, include_common: bool = True) -> List[PluginInfo]:

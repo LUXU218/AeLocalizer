@@ -138,8 +138,3 @@ def build_messages(
             [{"en": item["en"], "zh": zh} for item, zh in _EXAMPLE], ensure_ascii=False)},
         {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
     ]
-
-
-def make_messages_simple(names: List[str]) -> List[Dict[str, str]]:
-    """构造不含插件上下文的请求。"""
-    return build_messages(names)

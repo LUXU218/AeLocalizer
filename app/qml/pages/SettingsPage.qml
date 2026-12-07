@@ -12,7 +12,9 @@ Item {
     property var workspace: null
     property int section: 0
     property bool detached: false
+    property var wallpaperController: null
     readonly property bool hasWallpaper: backend && (detached ? backend.hasWallpaper : Theme.hasAnyBg)
+    readonly property bool wallpaperUnavailable: backend !== null && backend.wallpaperAvailable === false
     signal openWorkbench(int section)
 
     function selectSection(index) {
@@ -161,17 +163,28 @@ Item {
 
                 Loader {
                     Layout.fillWidth: true
-                    sourceComponent: root.detached ? wallpaperLink : wallpaperSettings
+                    sourceComponent: root.detached || (root.wallpaperUnavailable && !root.wallpaperController)
+                                     ? wallpaperLink : wallpaperSettings
                 }
                 Component {
                     id: wallpaperSettings
-                    WallpaperSettings { backend: root.backend }
+                    WallpaperSettings { backend: root.wallpaperController || root.backend }
                 }
                 Component {
                     id: wallpaperLink
                     SettingCard {
                         title: "背景与壁纸"
+                        Text {
+                            visible: root.wallpaperUnavailable
+                            Layout.fillWidth: true
+                            text: "当前版本尚未支持壁纸，背景将使用主题底色。"
+                            color: Theme.textSecondary
+                            font.family: Theme.fontFamily
+                            font.pixelSize: Theme.fontSmall
+                            wrapMode: Text.WordWrap
+                        }
                         Button {
+                            visible: !root.wallpaperUnavailable
                             text: "在完整工作台中管理壁纸"
                             onClicked: root.openWorkbench(0)
                         }
@@ -761,7 +774,9 @@ Item {
                     SettingRow {
                         title: "运行时"
                         Text {
-                            text: "PySide6 6.12 · Qt 6.12 · Frida 17.26.3（项目私有）"
+                            text: root.backend && root.backend.runtimeText
+                                  ? root.backend.runtimeText
+                                  : "PySide6 6.12 · Qt 6.12 · Frida 17.26.3（项目私有）"
                             color: Theme.textSecondary
                             font.family: Theme.monoFamily
                             font.pixelSize: Theme.fontSmall

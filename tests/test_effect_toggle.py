@@ -590,9 +590,10 @@ class TestEffectToggleRace(unittest.TestCase):
         hook = DisplayHook()
         exports = FakeExports()
         script = types.SimpleNamespace(exports_sync=exports,
+                                       is_destroyed=False,
                                        unload=lambda: None)
         hook._script = script
-        hook._session = types.SimpleNamespace(detach=lambda: None)
+        hook._session = types.SimpleNamespace(is_detached=False, detach=lambda: None)
         hook._pid = 4242
         hook._paused = False
 

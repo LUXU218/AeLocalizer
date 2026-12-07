@@ -261,7 +261,7 @@ class PopupSession:
         records_by_pointer[ptr] = rec
         self._pass_seen.add(key)
 
-    def scan(self, *, prefer_current=False, visible_streams=()):
+    def scan(self, *, prefer_current=False, visible_streams=(), finishing_restore=False):
         """Incremental typed scan; retention is safe across partial passes."""
         from core.paramdiscovery import parameter_rows
 
@@ -270,6 +270,11 @@ class PopupSession:
         deadline = time.monotonic() + self.deadline
         disc_deadline = min(deadline, time.monotonic() + 1.0)
         parade_budget = min(0.20, self.deadline) if self.scan_stats.get("rows") else None
+        if finishing_restore:
+            # STOP already has a waiting caller. Finish the current discovery
+            # pass in full-sized slices so the scan does not pay poll, profile
+            # and RPC overhead for every background-sized slice.
+            parade_budget = self.deadline
         try:
             profile, rows, _parades, pending = parameter_rows(
                 p, self.data_root, deadline=disc_deadline, with_state=True,
@@ -311,7 +316,7 @@ class PopupSession:
             # Budget starts only after the full ownership prepass, and always
             # grants a small minimum slice so a slow index cannot pin cursor=0.
             now = time.monotonic()
-            row_deadline = max(now + 0.25, min(deadline, now + 1.0))
+            row_deadline = max(now + 0.25, deadline if finishing_restore else min(deadline, now + 1.0))
             blocked = set(self._pass_blocked) | set(self._blocked_current)
             candidate_bases = {}
             if not self._pass_active:
@@ -492,6 +497,23 @@ class PopupSession:
         return bool(self._restore_pending) or any(
             rec["raw"] != rec["original"] for rec in self.records)
 
+    def _restore_owner_retired(self, p, rec):
+        """A readable identity change proves an old translated stream is gone."""
+        pointer = int(rec["pointer"])
+        if not self._vt or pointer in self._blocked_current or pointer in self._pass_blocked:
+            return False
+        field = POPUP_FIELD_OFFSET
+        try:
+            header = p.read(int(rec["address"]), field + 8)
+        except (OSError, RuntimeError):
+            return False
+        if len(header) != field + 8:
+            return False
+        return (int.from_bytes(header[:8], "little") != self._vt
+                or header[8:24].hex() != rec["guid"]
+                or int.from_bytes(header[32:40], "little") != int(rec["parent"])
+                or int.from_bytes(header[field:field + 8], "little") != pointer)
+
     def apply(self, mode: str, mapping: dict):
         """mode on/off; current typed records; original bytes are capacity proof."""
         p, _flt = self._open()
@@ -501,11 +523,24 @@ class PopupSession:
         skipped = 0
         unchanged = 0
         reasons = {}
+        retired = set()
         def _why(k):
             reasons[k] = reasons.get(k, 0) + 1
         try:
             for rec in self.records:
                 if not self._valid(rec):
+                    if mode == "off":
+                        key = self._rec_key(rec)
+                        if rec["raw"] == rec["original"] and key not in self._restore_pending:
+                            unchanged += 1
+                            _why("off-unwritten")
+                            continue
+                        if self._restore_owner_retired(p, rec):
+                            self._restore_pending.pop(key, None)
+                            retired.add(key)
+                            unchanged += 1
+                            _why("owner-retired")
+                            continue
                     skipped += 1
                     _why("identity-or-type")
                     continue
@@ -614,6 +649,8 @@ class PopupSession:
                     else:
                         # A complete ownership pass confirmed the old stream is gone.
                         self._restore_pending.pop(key)
+            if retired:
+                self.records = [rec for rec in self.records if self._rec_key(rec) not in retired]
             self._sync_persist()
             return {"changed": changed, "skipped": skipped,
                     "unchanged": unchanged, "total": len(self.records),

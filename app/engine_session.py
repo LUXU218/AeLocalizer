@@ -2,7 +2,15 @@
 
 from dataclasses import dataclass
 from enum import Enum, auto
+import json
 from os.path import normcase
+
+from core.native_backend import selected
+
+
+def _receipt_bytes(status):
+    fields = ("ack_gen", "gen", "applied_gen", "mode", "host", "channels", "language_ready")
+    return json.dumps({key: status.get(key) for key in fields}).encode("ascii")
 
 
 def host_identity(host):
@@ -21,21 +29,39 @@ class LanguageCommand:
     host: tuple
     mode: str
     generation: int
+    title: bool | None = None
 
-    def acknowledged(self, status):
-        return (
+    def as_request(self):
+        return self.host, self.mode, self.generation, self.title
+
+    def phase(self, status):
+        native = selected()
+        if native is not None:
+            return native.workbench_receipt(self.as_request(), _receipt_bytes(status))
+        acknowledged = (
             status.get("ack_gen") == self.generation
-            and status.get("mode") == self.mode
+            and status.get("mode") == ("on" if self.title else self.mode)
             and host_identity(status.get("host")) == self.host
+            and (self.title is None or status.get("channels") == {
+                "language": self.mode == "on", "title": self.title,
+            })
         )
 
-    def applied(self, status):
-        return (
-            self.acknowledged(status)
-            and status.get("gen") == self.generation
+        if not acknowledged:
+            return "waiting-receipt"
+        if (
+            status.get("gen") == self.generation
             and status.get("applied_gen") == self.generation
             and status.get("language_ready") is True
-        )
+        ):
+            return "applied"
+        return "acknowledged"
+
+    def acknowledged(self, status):
+        return self.phase(status) != "waiting-receipt"
+
+    def applied(self, status):
+        return self.phase(status) == "applied"
 
     def matches_session(self, session):
         return self.mode == "on" and self.generation == session["gen"] and self.host == (
@@ -56,6 +82,7 @@ class EngineSessionState:
     effect_generation: int = 0
     language_generation: int = 0
     language_host: tuple | None = None
+    rust_title: bool | None = None
     sent_language_command: LanguageCommand | None = None
     reopened_background: dict | None = None
     effect_receipt: tuple | None = None
@@ -89,7 +116,7 @@ class EngineSessionState:
         if self.language_host is None or not self.language_generation:
             return None
         mode = "on" if enabled else "off"
-        return LanguageCommand(self.language_host, mode, self.language_generation)
+        return LanguageCommand(self.language_host, mode, self.language_generation, self.rust_title)
 
     def channels(self, effect_default, language_default):
         effect = effect_default if self.effect_request is None else self.effect_request
@@ -118,9 +145,10 @@ class EngineSessionState:
             self.language_host = (session["host_pid"], session["host_ctime"], session["host_image"])
             self.sent_language_command = LanguageCommand(self.language_host, "on", self.language_generation)
 
-    def language_command(self, host, language_enabled, now):
-        if host != self.language_host or not self.language_generation:
+    def language_command(self, host, language_enabled, now, *, title=None):
+        if host != self.language_host or not self.language_generation or title != self.rust_title:
             self.language_host = host
+            self.rust_title = title
             self.language_generation = max(now, self.language_generation + 1)
             self.sent_language_command = None
         return self.requested_language_command(language_enabled)
@@ -143,15 +171,18 @@ class EngineSessionState:
         command = self.requested_language_command(enabled)
         if not confirmed or command is None:
             return "waiting-receipt"
-        if not command.acknowledged(status):
-            return "waiting-receipt"
-        if command.applied(status):
-            return "applied"
-        return "acknowledged"
+        return command.phase(status)
 
 
 def background_ready(status, *, confirmed, engine_enabled, effects_controller, language_requested,
                      language_configured, language_command):
+    native = selected()
+    if native is not None:
+        return native.workbench_background_ready(
+            _receipt_bytes(status), confirmed, engine_enabled, effects_controller,
+            (language_requested, language_configured),
+            language_command.as_request() if language_command is not None else None,
+        )
     if not (confirmed and engine_enabled):
         return False
     if effects_controller:

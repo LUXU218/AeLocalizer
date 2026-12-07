@@ -1,0 +1,32 @@
+[package]
+name = "aelocalizer-desktop"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "AeLocalizerService"
+path = "src/main.rs"
+
+[dependencies]
+aelocalizer-core = { path = ".." }
+aelocalizer-dictionary = { path = "../dictionary" }
+aelocalizer-engine-api = { path = "../engine-api" }
+aelocalizer-guard-runtime = { path = "../../guard-runtime" }
+aelocalizer-panels = { path = "../panels" }
+aelocalizer-platform = { path = "../platform" }
+aelocalizer-translation = { path = "../translation" }
+encoding_rs = "0.8"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+aelocalizer-engine = { path = "../engine" }
+aelocalizer-popup-scan = { path = "../popup-scan" }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Globalization"] }

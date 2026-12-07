@@ -87,6 +87,35 @@ class GuardCacheTest(unittest.TestCase):
         self.assertEqual(self._read(), self.pid)
         self.assertEqual(self.m_guard.call_count, 1)
 
+    def test_packaged_rust_guard_uses_its_profile_lock_and_live_image(self):
+        image = os.path.join(self.tmp, "native", "rust-guard", engine.RUST_GUARD_BINARY)
+        self.identity["image"] = image
+        self._write()
+        with mock.patch.object(engine, "ROOT", self.tmp), \
+                mock.patch("core.aejsx.exe_of_pid", return_value=image), \
+                mock.patch.object(engine, "_profile_runtime_mutex_exists", return_value=True):
+            self.assertEqual(self._read(), self.pid)
+            self.assertEqual(self._read(), self.pid)
+            self.m_guard.assert_not_called()
+
+    def test_other_rust_bundle_needs_matching_process_receipt_and_mutex(self):
+        image = os.path.join(self.tmp, "previous", engine.RUST_GUARD_BINARY)
+        self.identity["image"] = image
+        self._write()
+        receipt = {"protocol": self.identity["protocol"], "backend": "rust",
+                   "runtime_pid": self.pid, "runtime_ctime": self.ctime}
+        for actual, created, mutex, expected in (
+                (image, self.ctime + 1, True, 0),
+                (self.tmp, self.ctime, True, 0),
+                (image, self.ctime, False, 0),
+                (image, self.ctime, True, self.pid)):
+            with self.subTest(actual=actual, created=created, mutex=mutex), \
+                    mock.patch("core.aejsx.exe_of_pid", return_value=actual), \
+                    mock.patch.object(engine, "control_status", return_value=dict(receipt, runtime_ctime=created)), \
+                    mock.patch.object(engine, "_profile_runtime_mutex_exists", return_value=mutex):
+                self.assertEqual(self._read(), expected)
+        self.m_guard.assert_not_called()
+
     def test_pid_reuse_and_death_revalidate(self):
         self.assertEqual(self._read(), self.pid)
         self.current_ctime += 1

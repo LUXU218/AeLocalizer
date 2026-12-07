@@ -94,7 +94,8 @@ JS_GETNAME_HOOK = r"""
 
             // Record the exact caption before calling a native function. The
             // restore RPC can run while SetName has released the JS lock.
-            PANEMAP[key] = {pane: pane, topic: topic, original: original, translation: translation};
+            PANEMAP[key] = {pane: pane, topic: topic, topicTable: captureTopicTable(topic),
+                            original: original, translation: translation};
             setPaneName(pane, translation);
             st.namePatched++;
             if (st.nameSample.length < 40) st.nameSample.push(original + ' -> ' + translation);
@@ -128,9 +129,12 @@ var SEEN_PANES = Object.create(null);
 var RESTORED_TITLES = [];
 var st = {nameCalls: 0, namePatched: 0, nameErrors: 0, nameSample: [],
           nameErr: [], pauseSetName: 0};
-var TITLE_TABLE = null;
+var TITLE_TABLE = null, TITLE_MODULE = null;
 var readTitleOwner = null, fSetName = null;
 var UI_THREAD = 0, RESTORE_WINDOW = NULL, windowThread = null, postMessage = null;
+var RESTORE_TOKEN = NULL, windowEnabled = null;
+var guiThreadInfo = null, guiState = NULL;
+var wakePosted = 0, wakeRead = 0, restoreBlock = '';
 var lastRedraw = 0;
 
 function recordError(error) {
@@ -179,12 +183,24 @@ function readTopicCaption(topic) {
     return readTitleString(topic.add(TITLE_OWNER.caption.string_offset));
 }
 
+function captureTopicTable(topic) {
+    var table = topic.readPointer();
+    var module = Process.findModuleByAddress(table);
+    var range = Process.findRangeByAddress(table);
+    return module && module.base.equals(TITLE_MODULE.base) && range && range.protection === 'r--'
+        ? table : null;
+}
+
 function ownsCaption(record) {
     try {
-        return record.pane.readPointer().equals(TITLE_TABLE) && paneTopic(record.pane).equals(record.topic);
+        if (!record.pane.readPointer().equals(TITLE_TABLE) || !paneTopic(record.pane).equals(record.topic))
+            return false;
     } catch (e) {
         return false;
     }
+    // Deleting an effect can retire the topic before AE frees its pane.
+    // The pane can still point at storage that AE has reused for another object.
+    return !record.topicTable || record.topic.readPointer().equals(record.topicTable);
 }
 
 function restorePaneOnUI(key, record) {
@@ -193,14 +209,20 @@ function restorePaneOnUI(key, record) {
         return;
     }
     var current = readTopicCaption(record.topic);
-    if (current === null) return;
+    if (current === null) {
+        restoreBlock = 'caption-unreadable';
+        return;
+    }
     if (current === record.translation) {
         setPaneName(record.pane, record.original);
         if (PANEMAP[key] !== record) return;
         if (ownsCaption(record)) {
             // Verify the cache directly. Hidden panes may never call GetName
             // again, including after SetName has already restored the string.
-            if (readTopicCaption(record.topic) !== record.original) return;
+            if (readTopicCaption(record.topic) !== record.original) {
+                restoreBlock = 'setter-unconfirmed';
+                return;
+            }
             st.pauseSetName++;
             if (RESTORED_TITLES.length < 24) RESTORED_TITLES.push(record.original);
         }
@@ -223,26 +245,50 @@ function checkBytes(address, expected) {
 }
 
 function installRestorePump() {
-    // WM_NULL wakes the existing message loop without changing focus, selection
-    // or the project. Restore only on AE's window thread, outside the RPC.
+    // AE can take WM_NULL out of the queue without dispatching it. Restore
+    // on removal of our private wake, on the verified window thread.
     var user32 = Process.findModuleByName('user32.dll');
     windowThread = new NativeFunction(checkedExport(user32, 'GetWindowThreadProcessId'), 'uint', ['pointer', 'pointer']);
+    windowEnabled = new NativeFunction(checkedExport(user32, 'IsWindowEnabled'), 'int', ['pointer']);
+    guiThreadInfo = new NativeFunction(checkedExport(user32, 'GetGUIThreadInfo'), 'int', ['uint', 'pointer']);
+    var guiSize = 24 + 6 * Process.pointerSize;
+    guiState = Memory.alloc(guiSize);
+    guiState.writeU32(guiSize);
     postMessage = new NativeFunction(checkedExport(user32, 'PostMessageW'), 'int', ['pointer', 'uint', 'pointer', 'pointer']);
     UI_THREAD = windowThread(MAIN_WINDOW, NULL);
     if (!UI_THREAD) throw Error('effect title UI thread unavailable');
-    Interceptor.attach(checkedExport(user32, 'DispatchMessageW'), {onEnter: function (args) {
-        if (!PAUSED || IN_SET_NAME || this.threadId !== UI_THREAD || RESTORE_WINDOW.isNull()) return;
-        var message = args[0];
-        if (message.add(Process.pointerSize).readU32() !== 0 || !message.readPointer().equals(RESTORE_WINDOW)) return;
-        RESTORE_WINDOW = NULL;
-        for (var key of Object.keys(PANEMAP)) {
-            if (!PAUSED) break;
-            var record = PANEMAP[key];
-            if (!record) continue;
-            try { restorePaneOnUI(key, record); }
-            catch (e) { recordError(e); }
-        }
-    }});
+    RESTORE_TOKEN = Memory.alloc(1);
+    ['GetMessageW', 'GetMessageA', 'PeekMessageW', 'PeekMessageA'].forEach(function (name) {
+        var peek = name.indexOf('Peek') === 0;
+        Interceptor.attach(checkedExport(user32, name), {
+            onEnter: function (args) {
+                if (this.threadId === UI_THREAD && (!peek || (args[4].toUInt32() & 1))) {
+                    this.titleMessage = args[0];
+                }
+            },
+            onLeave: function (result) {
+                if (this.titleMessage && result.toInt32() > 0) handleRestoreWake(this.titleMessage);
+            }
+        });
+    });
+}
+
+function handleRestoreWake(message) {
+    if (!PAUSED || IN_SET_NAME || RESTORE_WINDOW.isNull()
+            || message.add(Process.pointerSize).readU32() !== 0
+            || !message.readPointer().equals(RESTORE_WINDOW)
+            || !message.add(2 * Process.pointerSize).readPointer().equals(RESTORE_TOKEN)
+            || !windowEnabled(RESTORE_WINDOW)) return;
+    RESTORE_WINDOW = NULL;
+    wakeRead++;
+    restoreBlock = '';
+    for (var key of Object.keys(PANEMAP)) {
+        if (!PAUSED) break;
+        var record = PANEMAP[key];
+        if (!record) continue;
+        try { restorePaneOnUI(key, record); }
+        catch (e) { recordError(e); }
+    }
 }
 
 function titleOwnerReader(lib, tdb, profile) {
@@ -287,6 +333,7 @@ function installTitleHook() {
     }
     try {
         readTitleOwner = titleOwnerReader(lib, tdb, TITLE_OWNER);
+        TITLE_MODULE = lib;
         var getName = checkedExport(lib, '?GetName@CTopicPane@@UEAA?AV?$basic_string@_WU?$char_traits@_W@std@@'
             + 'U?$STLAllocator@_W@allocator@dvacore@@@std@@XZ');
         var setName = checkedExport(lib, '?SetName@CTopicPane@@UEAAXAEBV?$basic_string@_WU?$char_traits@_W@std@@'
@@ -329,12 +376,19 @@ rpc.exports = {
         PAUSED = true;
         var pending = Object.keys(PANEMAP).length;
         var hwnd = ptr(window || '0x0');
-        if (pending && !hwnd.isNull() && windowThread(hwnd, NULL) === UI_THREAD) {
-            RESTORE_WINDOW = hwnd;
-            postMessage(hwnd, 0, NULL, NULL);
+        if (hwnd.isNull() || windowThread(hwnd, NULL) !== UI_THREAD) hwnd = MAIN_WINDOW;
+        if (pending && windowThread(hwnd, NULL) === UI_THREAD) {
+            // A script picker can run its own loop and filter by its active HWND.
+            var active = guiThreadInfo(UI_THREAD, guiState) ? guiState.add(8).readPointer() : NULL;
+            RESTORE_WINDOW = !active.isNull() && windowThread(active, NULL) === UI_THREAD
+                && windowEnabled(active) ? active : hwnd;
+            if (windowEnabled(RESTORE_WINDOW) && postMessage(RESTORE_WINDOW, 0, RESTORE_TOKEN, NULL)) {
+                wakePosted++;
+            } else RESTORE_WINDOW = NULL;
         }
         return {restored: 0, restored_panes: st.pauseSetName, sample: RESTORED_TITLES,
-                pending: pending, panes: Object.keys(SEEN_PANES).length};
+                pending: pending, panes: Object.keys(SEEN_PANES).length,
+                wake: {posted: wakePosted, read: wakeRead, restoreBlock: restoreBlock}};
     },
     invalidate: function () {
         // The runtime owner queues the Win32 redraw from outside the AE UI thread.
@@ -408,6 +462,45 @@ def _title_owner_for_host(pid, real_names, title_names):
     return layout, real_names, title_names
 
 
+def _wake_title_queue(pid, window, session, finished):
+    """Let an idle AE message wait return while its restored script unloads."""
+    if os.name != "nt" or finished.wait(0.1):
+        return
+    import ctypes as C
+    from ctypes import wintypes as W
+
+    class GuiThreadInfo(C.Structure):
+        _fields_ = [("size", W.DWORD), ("flags", W.DWORD), ("active", W.HWND),
+                    ("focus", W.HWND), ("capture", W.HWND), ("menu_owner", W.HWND),
+                    ("move_size", W.HWND), ("caret", W.HWND), ("rect", W.RECT)]
+
+    user32 = C.WinDLL("user32", use_last_error=True)
+    thread_of = user32.GetWindowThreadProcessId
+    thread_of.argtypes, thread_of.restype = [W.HWND, C.POINTER(W.DWORD)], W.DWORD
+    gui = user32.GetGUIThreadInfo
+    gui.argtypes, gui.restype = [W.DWORD, C.POINTER(GuiThreadInfo)], W.BOOL
+    post = user32.PostMessageW
+    post.argtypes, post.restype = [W.HWND, W.UINT, W.WPARAM, W.LPARAM], W.BOOL
+    owner = W.DWORD()
+    ui_thread = thread_of(window, C.byref(owner))
+    if not ui_thread or owner.value != pid:
+        return
+    info = GuiThreadInfo(size=C.sizeof(GuiThreadInfo))
+    delay = 0.1
+    while not finished.is_set() and not session.is_detached:
+        if thread_of(window, C.byref(owner)) != ui_thread or owner.value != pid:
+            return
+        active = info.active if gui(ui_thread, C.byref(info)) else None
+        target = window
+        if active and thread_of(active, C.byref(owner)) == ui_thread and owner.value == pid:
+            target = active
+        if not post(target, 0, 0, 0):  # WM_NULL, no input or parameter change.
+            return
+        if finished.wait(delay):
+            return
+        delay = min(delay * 2, 1.0)
+
+
 class DisplayHook:
     """常驻 frida 会话；AE 重启后自动重挂。线程安全、失败不抛。"""
 
@@ -420,6 +513,8 @@ class DisplayHook:
         self._session = None
         self._script = None
         self._pid = 0
+        self._window = 0
+        self._titles_restored = False
         self._paused = False
         self._panes = 0
         self._ready_event = threading.Event()
@@ -500,6 +595,7 @@ class DisplayHook:
             with self._state_lock:
                 self._paused = True
                 self._panes = int(result.get("panes") or 0)
+                self._titles_restored = pending == 0
             return result
 
     def pause(self) -> bool:
@@ -538,6 +634,7 @@ class DisplayHook:
                 return False
             with self._state_lock:
                 self._paused = False
+                self._titles_restored = False
             return True
 
     def set_real_names(self, names, title_names=None) -> bool:
@@ -587,25 +684,35 @@ class DisplayHook:
             return st
 
     def _stop_locked(self) -> None:
-        # 调用方持有 _op_lock。先把状态摘掉：即使下面的 unload/detach
-        # 卡住，running()/paused()/pid() 也能立即返回「已停」，UI 不会等。
         with self._state_lock:
             sc, se = self._script, self._session
+            window, pid = self._window, self._pid
+            titles_restored = self._titles_restored
+        if sc is not None and not sc.is_destroyed:
+            if window and se is not None and titles_restored:
+                # GetMessage may already be waiting when Frida removes its return
+                # observer. Wake that same UI queue until synchronous unload returns.
+                finished = threading.Event()
+                waker = threading.Thread(target=_wake_title_queue, args=(pid, window, se, finished),
+                                         name="AE title close wake", daemon=True)
+                waker.start()
+                try:
+                    sc.unload()
+                finally:
+                    finished.set()
+                    waker.join()
+            else:
+                sc.unload()
+        if se is not None and not se.is_detached:
+            se.detach()
+        with self._state_lock:
             self._script = None
             self._session = None
             self._pid = 0
+            self._window = 0
+            self._titles_restored = False
             self._paused = False
             self._panes = 0
-        if sc is not None:
-            try:
-                sc.unload()
-            except Exception:
-                pass
-        if se is not None:
-            try:
-                se.detach()
-            except Exception:
-                pass
 
     def _start_locked(self, pid: int, mapping: dict, real_names,
                       effect_scope, title_names, start_paused) -> bool:
@@ -677,6 +784,7 @@ class DisplayHook:
             self._session = session
             self._script = script
             self._pid = pid
+            self._window = hwnd
             self._paused = start_paused
         return True
 

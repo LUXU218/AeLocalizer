@@ -13,9 +13,9 @@ from __future__ import annotations
 import json
 import os
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Tuple
 
-from .pipl import PluginInfo, find_ae_installs, scan_ae, scan_directory, COMMON_PLUGIN_DIRS
+from .pipl import PluginInfo, find_ae_installs, scan_ae
 
 #: 三条汉化通道（用户可分别开关）
 CH_EFFECT = "effect"    # 效果名（改 .aex PiPL）
@@ -275,18 +275,6 @@ def build_inventory(ae_root: str, ae_version: str = "") -> Inventory:
         errors=sum(1 for i in infos if i.error),
     )
     return inv
-
-
-def build_inventory_from_dirs(dirs: Iterable[str]) -> Inventory:
-    infos: List[PluginInfo] = []
-    for d in dirs:
-        if os.path.isdir(d):
-            infos.extend(scan_directory(d))
-    return Inventory(
-        groups=group_plugins(infos),
-        scanned_files=len(infos),
-        errors=sum(1 for i in infos if i.error),
-    )
 
 
 # ---------------------------------------------------------------- 持久化

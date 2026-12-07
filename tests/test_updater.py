@@ -520,73 +520,56 @@ class TestSettingsUiBackend(unittest.TestCase):
         self.assertEqual(self.b.bgImage, "")
         self.assertEqual(_settings.load(self._tmpdir).get("bg_image"), "")
 
-    def test_clear_scene_resets_all_sources_and_preserves_tuning(self):
-        from core import settings
+    def test_old_scene_uses_theme_background_and_removes_retired_settings_on_save(self):
+        path = Path(self._tmpdir) / "settings.json"
+        original = path.read_bytes() if path.exists() else None
+        video = Path(self._tmpdir) / "old-preview.mp4"
+        video.write_bytes(b"fixture")
+        path.write_text(json.dumps({
+            "ui_theme": "light", "bg_video": str(video),
+            "bg_scene_dir": self._tmpdir, "bg_scene_we_id": "old", "we_tune": {"old": {}},
+        }), encoding="utf-8")
+        backend = self.backend_mod.AppBackend()
+        try:
+            self.assertEqual(backend.backgroundKind, "none")
+            self.assertEqual(backend.bgVideo, "")
+            self.assertIn("bg_scene_dir", json.loads(path.read_text(encoding="utf-8")))
+            backend.setBgSaturation(0)
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(stored["bg_saturation"], 0)
+            self.assertEqual(stored["bg_video"], "")
+            for key in ("bg_scene_dir", "bg_scene_we_id", "we_tune"):
+                self.assertNotIn(key, stored)
+        finally:
+            backend.shutdown()
+            if original is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(original)
 
-        b = self.b
-        for url, kind in (("http://127.0.0.1/scene", "scene"), ("", "saved-scene")):
-            with self.subTest(kind=kind):
-                with mock.patch.object(b, "_sceneServer") as server:
-                    b._bgSceneDir = self._tmpdir
-                    b._bgWeId = b._bgSceneWeId = "scene-fixture"
-                    b._bgSceneUrl = url
-                    self.assertEqual(b.backgroundKind, kind)
-                    b.clearWallpaperBackground()
-                    server.stop.assert_called_once()
-                config = settings.load(self._tmpdir)
-                for key in ("bg_image", "bg_video", "bg_we_id", "bg_scene_we_id", "bg_scene_dir"):
-                    self.assertEqual(config[key], "")
-                self.assertEqual(b.weTune("scene-fixture"), b._defaultTune())
-                self.assertIn("scene-fixture", b._weTune)
-                self.assertEqual(self.backend_mod.AppBackend().backgroundKind, "none")
-
-    def test_local_image_replaces_scene_only_after_successful_copy(self):
-        from pathlib import Path
-        b = self.b
-        src = Path(self._tmpdir) / "local.png"
-        self._make_png(src)
-        b._bgSceneWeId = b._bgWeId = "previous"
-        b._bgSceneDir = self._tmpdir
-        with mock.patch("app.backend_parts.wallpaper_ui.shutil.copyfile", side_effect=OSError("disk full")):
-            b.setBgImage(str(src))
-        self.assertEqual(b.backgroundKind, "saved-scene")
-        b.setBgImage(str(src))
-        self.assertEqual((b.backgroundKind, b._bgSceneDir, b._bgWeId), ("image", "", ""))
-        self.assertTrue(src.exists())
-        old = b.bgImage
-        b.setBgImage(str(src))
-        self.assertNotEqual(b.bgImage, old)
-        self.assertEqual(Path(b._bgImage).read_bytes(), src.read_bytes())
-        b.clearWallpaperBackground()
+    def test_local_image_replaces_video_only_after_successful_copy(self):
+        video = Path(self._tmpdir) / "local.mp4"
+        video.write_bytes(b"fixture")
+        image = Path(self._tmpdir) / "local.png"
+        self._make_png(image)
+        backend = self.b
+        try:
+            backend.setBgVideo(str(video))
+            self.assertEqual(backend.backgroundKind, "video")
+            self.assertTrue(self.backend_mod.AppBackend().bgVideo.endswith("/local.mp4"))
+            with mock.patch("app.backend_parts.wallpaper_ui.shutil.copyfile", side_effect=OSError("disk full")):
+                backend.setBgImage(str(image))
+            self.assertEqual(backend.backgroundKind, "video")
+            backend.setBgImage(str(image))
+            self.assertEqual(backend.backgroundKind, "image")
+            self.assertFalse(backend.bgVideo)
+            old = backend.bgImage
+            backend.setBgImage(str(image))
+            self.assertNotEqual(backend.bgImage, old)
+            self.assertEqual(Path(backend._bgImage).read_bytes(), image.read_bytes())
+        finally:
+            backend.clearWallpaperBackground()
         self.assertEqual(self.backend_mod.AppBackend().backgroundKind, "none")
-
-    def test_clearing_ignores_delayed_extraction_and_conversion(self):
-        from types import SimpleNamespace
-        b = self.b
-        wall = SimpleNamespace(id="delayed", dir=self._tmpdir)
-        for prepare in (b._extractAsync, b._prepareScenePatch):
-            with self.subTest(prepare=prepare.__name__), mock.patch.object(b, "_run") as run:
-                prepare(wall)
-                self.assertEqual(b.backgroundKind, "preparing")
-                done = run.call_args.args[1]
-                b.clearWallpaperBackground()
-                with mock.patch.object(b, "_finish_apply") as apply, mock.patch.object(b, "_applySceneLive") as live:
-                    done({"ok": True, "path": "old.mp4", "kind": "video"})
-                    apply.assert_not_called()
-                    live.assert_not_called()
-                self.assertEqual(b.backgroundKind, "none")
-
-    def test_local_image_supersedes_pending_video(self):
-        from types import SimpleNamespace
-        src = os.path.join(self._tmpdir, "new.png")
-        self._make_png(src)
-        with mock.patch.object(self.b, "_run") as run:
-            self.b._extractAsync(SimpleNamespace(id="old"))
-            self.b.setBgImage(src)
-            run.call_args.args[1]({"ok": True, "path": "stale.mp4", "kind": "video"})
-        self.assertEqual(self.b.backgroundKind, "image")
-        self.assertFalse(self.b.bgVideo)
-        self.b.clearWallpaperBackground()
 
     def test_bg_dim_clamped_and_persisted(self):
         from core import settings as _settings
@@ -670,6 +653,7 @@ class TestSettingsUiBackend(unittest.TestCase):
         self.b.setPlate(0.4)
         self.assertAlmostEqual(self.b.plate, 0.4)
         self.assertAlmostEqual(_settings.load(self._tmpdir).get("plate"), 0.4)
+        self.assertAlmostEqual(self.backend_mod.AppBackend().plate, 0.4)
         self.b.setPlate(3.0)      # 超上限 → 夹到 1
         self.assertAlmostEqual(self.b.plate, 1.0)
         self.b.setPlate(-2.0)     # 超下限 → 夹到 0
@@ -872,173 +856,47 @@ class TestSettingsUiBackend(unittest.TestCase):
         })
         b2 = self.backend_mod.AppBackend()
         self.assertEqual(b2.bgBlur, 24, "老配置应被补上磨砂默认值")
+        self.assertAlmostEqual(b2.plate, 0.60)
 
-    # ---- 每张壁纸自己的画面参数（2026-11-16 追加）----
-
-    def test_we_tune_defaults_to_current_and_clamps(self):
-        """没调过 = 跟当前全局值一致；越界一律夹回，未知键忽略。"""
-        from core import settings as _settings
-
-        _settings.save(self._tmpdir, {})
-        b2 = self.backend_mod.AppBackend()
-        tune = dict(b2.weTune("wid1"))
-        self.assertEqual(tune["blur"], b2.bgBlur, "没调过的壁纸应回落到当前全局值")
-        self.assertEqual(dict(self.b.setWeTune("wid1", "blur", 999))["blur"], 60)
-        self.assertEqual(dict(self.b.setWeTune("wid1", "saturation", -5))["saturation"], 0)
-        self.assertNotIn("nope", dict(self.b.setWeTune("wid1", "nope", 1)))
-
-    def test_we_tune_persists_per_wallpaper(self):
-        """参数按壁纸 id 分开存，重开程序还在 —— 换壁纸再换回来不能丢。"""
-        from core import settings as _settings
-
-        self.b.setWeTune("aaa", "blur", 12)
-        self.b.setWeTune("bbb", "blur", 34)
-        raw = _settings.load(self._tmpdir).get("we_tune") or {}
-        self.assertEqual(raw["aaa"]["blur"], 12)
-        self.assertEqual(raw["bbb"]["blur"], 34)
-        b2 = self.backend_mod.AppBackend()
-        self.assertEqual(dict(b2.weTune("aaa"))["blur"], 12)
-        self.assertEqual(dict(b2.weTune("bbb"))["blur"], 34)
-        self.assertEqual(dict(b2.weTune("ccc"))["blur"], b2.bgBlur)
-
-    # ---- 壁纸自带参数的读取与写回（2026-11-17）----
-
-    def _fake_we(self):
-        """造一个假 WE 安装目录 + 假壁纸，返回 (backend, we_dir, cfg_path)。"""
-        import json as _json
-
-        from core import wallpaper_engine as we
-
-        we_dir = os.path.join(self._tmpdir, "we")
-        wdir = os.path.join(self._tmpdir, "wp", "123")
-        os.makedirs(we_dir, exist_ok=True)
-        os.makedirs(wdir, exist_ok=True)
-        cfg_path = os.path.join(we_dir, "config.json")
-        with open(cfg_path, "w", encoding="utf-8") as f:
-            _json.dump({"4001": {"version": 5, "wproperties": {}, "keepme": "x"},
-                        "?installdirectory": we_dir}, f)
-        with open(os.path.join(wdir, "project.json"), "w", encoding="utf-8") as f:
-            _json.dump({"title": "t", "type": "scene", "file": "scene.pkg",
-                        "general": {"properties": {
-                            "flag": {"order": 1, "text": "开关", "type": "bool", "value": True},
-                            "lvl": {"order": 2, "text": "等级", "type": "slider",
-                                    "value": 0.5, "min": 0, "max": 1, "step": 0.1},
-                            "mode": {"order": 3, "text": "模式", "type": "combo", "value": "0",
-                                     "options": [{"label": "甲", "value": "0"},
-                                                 {"label": "乙", "value": "1"}]},
-                        }}}, f)
-        open(os.path.join(wdir, "scene.pkg"), "wb").close()
-
-        b = self.backend_mod.AppBackend()
-        b._weItems = [we.Wallpaper(id="123", title="t", kind="scene",
-                                   main="scene.pkg", dir=wdir)]
-        b._weScanned = True
-        b._weInstall = we_dir
-        b._weRunning = lambda: False
-        b._weSceneProps.pop("123", None)
-        b._wePending.pop("123", None)
-        return b, we_dir, cfg_path
-
-    def test_we_props_edit_writes_only_that_branch(self):
-        """改属性只动 wproperties.<入口>.Monitor0，config.json 别的键一个不碰。"""
-        import json as _json
-
-        b, _we_dir, cfg_path = self._fake_we()
-        try:
-            props = {p["name"]: p for p in b.weProps("123")}
-            self.assertEqual(props["flag"]["effective"], True)
-            self.assertFalse(props["flag"]["hasOverride"])
-            self.assertTrue(dict(b.setWeProp("123", "flag", False))["ok"])
-            self.assertTrue(dict(b.setWeProp("123", "lvl", 5))["ok"])   # 越界 → 夹到 max
-            self.assertTrue(dict(b.setWeProp("123", "mode", "1"))["ok"])
-            self.assertFalse(dict(b.setWeProp("123", "mode", "9"))["ok"])  # 不在选项里
-
-            with open(cfg_path, encoding="utf-8") as fh:
-                after = _json.load(fh)
-            self.assertEqual(after["4001"]["keepme"], "x")
-            key = os.path.join(b._weItems[0].dir, "scene.pkg").replace("\\", "/")
-            mon = after["4001"]["wproperties"][key]["Monitor0"]
-            self.assertIs(mon["flag"], False)
-            self.assertEqual(mon["lvl"], 1)
-            self.assertEqual(mon["mode"], "1")
-            self.assertTrue(os.path.isfile(cfg_path + ".aeloc.bak"), "写之前必须先备份")
-        finally:
-            b.shutdown()
-
-    def test_we_prop_while_engine_running_is_remembered_then_flushed(self):
-        """引擎在跑：照写但记 pending；它关掉后（下次扫描时）自动重写一遍。
-
-        ★ 场景来自实测：壁纸引擎几乎总在运行，而它退出时会用内存里的旧值整份
-          覆盖 config.json。如果直接拒绝写，用户就是"点了没反应"；
-          如果只写不记，用户退出引擎后改动就丢了。所以两件事都做。
-        """
-        import json as _json
-
-        b, _we_dir, cfg_path = self._fake_we()
-        try:
-            b._weRunning = lambda: True
-            r = dict(b.setWeProp("123", "flag", False))
-            self.assertTrue(r["ok"], r)
-            self.assertIn("正在运行", r["msg"])
-            self.assertEqual(b._wePending["123"]["flag"], False)
-
-            # 模拟：引擎关掉了 → 下一次扫描时冲掉待写队列
-            b._weRunning = lambda: False
-            b._flushPendingProps()
-            self.assertEqual(b._wePending, {})
-            with open(cfg_path, encoding="utf-8") as fh:
-                after = _json.load(fh)
-            key = os.path.join(b._weItems[0].dir, "scene.pkg").replace("\\", "/")
-            self.assertIs(after["4001"]["wproperties"][key]["Monitor0"]["flag"], False)
-        finally:
-            b.shutdown()
-
-    def test_live_scene_properties_survive_wallpaper_engine_overwriting_its_config(self):
-        from core import settings
-        from core import wallpaper_engine as we
-
-        b, _, cfg_path = self._fake_we()
-        _settings_before = settings.load(self._tmpdir)
-        original = Path(cfg_path).read_bytes()
-        b._bgWeId = b._bgSceneWeId = "123"
-        b._bgSceneDir = b._weItems[0].dir
-        b._bgSceneUrl = "http://127.0.0.1/example/index.html"
-        b._weRunning = lambda: True
-        try:
-            self.assertTrue(b.setWeProp("123", "flag", False)["ok"])
-            self.assertTrue(b.setWeProp("123", "lvl", 0.8)["ok"])
-            Path(cfg_path).write_bytes(original)
-            with mock.patch.dict(os.environ, {"AELOC_WEBENGINE": "0"}), \
-                    mock.patch.object(we, "find_install", return_value=b._weInstall):
-                restarted = self.backend_mod.AppBackend()
-            try:
-                restarted._weItems = b._weItems
-                restarted._weScanned = True
-                self.assertEqual(restarted._bgWeId, "123")
-                self.assertEqual(restarted.sceneInitialProps(), {"flag": False, "lvl": 0.8})
-                self.assertIs(next(p for p in restarted.weProps("123") if p["name"] == "flag")["effective"], False)
-            finally:
-                restarted.shutdown()
-        finally:
-            b.shutdown()
-            settings.save(self._tmpdir, _settings_before)
-
-    def test_extracted_image_keeps_wallpaper_identity_and_zero_saturation(self):
+    def test_old_library_video_uses_theme_and_independent_video_still_works(self):
         from core import settings
 
-        original = settings.load(self._tmpdir)
-        image = Path(self._tmpdir) / "extracted-wallpaper.png"
-        image.write_bytes(b"test image")
+        path = Path(self._tmpdir) / "settings.json"
+        original = path.read_bytes() if path.exists() else None
+        video = Path(self._tmpdir) / "workshop.mp4"
+        video.write_bytes(b"fixture")
         try:
-            settings.save(self._tmpdir, {"bg_image": str(image), "bg_we_id": "123", "bg_saturation": 0})
-            restarted = self.backend_mod.AppBackend()
-            try:
-                self.assertEqual(restarted._bgWeId, "123")
-                self.assertEqual(restarted.bgSaturation, 0)
-            finally:
-                restarted.shutdown()
+            path.write_text(json.dumps({"bg_video": str(video), "bg_we_id": "123"}), encoding="utf-8")
+            self.assertNotIn("bg_video", settings.load(self._tmpdir))
+            self.assertEqual(self.backend_mod.AppBackend().backgroundKind, "none")
+            path.write_text(json.dumps({"bg_video": str(video), "bg_we_id": ""}), encoding="utf-8")
+            self.assertEqual(self.backend_mod.AppBackend().backgroundKind, "video")
         finally:
-            settings.save(self._tmpdir, original)
+            if original is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(original)
+
+    def test_old_imported_image_still_loads_as_local_media(self):
+        path = Path(self._tmpdir) / "settings.json"
+        original = path.read_bytes() if path.exists() else None
+        image = Path(self._tmpdir) / "imported.png"
+        self._make_png(image)
+        path.write_text(json.dumps({
+            "bg_image": str(image), "bg_we_id": "123", "bg_saturation": 0,
+        }), encoding="utf-8")
+        backend = self.backend_mod.AppBackend()
+        try:
+            self.assertEqual(backend.backgroundKind, "image")
+            self.assertEqual(backend.bgSaturation, 0)
+            backend.setBgFit("contain")
+            self.assertNotIn("bg_we_id", json.loads(path.read_text(encoding="utf-8")))
+        finally:
+            backend.shutdown()
+            if original is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(original)
 
     # ---- 面板磨砂 / 系统字体（2026-11-16 追加）----
 

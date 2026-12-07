@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -30,8 +31,6 @@ class TestCapture(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        import unittest.mock as mock
-
         import app.backend as backend_mod
         from app.backend import AppBackend
         from core import engine
@@ -96,6 +95,28 @@ class TestCapture(unittest.TestCase):
         # ★ 2026-11-01:效果名碰撞不再硬排除(会误杀同名真参数)→ 排尾隔离
         self.assertTrue(by_en["S_Glow"].get("junk"))
         self.assertEqual(ens[-1], "S_Glow")
+
+    def test_rust_capture_and_auto_translation_use_the_runtime_output(self):
+        from core import engine
+
+        with tempfile.TemporaryDirectory(dir=self._tmpdir) as root:
+            out_dir = Path(root, "guard_runtime", "out")
+            out_dir.mkdir(parents=True)
+            (out_dir / "all_param_names.json").write_text('["Rust Capture Fixture"]', encoding="utf-8")
+            snapshot = out_dir / "label_diagnostics.json"
+            snapshot.write_text(json.dumps({"scopes": [
+                {"effect": "S_Glow", "parameter": "S_Glow-0530", "en": "Rust Menu Fixture"},
+            ]}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"AELOC_ENGINE_BACKEND": "rust"}), \
+                    mock.patch.object(engine, "DATA_ROOT", root), \
+                    mock.patch.object(engine, "control_status", return_value={}), \
+                    mock.patch.object(self.b, "_engine", SimpleNamespace(running=True)):
+                self.assertEqual(self.b._auto_capture_path(), snapshot)
+                missing = self.b.captureMissingParams()
+                self.assertEqual(missing["seen"], 1)
+                self.assertIn("Rust Capture Fixture", [row["en"] for row in missing["items"]])
+                self.assertTrue((out_dir / "DUMP_NOW.flag").is_file())
+                self.assertIn("Rust Menu Fixture", [row["en"] for row in self.b.effectOptionState(False)["options"]])
 
     def test_checkbox_channel_evidence(self):
         from unittest.mock import patch

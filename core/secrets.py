@@ -219,8 +219,3 @@ def restore_previous(path: str = "") -> str:
         return ""
     ok, _ = save_key(old, p, keep_previous=False)
     return old if ok else ""
-
-
-def path_hint(path: str = "") -> str:
-    """给界面显示的位置说明。"""
-    return path or default_path()

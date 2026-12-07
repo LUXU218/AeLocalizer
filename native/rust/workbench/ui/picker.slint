@@ -1,0 +1,747 @@
+import { ListView, Palette } from "std-widgets.slint";
+import { ActionControl, SegmentButton, WorkbenchButton } from "controls.slint";
+import { Theme } from "theme.slint";
+
+export struct PickerRow {
+    match-id: string,
+    en: string,
+    zh: string,
+    detail: string,
+    group: string,
+    version: string,
+    favorite: bool,
+    instance: int,
+}
+
+component PickerIconButton inherits ActionControl {
+    in property <string> hint;
+    in property <string> caption;
+    in property <string> symbol;
+    in property <bool> checkable;
+    in property <bool> checked;
+    in property <bool> star;
+    preferred-width: 32px;
+    height: 32px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 7px;
+    background: checked && !star ? Theme.action-fill : self.hovered || self.pressed ? Theme.hover : transparent;
+    opacity: self.enabled ? 1 : 0.52;
+    label: hint;
+    accessible-checkable: checkable;
+    accessible-checked: checked;
+
+    Text {
+        text: root.star ? (root.checked ? "★" : "☆") : root.symbol != "" ? root.symbol : root.caption;
+        font-family: root.symbol != "" ? Theme.icon-family : Theme.font-family;
+        font-size: root.star ? (root.checked ? 18px : 16px) : root.symbol != "" ? 13px : Theme.small;
+        color: root.star ? (root.checked ? (Theme.dark ? #ffd42b : #915f00) : Theme.muted)
+            : root.checked ? Theme.action-text : Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    Tooltip {
+        text: @markdown("\{root.hint}");
+    }
+}
+
+component PickerSegments inherits Rectangle {
+    in property <string> label;
+    in property <[string]> labels;
+    in property <[string]> keys;
+    in property <string> current;
+    in property <bool> enabled: true;
+    callback picked(string);
+    preferred-height: 32px;
+    preferred-width: choices.preferred-width;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+
+    Rectangle {
+        x: 0px;
+        width: choices.preferred-width;
+        border-radius: 9px;
+        background: Theme.surface-alt;
+        accessible-role: radio-group;
+        accessible-label: root.label;
+        choices := HorizontalLayout {
+            padding: 3px;
+            spacing: 2px;
+            for label[index] in root.labels: SegmentButton {
+                text: label;
+                inset: true;
+                selected: root.keys[index] == root.current;
+                enabled: root.enabled;
+                clicked => { root.picked(root.keys[index]); }
+            }
+        }
+    }
+}
+
+component PickerSwitch inherits ActionControl {
+    in property <bool> checked;
+    height: 30px;
+    width: 50px + caption.preferred-width;
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    background: self.hovered ? Theme.hover : transparent;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: checked;
+
+    HorizontalLayout {
+        spacing: 8px;
+        padding-right: 8px;
+        alignment: start;
+        Rectangle {
+            width: 34px;
+            height: 20px;
+            border-radius: 10px;
+            background: root.checked ? Theme.action-fill : Theme.surface-alt;
+            border-color: root.checked ? Theme.action-fill : Theme.control-stroke;
+            border-width: 1px;
+            Rectangle {
+                x: root.checked ? parent.width - 17px : 3px;
+                y: 3px;
+                width: 14px;
+                height: 14px;
+                border-radius: 7px;
+                background: root.checked ? Theme.action-text : Theme.surface;
+                border-width: root.checked ? 0px : 1px;
+                border-color: Theme.control-stroke;
+            }
+        }
+        caption := Text {
+            text: root.label;
+            color: Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
+
+export component EffectPicker inherits Window {
+    title: "快速找效果";
+    width: root.window-width;
+    height: root.content-height;
+    no-frame: true;
+    always-on-top: true;
+    default-font-family: Theme.font-family;
+    default-font-size: Theme.body;
+    background: transparent;
+
+    in property <length> window-width: 464px;
+    in property <length> available-height: 480px;
+    out property <length> content-height: content.preferred-height + 18px;
+    out property <length> minimum-popup-height: root.showing-settings ? root.content-height
+        : 18px + 38px + 32px + 18px + Theme.small + 6px + 20px + root.result-height;
+    in property <[PickerRow]> rows;
+    in property <int> section-count;
+    in-out property <string> query;
+    in-out property <string> hotkey: "Ctrl+Alt+Space";
+    in-out property <bool> selected-only;
+    in-out property <bool> favorites-only;
+    in-out property <bool> english-first;
+    in-out property <string> theme-mode: "dark";
+    in-out property <string> accent-key: "blue";
+    in property <string> ui-font: "Microsoft YaHei UI";
+    in property <string> ui-font-scale: "normal";
+    in-out property <bool> layer-mode;
+    in-out property <int> current-index: -1;
+    in property <bool> settings-only;
+    in-out property <bool> showing-settings;
+    in property <bool> shortcut-conflict;
+    in property <bool> saving-hotkey;
+    in property <string> settings-error;
+    in-out property <string> hotkey-error;
+    in property <bool> can-apply;
+    in property <bool> busy;
+    in property <bool> error;
+    in property <string> status;
+
+    callback refresh();
+    callback dismiss();
+    callback add-current-effect();
+    callback add-effect(string);
+    callback remove-effect(int);
+    callback favorite(string);
+    callback save-preference(string);
+    callback capture-hotkey(string);
+    callback record-hotkey(string, bool, bool, bool, bool) -> string;
+    callback placement-changed();
+
+    private property <bool> recording: false;
+    private property <string> pending-hotkey-key;
+    private property <string> pending-hotkey;
+    private property <string> catalog-query;
+    private property <bool> composing: query-input.preedit-text != "";
+    private property <bool> ime-commit: false;
+    private property <length> result-height: max(42px, Theme.body + Theme.small + 17px);
+    private property <string> status-line: root.busy || root.error || !root.can-apply ? root.status
+        : root.rows.length > 0 ? "" : root.layer-mode
+            ? (root.query != "" ? "图层中没有匹配的效果" : "选中的图层没有效果")
+            : root.favorites-only ? (root.query != "" ? "收藏中没有匹配的效果" : "还没有收藏的效果")
+            : root.query != "" ? "没有找到匹配的效果" : "";
+    private property <length> result-limit: max(0px, min(312px,
+        root.available-height - 18px - 38px - 32px - 12px
+        - (root.status-line == "" ? 0px : result-status.preferred-height + 6px)));
+    private property <color> group-ink: Theme.dark ? #d1dcf2 : #44516d;
+    private property <color> detail-ink: Theme.dark ? #a3aab6 : #5e626e;
+    private property <color> secondary-ink: {
+        if (root.accent-key == "violet") { return Theme.dark ? #c4b5fd : #6d28d9; }
+        if (root.accent-key == "teal") { return Theme.dark ? #5eead4 : #0f766e; }
+        if (root.accent-key == "amber") { return Theme.dark ? #fbbf24 : #92400e; }
+        if (root.accent-key == "rose") { return Theme.dark ? #f9a8d4 : #be185d; }
+        if (root.accent-key == "slate") { return Theme.dark ? #cbd5e1 : #334155; }
+        return Theme.dark ? #7ca9ff : #1d4ed8;
+    }
+
+    changed theme-mode => {
+        Theme.mode = root.theme-mode;
+        Palette.color-scheme = root.theme-mode == "dark" ? ColorScheme.dark
+            : root.theme-mode == "light" ? ColorScheme.light : ColorScheme.unknown;
+    }
+    changed accent-key => { Theme.accent-key = root.accent-key; }
+    changed ui-font => { Theme.font-family = root.ui-font; }
+    changed ui-font-scale => { Theme.font-scale = root.ui-font-scale; }
+    changed minimum-popup-height => { root.placement-changed(); }
+    init => {
+        Theme.mode = root.theme-mode;
+        Theme.accent-key = root.accent-key;
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    changed composing => { root.ime-commit = !root.composing; }
+    Timer {
+        interval: 100ms;
+        running: root.ime-commit;
+        triggered => { root.ime-commit = false; }
+    }
+
+    public function focus-initial() {
+        root.ime-commit = false;
+        if (root.showing-settings) { settings-focus.focus(); }
+        else { query-input.focus(); }
+    }
+
+    public function restore-search-focus() {
+        if (!root.showing-settings && !query-input.has-focus) { query-input.focus(); }
+    }
+
+    public function reset-session() {
+        root.stop-recording();
+        root.catalog-query = "";
+        root.query = "";
+        root.ime-commit = false;
+    }
+
+    public function stop-recording() {
+        root.recording = false;
+        root.pending-hotkey-key = "";
+        root.pending-hotkey = "";
+        root.hotkey-error = "";
+    }
+
+    function close-settings() {
+        root.stop-recording();
+        if (root.settings-only) { root.dismiss(); }
+        else { root.showing-settings = false; query-input.focus(); }
+    }
+
+    function edit-query() {
+        root.current-index = !root.layer-mode && root.rows.length > 0 ? 0 : -1;
+        if (root.rows.length > 0) { rows-list.ensure-row-visible(0, ScrollBehavior.instant); }
+        root.refresh();
+    }
+
+    function switch-layer-mode() {
+        if (root.layer-mode) {
+            root.layer-mode = false;
+            root.query = root.catalog-query;
+        } else {
+            root.catalog-query = root.query;
+            root.layer-mode = true;
+            root.query = "";
+        }
+        root.edit-query();
+        query-input.focus();
+    }
+
+    function select-row(index: int) {
+        root.current-index = index;
+        if (root.layer-mode) { layer-list.focus(); }
+        else { query-input.focus(); }
+    }
+
+    function move-selection(delta: int) {
+        if (root.rows.length > 0) {
+            root.select-row(clamp(root.current-index + delta, 0, root.rows.length - 1));
+            rows-list.ensure-row-visible(root.current-index, ScrollBehavior.instant);
+        }
+    }
+
+    function apply-selection() {
+        if (!root.showing-settings && !root.busy && root.can-apply
+            && root.current-index >= 0 && root.current-index < root.rows.length) {
+            if (root.layer-mode) {
+                root.remove-effect(root.rows[root.current-index].instance);
+            } else {
+                root.add-effect(root.rows[root.current-index].match-id);
+            }
+        }
+    }
+
+    Rectangle {
+        background: Theme.dark ? #181a1a : #ffffff;
+        border-width: 1px;
+        border-color: Theme.control-stroke;
+        border-radius: 14px;
+    }
+
+    escape-handler := FocusScope {
+        forward-focus: query-input;
+        key-pressed(event) => {
+            if (event.text == Key.Escape && !root.composing && !root.ime-commit) {
+                if (root.showing-settings) { root.close-settings(); }
+                else { root.dismiss(); }
+                return accept;
+            }
+            return reject;
+        }
+
+        content := VerticalLayout {
+            x: 9px;
+            y: 9px;
+            width: parent.width - 18px;
+            height: self.preferred-height;
+            spacing: 0px;
+
+            Rectangle {
+                visible: !root.showing-settings;
+                height: root.showing-settings ? 0px : 38px;
+                border-radius: 10px;
+                border-width: query-input.has-focus ? 2px : 1px;
+                border-color: query-input.has-focus ? Theme.focus-ring : Theme.control-stroke;
+                background: Theme.dark ? #131515 : Theme.bg;
+                Text {
+                    x: 10px;
+                    text: "\u{e721}";
+                    font-family: Theme.icon-family;
+                    font-size: 12px;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+                Text {
+                    x: 30px;
+                    width: parent.width - 38px;
+                    text: root.layer-mode ? "搜索图层中的效果" : "搜索效果、套装或拼音首字母";
+                    visible: root.query == "" && !root.composing;
+                    font-size: max(14px, Theme.body);
+                    overflow: elide;
+                    color: Theme.muted;
+                    vertical-alignment: center;
+                }
+                query-input := TextInput {
+                    x: 30px;
+                    width: parent.width - (root.query == "" ? 38px : 62px);
+                    height: parent.height;
+                    text <=> root.query;
+                    enabled: !root.showing-settings;
+                    single-line: true;
+                    color: Theme.text;
+                    font-size: max(14px, Theme.body);
+                    selection-background-color: Theme.accent;
+                    selection-foreground-color: Theme.accent-text;
+                    vertical-alignment: center;
+                    accessible-label: root.layer-mode ? "搜索图层中的效果" : "搜索效果";
+                    edited => { root.edit-query(); }
+                    key-pressed(event) => {
+                        if (root.composing) {
+                            return event.text == Key.Return ? accept : reject;
+                        }
+                        if (event.text == Key.Return) {
+                            if (!event.repeat && !root.ime-commit && !root.layer-mode && root.can-apply && !root.busy) {
+                                root.add-current-effect();
+                            }
+                            return accept;
+                        }
+                        if (event.text == Key.UpArrow || event.text == Key.DownArrow) {
+                            root.move-selection(event.text == Key.UpArrow ? -1 : 1);
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    key-released(event) => {
+                        if (event.text == Key.Return) { root.ime-commit = false; }
+                        return reject;
+                    }
+                }
+                if root.query != "": PickerIconButton {
+                    x: parent.width - self.width - 3px;
+                    y: (parent.height - self.height) / 2;
+                    width: 26px;
+                    height: 27px;
+                    symbol: "\u{e711}";
+                    hint: "清空搜索";
+                    activate => { root.query = ""; root.edit-query(); query-input.focus(); }
+                }
+            }
+
+            if root.showing-settings: Rectangle {
+                height: max(19px, Theme.title + 4px);
+                Text {
+                    x: 3px;
+                    text: "快速找效果设置";
+                    color: Theme.text;
+                    font-size: Theme.title;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+            if root.showing-settings: VerticalLayout {
+                padding-top: 6px;
+                spacing: 6px;
+
+                Rectangle { height: 1px; background: Theme.border; }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    padding-left: 3px;
+                    height: 32px;
+                    Text { text: "快捷键"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                    hotkey-focus := FocusScope {
+                        width: hotkey-caption.preferred-width + 24px;
+                        function toggle-recording() {
+                            if (root.recording) { root.stop-recording(); }
+                            else { root.recording = true; self.focus(); }
+                        }
+                        focus-changed-event => {
+                            if (!self.has-focus && !root.saving-hotkey) { root.stop-recording(); }
+                        }
+                        Rectangle {
+                            border-radius: 7px;
+                            border-width: hotkey-focus.has-focus ? 2px : 1px;
+                            border-color: hotkey-focus.has-focus ? Theme.focus-ring : Theme.control-stroke;
+                            background: root.recording ? Theme.action-fill
+                                : hotkey-pointer.has-hover ? Theme.hover : Theme.field-fill;
+                            accessible-role: button;
+                            accessible-label: "修改快速找效果快捷键";
+                            accessible-enabled: !root.saving-hotkey;
+                            accessible-action-default => {
+                                if (!root.saving-hotkey) { hotkey-focus.toggle-recording(); }
+                            }
+                            hotkey-caption := Text {
+                                text: root.recording ? "按下快捷键…" : root.hotkey;
+                                color: root.recording ? Theme.action-text : Theme.text;
+                                font-weight: 500;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            hotkey-pointer := TouchArea {
+                                enabled: !root.saving-hotkey;
+                                mouse-cursor: pointer;
+                                clicked => { hotkey-focus.toggle-recording(); }
+                            }
+                        }
+                        key-pressed(event) => {
+                            if (!root.recording) {
+                                if (!root.saving-hotkey && !event.repeat && (event.text == Key.Return || event.text == " ")) {
+                                    hotkey-focus.toggle-recording();
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                            if (event.text == Key.Escape) { root.stop-recording(); return accept; }
+                            if (!event.repeat && !root.saving-hotkey && root.pending-hotkey-key == ""
+                                && event.text != Key.Control && event.text != Key.Alt && event.text != Key.AltGr
+                                && event.text != Key.Shift && event.text != Key.Meta) {
+                                root.pending-hotkey-key = event.text;
+                                root.pending-hotkey = root.record-hotkey(event.text, event.modifiers.control,
+                                    event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
+                            }
+                            return accept;
+                        }
+                        key-released(event) => {
+                            if (!root.recording) { return reject; }
+                            if (event.text == root.pending-hotkey-key) {
+                                root.pending-hotkey-key = "";
+                                if (root.pending-hotkey == "") {
+                                    root.hotkey-error = "这个键暂不能用作快捷键，请试试字母、数字、空格或功能键";
+                                } else {
+                                    root.capture-hotkey(root.pending-hotkey);
+                                }
+                                root.pending-hotkey = "";
+                            }
+                            return accept;
+                        }
+                    }
+                }
+                if root.recording || root.shortcut-conflict: Text {
+                    text: root.recording ? (root.hotkey-error != "" ? root.hotkey-error : "按下要用的键，松开即保存。Esc 取消。")
+                        : "这个快捷键已被占用，请重新设置。";
+                    color: root.hotkey-error != "" || !root.recording ? Theme.danger : Theme.muted;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+
+                GridLayout {
+                    padding-left: 3px;
+                    spacing: 6px;
+                    Row {
+                        Text { width: 45px; text: "主题"; color: Theme.text; vertical-alignment: center; }
+                        PickerSegments {
+                            label: "快速找效果主题";
+                            labels: ["深色", "浅色", "跟随系统"];
+                            keys: ["dark", "light", "system"];
+                            current: root.theme-mode;
+                            picked(key) => { root.theme-mode = key; root.save-preference("themeMode"); }
+                        }
+                    }
+                    Row {
+                        Text { width: 45px; text: "强调色"; color: Theme.text; vertical-alignment: center; }
+                        PickerSegments {
+                            label: "快速找效果强调色";
+                            labels: ["群青", "紫罗兰", "青碧", "琥珀", "玫瑰", "石板"];
+                            keys: ["blue", "violet", "teal", "amber", "rose", "slate"];
+                            current: root.accent-key;
+                            picked(key) => { root.accent-key = key; root.save-preference("accentKey"); }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: start;
+                    PickerSwitch {
+                        label: "只看已选插件";
+                        checked: root.selected-only;
+                        activate => { root.selected-only = !root.selected-only; root.save-preference("selectedOnly"); }
+                    }
+                }
+                if root.settings-error != "": Text {
+                    color: Theme.danger;
+                    font-size: Theme.small;
+                    text: root.settings-error;
+                    wrap: word-wrap;
+                }
+            }
+
+            layer-list := FocusScope {
+                visible: !root.showing-settings && root.rows.length > 0;
+                enabled: !root.showing-settings && root.layer-mode && root.rows.length > 0;
+                height: self.visible ? 6px + min(root.result-limit, root.rows.length * root.result-height + root.section-count * 20px) : 0px;
+                key-pressed(event) => {
+                    if (!root.layer-mode || event.modifiers.control || event.modifiers.alt
+                        || event.modifiers.shift || event.modifiers.meta) { return reject; }
+                    if (event.text == Key.UpArrow || event.text == Key.DownArrow) {
+                        root.move-selection(event.text == Key.UpArrow ? -1 : 1);
+                        return accept;
+                    }
+                    if (event.text == Key.Backspace) {
+                        if (!event.repeat) { root.apply-selection(); }
+                        return accept;
+                    }
+                    return reject;
+                }
+                rows-list := ListView {
+                    y: 6px;
+                    width: parent.width;
+                    height: max(0px, parent.height - 6px);
+                    accessible-label: root.layer-mode ? "当前层效果列表" : "效果搜索结果";
+                    for row[index] in root.rows: Rectangle {
+                        height: root.result-height + (row.group == "" ? 0px : 20px);
+                        if row.group != "": Text {
+                            x: 7px;
+                            width: parent.width - 14px;
+                            height: 20px;
+                            text: row.group;
+                            color: root.group-ink;
+                            font-size: Theme.small + 1px;
+                            font-weight: 600;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        Rectangle {
+                            y: parent.height - root.result-height;
+                            height: root.result-height - 2px;
+                            border-radius: 7px;
+                            background: root.current-index == index ? Theme.accent-soft
+                                : row-target.has-hover ? Theme.hover : transparent;
+                            accessible-role: list-item;
+                            accessible-label: titles.primary-title
+                                + (row.version == "" ? "" : "，" + row.version)
+                                + (titles.secondary-title == "" ? "" : "，" + titles.secondary-title)
+                                + (row.detail == "" ? "" : "，" + row.detail);
+                            accessible-action-default => { root.select-row(index); }
+                            row-target := TouchArea {
+                                clicked => { root.select-row(index); }
+                                double-clicked => {
+                                    if (!root.layer-mode) { root.apply-selection(); }
+                                }
+                            }
+                            if root.current-index == index: Rectangle {
+                                x: 0px;
+                                width: 2px;
+                                y: (parent.height - self.height) / 2;
+                                height: 22px;
+                                border-radius: 1px;
+                                background: Theme.accent;
+                            }
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: 3px;
+                                spacing: 5px;
+                                titles := VerticalLayout {
+                                    property <bool> english-primary: !root.layer-mode && root.english-first;
+                                    property <string> primary-title: self.english-primary
+                                        ? (row.en != "" ? row.en : row.zh) : (row.zh != "" ? row.zh : row.en);
+                                    property <string> secondary-title: row.en == "" || row.zh == "" || row.en == row.zh
+                                        ? "" : self.english-primary ? row.zh : row.en;
+                                    min-width: 0px;
+                                    horizontal-stretch: 1;
+                                    alignment: center;
+                                    spacing: 2px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: titles.primary-title;
+                                            color: Theme.text;
+                                            font-size: Theme.body + 1px;
+                                            font-weight: 600;
+                                            min-width: 0px;
+                                            max-width: titles.secondary-title != "" ? (root.window-width - 90px) * 0.60 : 1000px;
+                                            horizontal-stretch: titles.secondary-title == "" ? 1 : 0;
+                                            overflow: elide;
+                                        }
+                                        if row.version != "": Text {
+                                            text: row.version;
+                                            color: root.group-ink;
+                                            font-size: Theme.small;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                        }
+                                        if titles.secondary-title != "": Text {
+                                            text: titles.secondary-title;
+                                            color: root.secondary-ink;
+                                            font-size: Theme.small;
+                                            font-weight: 500;
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Text { text: row.detail; color: root.detail-ink; font-size: Theme.small; overflow: elide; }
+                                }
+                                if !root.layer-mode: PickerIconButton {
+                                    star: true;
+                                    checked: row.favorite;
+                                    hint: (row.favorite ? "取消收藏 " : "收藏 ") + titles.primary-title
+                                        + (row.version == "" ? "" : " " + row.version);
+                                    activate => { root.favorite(row.match-id); query-input.focus(); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                visible: !root.showing-settings && root.status-line != "";
+                height: self.visible ? result-status.preferred-height + 6px : 0px;
+                result-status := Text {
+                    x: 4px;
+                    y: 6px;
+                    width: parent.width - 4px;
+                    text: root.status-line;
+                    color: root.error ? Theme.danger : Theme.muted;
+                    font-size: Theme.small;
+                    wrap: word-wrap;
+                }
+            }
+
+            HorizontalLayout {
+                height: 38px;
+                padding-top: 6px;
+                spacing: 3px;
+                if !root.showing-settings && !root.layer-mode: PickerIconButton {
+                    width: 56px;
+                    caption: root.english-first ? "英 / 中" : "中 / 英";
+                    hint: root.english-first ? "切换为中文在前" : "切换为英文在前";
+                    activate => {
+                        root.english-first = !root.english-first;
+                        root.save-preference("englishFirst");
+                        query-input.focus();
+                    }
+                }
+                if !root.showing-settings && !root.layer-mode: PickerIconButton {
+                    star: true;
+                    checked: root.favorites-only;
+                    checkable: true;
+                    hint: "只看收藏";
+                    activate => {
+                        root.favorites-only = !root.favorites-only;
+                        root.save-preference("favoritesOnly");
+                        query-input.focus();
+                    }
+                }
+                if !root.showing-settings && !root.layer-mode: PickerIconButton {
+                    symbol: "\u{e71c}";
+                    checked: root.selected-only;
+                    checkable: true;
+                    hint: "只看已选插件";
+                    activate => {
+                        root.selected-only = !root.selected-only;
+                        root.save-preference("selectedOnly");
+                        query-input.focus();
+                    }
+                }
+                if !root.showing-settings: PickerIconButton {
+                    width: 65px;
+                    caption: "图层效果";
+                    hint: root.layer-mode ? "返回搜索效果" : "查看选中图层的效果";
+                    enabled: !root.busy && (root.layer-mode || root.can-apply);
+                    checkable: true;
+                    checked: root.layer-mode;
+                    activate => { root.switch-layer-mode(); }
+                }
+                settings-focus := FocusScope {
+                    width: 32px;
+                    vertical-stretch: 0;
+                    key-pressed(event) => {
+                        if (!event.repeat && (event.text == Key.Return || event.text == " ")) {
+                            settings-button.activate();
+                            return accept;
+                        }
+                        return reject;
+                    }
+                    settings-button := PickerIconButton {
+                        symbol: root.showing-settings ? "\u{e72b}" : "\u{e713}";
+                        hint: root.showing-settings ? (root.settings-only ? "关闭设置" : "返回搜索") : "快速找效果设置";
+                        activate => {
+                            if (root.showing-settings) { root.close-settings(); }
+                            else { root.showing-settings = true; settings-focus.focus(); }
+                        }
+                    }
+                }
+                Text {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                    text: !root.showing-settings && root.can-apply && !root.error ? root.status : "";
+                    color: Theme.muted;
+                    font-size: Theme.small;
+                    overflow: elide;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+                if !root.showing-settings && root.rows.length > 0 && root.can-apply: WorkbenchButton {
+                    quiet: true;
+                    text: root.layer-mode ? "删除  ⌫" : "添加  ↵";
+                    accessible-label: root.layer-mode ? "删除选中的效果" : "添加到选中图层";
+                    enabled: root.current-index >= 0 && !root.busy;
+                    clicked => { root.apply-selection(); }
+                }
+            }
+        }
+    }
+}

@@ -7,8 +7,8 @@ Loader {
     anchors.fill: parent
     property real radius: 0
 
-    // Video and live scenes show through the tint directly, with no panel texture.
-    active: visible && Theme.bgImage !== "" && !Theme.bgIsVideo && !Theme.bgIsScene
+    // Video shows through the tint directly.
+    active: visible && Theme.bgImage !== "" && !Theme.bgIsVideo
             && Theme.glassBlur > 0 && Theme.backdropItem !== null
             && GraphicsInfo.api !== GraphicsInfo.Software
 

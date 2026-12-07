@@ -96,6 +96,11 @@ def decrypt_legacy(blob: bytes) -> Optional[Dict[str, str]]:
 
 def write_dat(obj: Dict[str, str], path: str) -> int:
     """原子写入 .dat，返回文件字节数。"""
+    from ..native_backend import selected
+
+    native = selected()
+    if native is not None:
+        return native.write_dictionary_dat(path, list(obj.items()), DICT_KEY)
     blob = encrypt_legacy(obj)
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     import time

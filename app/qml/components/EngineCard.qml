@@ -12,6 +12,7 @@ ColumnLayout {
 
     readonly property var session: backend ? backend.engineSessionView : null
     readonly property bool running: !!session && session.running
+    readonly property bool available: !!backend && backend.engineAvailable !== false
     readonly property bool busy: !!backend && (backend.busy || !!session && session.busy)
 
     spacing: Theme.spaceMd
@@ -31,7 +32,9 @@ ColumnLayout {
 
     Connections {
         target: card.backend
-        function onInventoryChanged() { card.refreshChecks() }
+        ignoreUnknownSignals: true
+        function onInventoryChanged() { if (card.visible) card.refreshChecks() }
+        function onPluginSelectionChanged() { if (card.visible) card.refreshChecks() }
     }
 
     component Panel: Rectangle {
@@ -180,7 +183,7 @@ ColumnLayout {
                     objectName: "engineStopAction"
                     text: "停止引擎"
                     danger: true
-                    enabledButton: card.running
+                    enabledButton: card.running || !!card.session && card.session.starting === true
                     onClicked: card.backend.stopEngine()
                 }
 
@@ -188,7 +191,7 @@ ColumnLayout {
                     objectName: "engineStartAction"
                     text: card.running ? "重启引擎" : "启动引擎"
                     primary: true
-                    enabledButton: !!card.backend && !card.busy
+                    enabledButton: card.available && !!card.backend && !card.busy
                     onClicked: card.backend.startEngine()
                 }
             }
@@ -204,6 +207,14 @@ ColumnLayout {
             Layout.fillWidth: true
             visible: text.length > 0
             text: card.backend ? card.backend.engineDictDiag : ""
+            color: Theme.warn
+        }
+
+        BodyText {
+            objectName: "engineUnavailableNotice"
+            Layout.fillWidth: true
+            visible: !card.available
+            text: "当前构建尚未包含汉化引擎：启动/停止、UTF-8 修复层与兼容性停用不可用。"
             color: Theme.warn
         }
     }

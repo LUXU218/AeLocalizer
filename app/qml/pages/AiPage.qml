@@ -31,7 +31,7 @@ Item {
                 text: "扫描"
                 symbol: "\uE72C"
                 Layout.preferredHeight: 34
-                enabledButton: page.backend && !page.backend.busy
+                enabledButton: page.backend && !page.backend.busy && page.backend.scanningPlugins !== true
                 onClicked: page.backend.scan()
             }
 

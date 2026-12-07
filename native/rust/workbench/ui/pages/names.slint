@@ -1,0 +1,902 @@
+import { ListView, TextEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AppearanceSurface, GlassPanel } from "../appearance.slint";
+import { ActionControl, SegmentButton, WorkbenchButton as Button, WorkbenchInput } from "../controls.slint";
+import { TranslationButton, TranslationChoice, TranslationField, TranslationIcon } from "translation-controls.slint";
+
+export struct EffectNameRow {
+    en: string,
+    zh: string,
+    vendor: string,
+    suite: string,
+    status: string,
+    slot: int,
+    extra-files: int,
+    group-size: int,
+    too-long: bool,
+    locked: bool,
+    selected: bool,
+}
+
+export struct DictionaryRow {
+    en: string,
+    zh: string,
+    layer: string,
+    gauge: string,
+    scope-key: string,
+    scope-label: string,
+    locked: bool,
+}
+
+export global NamesState {
+    in property <[EffectNameRow]> rows;
+    in property <[string]> vendors;
+    in property <string> vendor-caption;
+    in property <int> selected-count;
+    in property <int> visible-count;
+    in property <string> stats;
+    in property <string> notice;
+    in-out property <string> query;
+    in-out property <int> vendor-index;
+    in-out property <bool> only-translated;
+    in-out property <bool> dictionary-open;
+    in property <bool> scanned;
+    in property <bool> loading;
+    in property <string> batch-left;
+    in-out property <string> batch-right;
+    in property <string> batch-preview;
+    in property <bool> batch-can-write;
+    callback filter();
+    callback toggle(string, bool);
+    callback sweep(int, int);
+    callback select-all(bool);
+    callback select-suite(string, bool);
+    callback save-name(string, string);
+    callback clear-selected();
+    callback copy-selection(bool);
+    callback send-ai();
+    callback open-batch();
+    callback preview-batch();
+    callback write-batch();
+    callback copy-batch();
+    callback open-dictionary();
+}
+
+export global DictionaryState {
+    in property <[DictionaryRow]> rows;
+    in property <int> clear-count;
+    in property <bool> loading;
+    in property <bool> busy;
+    in property <bool> can-undo;
+    in property <bool> pack-preview-ready;
+    in property <bool> pack-verified;
+    in property <string> pack-summary;
+    in property <string> notice;
+    in-out property <string> query;
+    in-out property <string> new-en;
+    in-out property <string> new-zh;
+    callback filter();
+    callback add-entry();
+    callback save-entry(string, string, string);
+    callback choose-file(string) -> bool;
+    callback import-pack();
+    callback clear-dictionary();
+    callback undo-clear();
+}
+
+component Caption inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+}
+
+component RowLabel inherits Caption {
+    color: Theme.text;
+    overflow: elide;
+    min-width: 0px;
+}
+
+component Panel inherits GlassPanel {
+    out property <length> margin: Theme.space-md + 4px;
+    tint: Theme.wallpaper ? Theme.glass-tint : Theme.surface;
+    tint-opacity: Theme.panel-opacity;
+    border-width: Theme.wallpaper ? 0px : 1px;
+    border-color: Theme.border;
+    border-radius: 10px;
+    clip: true;
+}
+
+component DialogCard inherits Rectangle {
+    background: Theme.surface-alt;
+    border-width: 1px;
+    border-color: Theme.control-stroke;
+    border-radius: 14px;
+}
+
+component EditCell inherits Rectangle {
+    in property <string> value;
+    in property <string> placeholder;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback save(string);
+    private property <bool> edited;
+
+    horizontal-stretch: 1;
+    min-width: 0px;
+    clip: true;
+    forward-focus: editor;
+    accessible-role: text-input;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-read-only: !root.enabled;
+    accessible-value: editor.text;
+    accessible-action-set-selection-offsets(anchor, focus) => { editor.set-selection-offsets(anchor, focus); }
+    accessible-action-set-value(value) => {
+        if (root.enabled) {
+            // A complete accessibility value bypasses the editor's keyboard callbacks.
+            editor.text = value;
+            root.edited = true;
+            root.commit();
+        }
+    }
+
+    function commit() {
+        if (root.edited) {
+            root.edited = false;
+            if (editor.text != root.value) { root.save(editor.text); }
+        }
+    }
+    changed value => {
+        if (!self.edited) { editor.text = self.value; }
+    }
+
+    Caption {
+        x: 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.placeholder;
+        visible: editor.text == "" && editor.preedit-text == "" && !editor.has-focus;
+        accessible-role: none;
+    }
+    editor := TextInput {
+        width: 100%;
+        height: 100%;
+        text: root.value;
+        font-size: Theme.small;
+        enabled: root.enabled;
+        accessible-role: none;
+        vertical-alignment: center;
+        color: Theme.text;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: Theme.accent-text;
+        edited => { root.edited = true; }
+        accepted => { root.commit(); }
+        changed has-focus => { if (!self.has-focus) { root.commit(); } }
+    }
+    Rectangle {
+        y: parent.height - 2px;
+        height: 2px;
+        visible: editor.has-focus;
+        background: Theme.accent;
+    }
+}
+
+component TableSearch inherits TranslationField {
+    symbol: "\u{e721}";
+    inset: true;
+    side-padding: Theme.space-md;
+    text-size: Theme.small;
+    horizontal-stretch: 0;
+}
+
+component TableAction inherits TranslationButton {
+    quiet: true;
+    text-size: Theme.small;
+    side-padding: Theme.space-xs + 2px;
+    preferred-height: 26px;
+    min-height: 26px;
+}
+
+component TableFooter inherits HorizontalLayout {
+    in property <string> message;
+    in property <int> visible-count;
+    in property <length> inset;
+    padding-left: inset;
+    padding-right: inset;
+    spacing: Theme.space-md;
+    height: 30px;
+    Caption { text: root.message; overflow: elide; horizontal-stretch: 1; }
+    Caption { text: "显示 " + root.visible-count + " 条"; }
+}
+
+export enum NamePointerPhase { press, move, release, cancel }
+
+component NameList inherits Panel {
+    in property <bool> ready;
+    private property <bool> copy-translations;
+    private property <int> translation-anchor: -1;
+    private property <bool> translation-shift;
+    private property <length> english-width: min(370px, round(self.width * 0.44 / 1px) * 1px);
+    private property <length> status-width: max(104px, Theme.small * 8);
+    private property <length> row-height: Theme.density == "relaxed" ? 34px : 30px;
+    private property <int> drag-anchor: -1;
+    private property <int> drag-last: -1;
+    private property <bool> drag-extended;
+    private property <length> drag-y;
+    private property <int> scroll-direction: drag-y < 32px ? -1 : drag-y > table.height - 32px ? 1 : 0;
+
+    public function cancel-selection-input() {
+        self.translation-pointer(NamePointerPhase.cancel, 0px, 0px, false);
+        self.drag-anchor = -1;
+    }
+
+    public function translation-pointer(phase: NamePointerPhase, x: length, y: length, extend: bool) -> bool {
+        let list-x = x - table.absolute-position.x;
+        let list-y = y - table.absolute-position.y;
+        if (phase == NamePointerPhase.press) {
+            let zh-start = root.margin + root.english-width + Theme.space-md;
+            let zh-end = table.width - root.margin - root.status-width - Theme.space-md;
+            if (NamesState.visible-count == 0 || !root.ready || list-x < zh-start || list-x >= zh-end
+                || list-y < 0px || list-y >= table.height
+                || list-y - table.content-y >= NamesState.rows.length * root.row-height) {
+                return false;
+            }
+            let index = root.row-at(list-y);
+            let row = NamesState.rows[index];
+            if (row.group-size > 0) { return false; }
+            if (extend) {
+                root.translation-shift = true;
+                root.copy-translations = true;
+                NameKeys.focus();
+                NamesState.toggle(row.en, true);
+                return true;
+            }
+            root.translation-anchor = index;
+            return false;
+        }
+        if (phase == NamePointerPhase.move) {
+            if (root.translation-shift) { return true; }
+            if (root.translation-anchor < 0) { return false; }
+            if (root.drag-anchor < 0) {
+                if (root.row-at(list-y) == root.translation-anchor) { return false; }
+                root.copy-translations = true;
+                NameKeys.focus();
+                root.drag-anchor = root.translation-anchor;
+                root.drag-last = root.translation-anchor;
+                root.drag-extended = false;
+            }
+            root.sweep(list-y);
+            return true;
+        }
+        let handled = root.translation-shift || (root.translation-anchor >= 0 && root.drag-anchor >= 0);
+        if (root.translation-anchor >= 0) { root.drag-anchor = -1; }
+        root.translation-anchor = -1;
+        root.translation-shift = false;
+        return handled;
+    }
+
+    function row-at(y: length) -> int {
+        return clamp(floor((clamp(y, 0px, max(0px, table.height - 1px)) - table.content-y) / root.row-height), 0, NamesState.rows.length - 1);
+    }
+    function sweep(y: length) {
+        root.drag-y = y;
+        let row = root.row-at(y);
+        if (row != root.drag-last) {
+            root.drag-last = row;
+            root.drag-extended = true;
+            NamesState.sweep(root.drag-anchor, row);
+        }
+    }
+
+    Timer {
+        interval: 40ms;
+        running: root.drag-anchor >= 0 && root.drag-extended && root.scroll-direction != 0;
+        triggered => {
+            table.content-y = clamp(table.content-y - 16px * root.scroll-direction, min(0px, table.height - NamesState.rows.length * root.row-height), 0px);
+            root.sweep(root.drag-y);
+        }
+    }
+
+    VerticalLayout {
+        x: 1px;
+        y: 1px;
+        width: root.width - 2px;
+        height: root.height - 2px;
+        spacing: 0px;
+        HorizontalLayout {
+            height: 46px;
+            padding-left: root.margin;
+            padding-right: root.margin;
+            padding-top: Theme.space-sm;
+            padding-bottom: Theme.space-xs;
+            spacing: Theme.space-sm;
+            TableSearch {
+                text <=> NamesState.query;
+                label: "搜索英文或中文";
+                placeholder: "搜索英文或中文";
+                width: min(324px, max(100px, root.width * 0.35));
+                edited => { NamesState.filter(); table.content-y = 0px; }
+            }
+            TranslationChoice {
+                width: min(186px, root.width * 0.27);
+                label: "筛选插件厂商";
+                options: NamesState.vendors;
+                current-index: NamesState.vendor-index;
+                caption: NamesState.vendor-caption;
+                selected(index) => { NamesState.vendor-index = index; NamesState.filter(); table.content-y = 0px; }
+            }
+            TableAction {
+                text: "只看已译";
+                symbol: NamesState.only-translated ? "\u{e73a}" : "\u{e739}";
+                checkable: true;
+                checked: NamesState.only-translated;
+                side-padding: Theme.space-xs;
+                accessible-role: checkbox;
+                clicked => { NamesState.only-translated = !NamesState.only-translated; NamesState.filter(); table.content-y = 0px; }
+            }
+            Rectangle {
+                horizontal-stretch: 1;
+                TouchArea { clicked => { NamesState.select-all(false); } }
+            }
+            Button { text: "批量写入"; primary: true; enabled: root.ready; clicked => { NamesState.open-batch(); batch.show(); } }
+        }
+        HorizontalLayout {
+            height: 30px;
+            padding-left: root.margin;
+            padding-right: root.margin;
+            spacing: Theme.space-xs;
+            Caption { text: "已选 " + NamesState.selected-count + " 条"; }
+            TableAction { text: "全选筛选结果"; enabled: NamesState.visible-count > 0; clicked => { NamesState.select-all(true); } }
+            TableAction { text: "取消选择"; enabled: NamesState.selected-count > 0; clicked => { NamesState.select-all(false); } }
+            if NamesState.selected-count > 0: TableAction { text: "复制英文"; clicked => { NamesState.copy-selection(false); } }
+            if NamesState.selected-count > 0: TableAction { text: "复制译文"; clicked => { NamesState.copy-selection(true); } }
+            Rectangle { horizontal-stretch: 1; }
+            TableAction { text: "AI 重译所选"; enabled: root.ready && NamesState.selected-count > 0; clicked => { NamesState.send-ai(); } }
+            TableAction { text: "清空所选译文"; enabled: root.ready && NamesState.selected-count > 0; clicked => { clear-selected.show(); } }
+        }
+        Rectangle {
+            height: 30px;
+            background: Theme.surface-alt;
+            HorizontalLayout {
+                padding-left: root.margin;
+                padding-right: root.margin;
+                spacing: Theme.space-md;
+                Caption { text: "英文原名"; width: root.english-width; font-weight: 600; }
+                Caption { text: "中文译文"; horizontal-stretch: 1; font-weight: 600; }
+                Caption { text: "槽位 / 状态"; width: root.status-width; font-weight: 600; }
+            }
+        }
+        Rectangle {
+            min-height: 0px;
+            vertical-stretch: 1;
+            NameKeys := FocusScope {
+                focus-on-click: false;
+                key-pressed(event) => {
+                    if (event.modifiers.control && (event.text == "c" || event.text == "C") && NamesState.selected-count > 0) {
+                        NamesState.copy-selection(root.copy-translations);
+                        return accept;
+                    }
+                    return reject;
+                }
+            }
+            table := ListView {
+                visible: NamesState.visible-count > 0;
+                min-height: 0px;
+                for row in NamesState.rows: Rectangle {
+                    height: root.row-height;
+                    background: row.group-size > 0 ? Theme.hover : row.selected ? Theme.selection :
+                        row.too-long ? Theme.danger.with-alpha(0.09) : transparent;
+
+                    if row.group-size > 0: HorizontalLayout {
+                        padding-left: root.margin;
+                        padding-right: root.margin;
+                        spacing: Theme.space-sm;
+                        RowLabel { text: row.suite; font-weight: 600; }
+                        Caption { text: row.group-size + " 条"; }
+                        Rectangle { horizontal-stretch: 1; }
+                        TableAction { text: "全选本组"; clicked => { NamesState.select-suite(row.suite, true); } }
+                        TableAction { text: "取消本组"; clicked => { NamesState.select-suite(row.suite, false); } }
+                    }
+                    if row.group-size == 0: HorizontalLayout {
+                        padding-left: root.margin;
+                        padding-right: root.margin;
+                        spacing: Theme.space-md;
+                        ActionControl {
+                            width: root.english-width;
+                            label: row.en;
+                            accessible-role: checkbox;
+                            accessible-checkable: true;
+                            accessible-checked: row.selected;
+                            activate => { NamesState.toggle(row.en, false); }
+                            RowLabel {
+                                x: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                text: row.en + (row.extra-files > 0 ? "  ×" + (row.extra-files + 1) : "");
+                                accessible-role: none;
+                            }
+                        }
+                        EditCell {
+                            value: row.zh;
+                            placeholder: "未翻译";
+                            label: row.en + " 的中文译文";
+                            enabled: root.ready;
+                            save(value) => { NamesState.save-name(row.en, value); }
+                        }
+                        Caption {
+                            width: root.status-width;
+                            text: (row.slot > 0 ? row.slot + " B · " : "") + row.status + (row.locked ? " · 锁定" : "");
+                            overflow: elide;
+                            color: row.too-long ? Theme.danger : Theme.muted;
+                        }
+                    }
+                    if row.group-size == 0: Rectangle {
+                        x: root.margin;
+                        y: parent.height - 1px;
+                        width: parent.width - 2 * root.margin;
+                        height: 1px;
+                        background: Theme.border-soft;
+                    }
+                }
+            }
+            // Keep the drag grab on the viewport as rows are recycled while scrolling.
+            if NamesState.visible-count > 0: TouchArea {
+                x: 0px;
+                width: root.margin + root.english-width;
+                mouse-cursor: pointer;
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                        root.copy-translations = false;
+                        NameKeys.focus();
+                        let index = root.row-at(self.mouse-y);
+                        let row = NamesState.rows[index];
+                        if (row.group-size > 0) {
+                            NamesState.select-all(false);
+                        } else if (event.modifiers.shift) {
+                            NamesState.toggle(row.en, true);
+                        } else {
+                            root.drag-anchor = index;
+                            root.drag-last = index;
+                            root.drag-extended = false;
+                        }
+                    }
+                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.up && root.drag-anchor >= 0) {
+                        if (!root.drag-extended) { NamesState.toggle(NamesState.rows[root.drag-anchor].en, false); }
+                        root.drag-anchor = -1;
+                    }
+                    if (event.kind == PointerEventKind.cancel) { root.drag-anchor = -1; }
+                }
+                moved => { if (root.drag-anchor >= 0) { root.sweep(self.mouse-y); } }
+                scroll-event(event) => {
+                    table.content-y = clamp(table.content-y + event.delta-y, min(0px, table.height - NamesState.rows.length * root.row-height), 0px);
+                    return accept;
+                }
+            }
+            if NamesState.visible-count == 0: Caption {
+                text: NamesState.loading ? "正在载入效果名…" : NamesState.scanned ? "没有匹配的效果名" : "请先扫描插件";
+                font-size: Theme.body;
+                horizontal-alignment: center;
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border-soft; }
+        TableFooter {
+            inset: root.margin;
+            visible-count: NamesState.visible-count;
+            message: NamesState.notice != "" ? NamesState.notice : "点击译文编辑，按回车或移开焦点保存";
+        }
+    }
+
+    batch := PopupWindow {
+        width: AppearanceSurface.viewport-width;
+        height: AppearanceSurface.viewport-height;
+        x: -root.absolute-position.x;
+        y: -root.absolute-position.y;
+        close-policy: no-auto-close;
+        forward-focus: batch-keys;
+        batch-keys := FocusScope {
+            forward-focus: batch-editor;
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { batch.close(); return accept; }
+                return reject;
+            }
+            Rectangle { background: #00000060; }
+            TouchArea {
+                clicked => {
+                    if (self.mouse-x < batch-card.x || self.mouse-x >= batch-card.x + batch-card.width
+                        || self.mouse-y < batch-card.y || self.mouse-y >= batch-card.y + batch-card.height) {
+                        batch.close();
+                    }
+                }
+            }
+            batch-card := DialogCard {
+                width: min(parent.width - 40px, 720px);
+                height: min(parent.height - 40px, 460px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: Theme.space-sm;
+                    HorizontalLayout {
+                        RowLabel { text: "批量写入译文"; horizontal-stretch: 1; font-size: Theme.heading; font-weight: 600; }
+                        Button { text: "复制英文"; enabled: NamesState.batch-left != ""; clicked => { NamesState.copy-batch(); } }
+                    }
+                    Caption {
+                        text: "逐行粘贴中文，与左栏一一对应。也可粘贴由 Tab、等号或空格分隔的中英对照，按英文原名匹配。清空译文后恢复词典原值。";
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-md;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: Theme.space-xs;
+                            Caption { text: "所选英文 · " + NamesState.selected-count + " 条"; }
+                            TextEdit {
+                                text: NamesState.batch-left;
+                                placeholder-text: "请在列表中勾选或拖选英文原名";
+                                read-only: true;
+                                accessible-label: "所选英文原名";
+                                vertical-stretch: 1;
+                            }
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: Theme.space-xs;
+                            Caption { text: "译文"; }
+                            batch-editor := TextEdit {
+                                text <=> NamesState.batch-right;
+                                placeholder-text: "在这里粘贴或输入";
+                                accessible-label: "批量译文";
+                                vertical-stretch: 1;
+                                edited => { NamesState.preview-batch(); }
+                            }
+                        }
+                    }
+                    Caption { text: NamesState.batch-preview; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: "取消"; clicked => { batch.close(); } }
+                        Button { text: "写入"; primary: true; enabled: NamesState.batch-can-write; clicked => { NamesState.write-batch(); batch.close(); } }
+                    }
+                }
+            }
+        }
+    }
+    clear-selected := PopupWindow {
+        width: 380px;
+        height: 104px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        close-policy: no-auto-close;
+        forward-focus: clear-names-keys;
+        clear-names-keys := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { clear-selected.close(); return accept; }
+                return reject;
+            }
+            Panel {
+                VerticalLayout {
+                    padding: Theme.space-md;
+                    spacing: Theme.space-sm;
+                    RowLabel { text: "清除 " + NamesState.selected-count + " 条所选译文，恢复词典原值？"; }
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: "取消"; clicked => { clear-selected.close(); } }
+                        Button { text: "清除译文"; primary: true; clicked => { NamesState.clear-selected(); clear-selected.close(); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component DictionaryPage inherits Panel {
+    in property <bool> ready: true;
+    private property <bool> adding;
+    private property <length> english-width: min(330px, round(self.width * 0.31 / 1px) * 1px);
+    private property <length> layer-width: max(60px, Theme.small * 5);
+    private property <length> gauge-width: min(200px, round(self.width * 0.25 / 1px) * 1px);
+
+    function dictionary-action(index: int) {
+        if (index == 0) { DictionaryState.choose-file("effects"); }
+        if (index == 1 && DictionaryState.choose-file("import")) { review.show(); }
+        if (index == 2) { DictionaryState.choose-file("export"); }
+        if (index == 3) { clear-dictionary.show(); }
+        if (index == 4) { DictionaryState.undo-clear(); }
+    }
+
+    VerticalLayout {
+        x: 1px;
+        y: 1px;
+        width: root.width - 2px;
+        height: root.height - 2px;
+        spacing: 0px;
+        HorizontalLayout {
+            height: 48px;
+            padding-left: root.margin;
+            padding-right: root.margin;
+            padding-top: Theme.space-sm;
+            padding-bottom: Theme.space-sm;
+            spacing: Theme.space-sm;
+            TableSearch {
+                text <=> DictionaryState.query;
+                label: "搜索词条或所属效果";
+                placeholder: "搜索词条或所属效果";
+                width: min(324px, max(100px, root.width * 0.35));
+                edited => { DictionaryState.filter(); words.content-y = 0px; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            TranslationChoice {
+                width: 91px;
+                label: "词典文件";
+                caption: "词典文件";
+                popup-width: 156px;
+                align-end: true;
+                enabled: root.ready && !DictionaryState.busy;
+                options: ["载入效果名表", "导入词典包", "导出词典", "清空词典…", "撤销上次清空"];
+                option-enabled: [true, true, true, DictionaryState.clear-count > 0, DictionaryState.can-undo];
+                selected(index) => { root.dictionary-action(index); }
+            }
+            Button {
+                text: root.adding ? "收起新增" : "新增词条";
+                primary: !root.adding;
+                enabled: root.ready && !DictionaryState.busy;
+                clicked => { root.adding = !root.adding; }
+            }
+        }
+        if root.adding: HorizontalLayout {
+            padding-left: root.margin;
+            padding-right: root.margin;
+            padding-bottom: Theme.space-sm;
+            spacing: Theme.space-sm;
+            new-english := WorkbenchInput {
+                text <=> DictionaryState.new-en;
+                placeholder-text: "英文原名";
+                accessible-label: "新词条英文原名";
+                enabled: root.ready && !DictionaryState.busy;
+                init => { self.focus(); }
+                accepted => { new-translation.focus(); }
+            }
+            new-translation := WorkbenchInput {
+                text <=> DictionaryState.new-zh;
+                placeholder-text: "中文译文";
+                accessible-label: "新词条中文译文";
+                enabled: root.ready && !DictionaryState.busy;
+                accepted => { DictionaryState.add-entry(); }
+            }
+            Button {
+                text: "保存词条";
+                primary: true;
+                enabled: root.ready && !DictionaryState.busy;
+                clicked => { DictionaryState.add-entry(); }
+            }
+        }
+        Rectangle {
+            background: Theme.surface-alt;
+            height: 30px;
+            HorizontalLayout {
+                padding-left: root.margin;
+                padding-right: root.margin;
+                spacing: Theme.space-md;
+                Caption { text: "英文原名"; width: root.english-width; font-weight: 600; }
+                Caption { text: "中文译文"; horizontal-stretch: 1; font-weight: 600; }
+                Caption { text: "来源"; width: root.layer-width; font-weight: 600; }
+                Caption { text: "运行时可写性"; width: root.gauge-width; font-weight: 600; }
+            }
+        }
+        Rectangle {
+            min-height: 0px;
+            vertical-stretch: 1;
+            words := ListView {
+                min-height: 0px;
+                visible: DictionaryState.rows.length > 0;
+                for row in DictionaryState.rows: Rectangle {
+                    height: row.scope-label != "" ? max(42px, Theme.small * 2 + Theme.space-sm) :
+                        Theme.density == "relaxed" ? 34px : 30px;
+                    HorizontalLayout {
+                        padding-left: root.margin;
+                        padding-right: root.margin;
+                        spacing: Theme.space-md;
+                        VerticalLayout {
+                            width: root.english-width;
+                            alignment: center;
+                            spacing: 1px;
+                            RowLabel { text: row.en; }
+                            if row.scope-label != "": Caption {
+                                text: row.scope-label;
+                                overflow: elide;
+                                Tooltip { text: @markdown("\{row.scope-label}"); }
+                            }
+                        }
+                        EditCell {
+                            value: row.zh;
+                            placeholder: "无译文";
+                            label: row.en + " 的译文";
+                            enabled: root.ready && !DictionaryState.busy;
+                            save(value) => { DictionaryState.save-entry(row.en, row.scope-key, value); }
+                        }
+                        Caption {
+                            text: row.layer;
+                            width: root.layer-width;
+                            overflow: elide;
+                            color: row.locked ? Theme.warning : row.layer == "用户" ? Theme.success : Theme.muted;
+                        }
+                        Caption {
+                            text: row.gauge;
+                            width: root.gauge-width;
+                            overflow: elide;
+                            Tooltip { text: @markdown("\{row.gauge}"); }
+                        }
+                    }
+                    Rectangle {
+                        x: root.margin;
+                        y: parent.height - 1px;
+                        width: parent.width - 2 * root.margin;
+                        height: 1px;
+                        background: Theme.border-soft;
+                    }
+                }
+            }
+            if DictionaryState.rows.length == 0: Caption {
+                text: DictionaryState.loading ? "正在载入词典…" : DictionaryState.query != "" ?
+                    "没有匹配的词条" : "词典暂无可编辑词条";
+                font-size: Theme.body;
+                horizontal-alignment: center;
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border-soft; }
+        TableFooter {
+            inset: root.margin;
+            visible-count: DictionaryState.rows.length;
+            message: DictionaryState.notice;
+        }
+    }
+
+    review := PopupWindow {
+        width: min(root.width - 16px, 512px);
+        height: 208px;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        close-policy: no-auto-close;
+        forward-focus: review-keys;
+        review-keys := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { review.close(); return accept; }
+                return reject;
+            }
+            Panel {
+                VerticalLayout {
+                    padding: Theme.space-lg;
+                    spacing: Theme.space-sm;
+                    RowLabel { text: "预览词典包"; font-size: Theme.title; font-weight: 600; }
+                    TextEdit {
+                        text: DictionaryState.pack-summary;
+                        read-only: true;
+                        accessible-label: "词典包预览";
+                        vertical-stretch: 1;
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: "取消"; clicked => { review.close(); } }
+                        Button {
+                            text: "确认导入";
+                            primary: true;
+                            enabled: DictionaryState.pack-preview-ready && DictionaryState.pack-verified;
+                            clicked => { DictionaryState.import-pack(); review.close(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    clear-dictionary := PopupWindow {
+        width: AppearanceSurface.viewport-width;
+        height: AppearanceSurface.viewport-height;
+        x: -root.absolute-position.x;
+        y: -root.absolute-position.y;
+        close-policy: no-auto-close;
+        forward-focus: clear-words-keys;
+        clear-words-keys := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { clear-dictionary.close(); return accept; }
+                return reject;
+            }
+            Rectangle { background: #00000099; }
+            DialogCard {
+                width: min(parent.width - 40px, 508px);
+                height: 190px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                VerticalLayout {
+                    padding: Theme.space-xl;
+                    spacing: Theme.space-md;
+                    HorizontalLayout {
+                        spacing: Theme.space-md;
+                        Rectangle {
+                            width: 42px;
+                            height: 42px;
+                            border-radius: 10px;
+                            background: Theme.selection;
+                            TranslationIcon {
+                                text: "\u{e74d}";
+                                color: Theme.danger;
+                                font-size: 18px;
+                                horizontal-alignment: center;
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: Theme.space-xs;
+                            alignment: center;
+                            RowLabel { text: "清空词典"; font-size: Theme.heading; font-weight: 600; }
+                            Caption { text: DictionaryState.clear-count + " 条生效译名"; }
+                        }
+                    }
+                    Caption {
+                        text: "清空会停止引擎和自动补译，AE 中已汉化的文字会恢复原文，工程保持打开。可从「词典文件」撤销。";
+                        wrap: word-wrap;
+                        vertical-stretch: 1;
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: "取消"; clicked => { clear-dictionary.close(); } }
+                        Button {
+                            text: "清空词典";
+                            border-color: self.focused ? Theme.focus-ring : Theme.danger.with-alpha(0.55);
+                            clicked => { DictionaryState.clear-dictionary(); clear-dictionary.close(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component NamesPage inherits Rectangle {
+    changed visible => {
+        if (!self.visible) { name-list.cancel-selection-input(); }
+    }
+    public function translation-pointer(phase: NamePointerPhase, x: length, y: length, extend: bool) -> bool {
+        return !root.dictionary-open && name-list.translation-pointer(phase, x, y, extend);
+    }
+    in-out property <bool> dictionary-open <=> NamesState.dictionary-open;
+    in property <bool> ready: true;
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        spacing: Theme.space-sm;
+        HorizontalLayout {
+            height: 36px;
+            spacing: Theme.space-xs;
+            accessible-role: tab-list;
+            accessible-label: "效果名称分类";
+            SegmentButton {
+                text: "效果名";
+                selected: !root.dictionary-open;
+                accessible-role: tab;
+                accessible-item-selectable: true;
+                accessible-item-selected: self.selected;
+                clicked => { root.dictionary-open = false; }
+            }
+            SegmentButton {
+                text: "词典";
+                selected: root.dictionary-open;
+                accessible-role: tab;
+                accessible-item-selectable: true;
+                accessible-item-selected: self.selected;
+                clicked => { root.dictionary-open = true; NamesState.open-dictionary(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if !root.dictionary-open: Caption { text: NamesState.stats; horizontal-alignment: right; }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            name-list := NameList { visible: !root.dictionary-open; ready: root.ready; }
+            DictionaryPage { visible: root.dictionary-open; ready: root.ready; }
+        }
+    }
+}

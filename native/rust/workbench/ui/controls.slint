@@ -1,0 +1,195 @@
+import { Theme } from "theme.slint";
+
+export component ActionControl inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    out property <bool> hovered: touch.has-hover && enabled;
+    out property <bool> pressed: touch.pressed && enabled;
+    out property <bool> focused: keyboard.has-focus && keyboard-focus;
+    private property <bool> keyboard-focus;
+    callback activate();
+
+    border-width: focused ? 2px : 0px;
+    border-color: Theme.focus-ring;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if root.enabled { root.activate(); } }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.keyboard-focus = false;
+            keyboard.focus();
+            root.activate();
+        }
+    }
+    keyboard := FocusScope {
+        enabled: root.enabled;
+        focus-on-click: false;
+        focus-gained(reason) => {
+            root.keyboard-focus = reason == FocusReason.tab-navigation;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.keyboard-focus = true;
+                root.activate();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    @children
+}
+
+export component WorkbenchButton inherits ActionControl {
+    in property <string> text;
+    in property <string> icon;
+    in property <bool> primary;
+    in property <bool> quiet;
+    callback clicked();
+
+    label: text;
+    private property <length> icon-space: icon == "" ? 0px : 18px;
+    min-width: Math.max(32px, caption.preferred-width + icon-space
+        + 2 * (quiet ? Theme.space-sm : Theme.space-md));
+    min-height: 32px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 7px;
+    border-width: self.focused ? 2px : quiet ? 0px : 1px;
+    border-color: self.focused ? Theme.focus-ring : primary ? Theme.action-fill : Theme.control-stroke;
+    background: primary ? (self.hovered || self.pressed ? Theme.action-hover : Theme.action-fill)
+        : self.hovered || self.pressed ? Theme.hover : quiet ? transparent : Theme.field-fill;
+    opacity: self.enabled ? 1 : 0.52;
+    activate => { root.clicked(); }
+
+    if root.icon != "": Text {
+        x: (parent.width - caption.preferred-width - root.icon-space) / 2;
+        width: root.icon-space;
+        height: parent.height;
+        text: root.icon;
+        color: root.primary ? Theme.action-text : Theme.text;
+        font-family: Theme.icon-family;
+        font-size: 13px;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    caption := Text {
+        x: root.icon-space;
+        width: parent.width - root.icon-space;
+        text: root.text;
+        color: root.primary ? Theme.action-text : Theme.text;
+        font-weight: 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+export component SegmentButton inherits ActionControl {
+    in property <string> text;
+    in property <bool> selected;
+    in property <bool> inset;
+    callback clicked();
+
+    label: text;
+    height: inset ? 26px : 36px;
+    min-width: caption.preferred-width + 2 * (inset ? Theme.space-sm : Theme.space-lg);
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: inset ? 6px : 7px;
+    border-width: self.focused ? 2px : inset && selected ? 1px : 0px;
+    border-color: self.focused ? Theme.focus-ring : Theme.border;
+    background: selected ? (inset ? Theme.selected-control-fill : Theme.selection)
+        : self.hovered ? Theme.hover : transparent;
+    accessible-role: radio-button;
+    accessible-checkable: true;
+    accessible-checked: selected;
+    activate => { if (!root.selected) { root.clicked(); } }
+
+    caption := Text {
+        text: root.text;
+        color: root.selected || root.hovered ? Theme.text : Theme.muted;
+        font-weight: root.selected ? 600 : 400;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+}
+
+export component WorkbenchInput inherits Rectangle {
+    in-out property <string> text <=> editor.text;
+    in property <string> placeholder-text;
+    in property <string> font-family: Theme.font-family;
+    in property <bool> enabled: true;
+    in property <bool> read-only;
+    in property <bool> search;
+    in property <bool> flat-when-idle;
+    in property <bool> native-style;
+    callback accepted(string);
+    callback edited(string);
+
+    private property <length> text-inset: search ? 32px : Theme.space-sm;
+    min-width: 100px;
+    min-height: flat-when-idle ? 28px : 34px;
+    vertical-stretch: 0;
+    forward-focus: editor;
+    border-radius: native-style ? 0px : 7px;
+    border-width: editor.has-focus ? 2px : flat-when-idle || search ? 0px : 1px;
+    border-color: editor.has-focus ? Theme.focus-ring : native-style ? #bcbcbc : Theme.control-stroke;
+    background: native-style ? (enabled ? #ffffff : #d6d6d6)
+        : flat-when-idle && !editor.has-focus ? transparent : search ? Theme.surface-alt : Theme.field-fill;
+    opacity: enabled || native-style ? 1 : 0.52;
+    accessible-role: text-input;
+    accessible-enabled: enabled;
+    accessible-value: text;
+    accessible-placeholder-text: placeholder-text;
+    accessible-read-only: read-only;
+    accessible-action-set-value(value) => {
+        if (root.enabled && !root.read-only) {
+            root.text = value;
+            root.edited(value);
+        }
+    }
+    accessible-action-set-selection-offsets(anchor, focus) => { editor.set-selection-offsets(anchor, focus); }
+
+    if root.search: Text {
+        x: Theme.space-md;
+        width: 16px;
+        height: parent.height;
+        text: "\u{e721}";
+        font-family: Theme.icon-family;
+        font-size: 13px;
+        color: Theme.muted;
+        vertical-alignment: center;
+        accessible-role: none;
+    }
+    if root.text == "" && !editor.has-focus: Text {
+        x: root.text-inset;
+        width: parent.width - root.text-inset - Theme.space-sm;
+        height: parent.height;
+        text: root.placeholder-text;
+        font-family: root.font-family;
+        color: root.native-style ? #787878 : Theme.muted;
+        vertical-alignment: center;
+        overflow: elide;
+        accessible-role: none;
+    }
+    editor := TextInput {
+        x: root.text-inset;
+        width: parent.width - root.text-inset - Theme.space-sm;
+        height: parent.height;
+        enabled: root.enabled;
+        read-only: root.read-only;
+        font-family: root.font-family;
+        color: root.native-style ? #202020 : Theme.text;
+        selection-background-color: Theme.accent;
+        selection-foreground-color: Theme.accent-text;
+        vertical-alignment: center;
+        accessible-role: none;
+        edited => { root.edited(self.text); }
+        accepted => { root.accepted(self.text); }
+    }
+}

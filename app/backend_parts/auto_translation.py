@@ -264,8 +264,8 @@ class AutoTranslationMixin:
         return True
 
     def _auto_capture_path(self):
-        guard, _ = engine.find_guard()
-        return Path(guard).parent / "out" / "label_diagnostics.json" if guard else None
+        out_dir = engine.collect_dir()
+        return Path(out_dir) / "label_diagnostics.json" if out_dir else None
 
     def auto_addition_epoch(self):
         if (self._autoEnabled and not getattr(self, "_dictionaryClearing", False)

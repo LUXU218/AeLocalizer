@@ -143,6 +143,22 @@ class EffectOwnerTest(unittest.TestCase):
         self.assertEqual(hook.stop_calls, 1)
         o.log.assert_called_once_with("effect titles restored: streams=1 panes=1")
 
+    def test_teardown_error_preserves_the_owner_after_verified_restore(self):
+        o = owner()
+        with mock.patch("core.live_hook.DisplayHook", FakeHook):
+            o.handle({"op": "ensure", "gen": 1, "host": HOST_A})
+        hook = o.hook
+        self.assertFalse(o.prepare_stop())
+        self.assertTrue(o.prepare_stop())
+        with mock.patch.object(hook, "stop", side_effect=RuntimeError("close pending")):
+            with self.assertRaisesRegex(RuntimeError, "close pending"):
+                o.stop()
+        self.assertIs(o.hook, hook)
+        self.assertEqual(o.host, HOST_A)
+        self.assertTrue(o.prepare_stop())
+        o.stop()
+        self.assertIsNone(o.hook)
+
     def test_off_restores_titles_and_redraws_before_acknowledging(self):
         o = owner()
         o.redraw = mock.Mock()

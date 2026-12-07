@@ -153,11 +153,15 @@ class TestDictStore(unittest.TestCase):
         entries = {"Glow": {"zh": "光晕"}}
         signed = _pack(entries, sign_key=Ed25519PrivateKey.generate().private_bytes_raw())
         store = DictStore()
-        with patch.dict(sys.modules, {"cryptography.hazmat.primitives.asymmetric.ed25519": None}):
+        with patch.dict(os.environ, AELOC_ENGINE_BACKEND="python"), patch.dict(
+                sys.modules, {"cryptography.hazmat.primitives.asymmetric.ed25519": None}):
             with self.assertRaisesRegex(PackError, "无法验证签名"):
                 store.import_pack(signed)
             self.assertEqual(store.packs, [])
             self.assertEqual(store.import_pack(_pack(entries)).verify_msg, "未签名")
+        with patch.dict(os.environ, AELOC_ENGINE_BACKEND="rust"), patch.dict(
+                sys.modules, {"cryptography.hazmat.primitives.asymmetric.ed25519": None}):
+            self.assertEqual(DictStore().import_pack(signed).verify_msg, "签名有效")
 
     def test_remove_pack(self):
         st = DictStore()
@@ -280,15 +284,17 @@ class TestDictStore(unittest.TestCase):
             st.save(path)
             previous = path.read_bytes()
             st.upsert_user("After", "新词条")
-            replace = os.replace
+            write_payload = DictStore._save_payload
 
-            def fail_legacy_write(source, dest):
-                if Path(dest) == path:
+            def fail_legacy_write(destination, payload):
+                if Path(destination) == path:
                     raise OSError("simulated legacy file in use")
-                replace(source, dest)
+                write_payload(destination, payload)
 
-            with self.assertLogs("core.dictstore", level="WARNING"), patch(
-                    "core.dictstore.os.replace", side_effect=fail_legacy_write):
+            # A Windows reader keeps the compatibility file from being replaced by either writer.
+            blocked = path.open("rb") if os.name == "nt" else patch.object(
+                DictStore, "_save_payload", side_effect=fail_legacy_write)
+            with self.assertLogs("core.dictstore", level="WARNING"), blocked:
                 self.assertFalse(st.save(path))
             self.assertEqual(path.read_bytes(), previous)
 

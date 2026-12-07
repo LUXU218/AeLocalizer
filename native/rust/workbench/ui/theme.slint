@@ -1,0 +1,73 @@
+import { Palette } from "std-widgets.slint";
+
+export global Theme {
+    in property <string> mode: "system";
+    in property <string> accent-key: "blue";
+    in property <string> font-family: "Microsoft YaHei UI";
+    in property <string> font-scale: "normal";
+    in property <string> density: "normal";
+    in property <bool> reduce-motion: false;
+    in property <float> plate: 0.85;
+    in property <bool> wallpaper: false;
+    in property <color> text-custom: transparent;
+
+    out property <bool> dark: mode == "dark" || (mode == "system" && Palette.color-scheme == ColorScheme.dark);
+    out property <color> bg: dark ? #161616 : #ffffff;
+    out property <color> chrome: dark ? #111111 : #fafafa;
+    out property <color> surface: dark ? #1b1b1b : #ffffff;
+    out property <color> surface-alt: dark ? #262626 : #f5f5f5;
+    out property <color> hover: wallpaper ? glass-tint.with-alpha(0.30 + 0.40 * plate) : dark ? #292929 : #f4f4f4;
+    out property <color> selected-control-fill: wallpaper ? glass-tint.with-alpha(0.50 + 0.38 * plate) : dark ? #242424 : #ffffff;
+    out property <color> selection: wallpaper ? selected-control-fill
+        : accent-key != "blue" ? accent-soft : dark ? #303030 : #ebebeb;
+    out property <color> text: has-custom-text ? text-custom : dark ? #f5f5f5 : #262626;
+    out property <color> muted: has-custom-text ? text-custom.with-alpha(0.8) : dark ? #b4b4b4 : #626262;
+    out property <color> tertiary: has-custom-text ? text-custom.with-alpha(0.62) : dark ? #999999 : #707070;
+    out property <color> border: dark ? #363636 : #e4e4e4;
+    out property <color> border-soft: dark ? #2b2b2b : #ededed;
+    out property <color> control-stroke: dark ? #454545 : #d9d9d9;
+    out property <color> action-fill: dark ? #f5f5f5 : #262626;
+    out property <color> action-hover: dark ? #dedede : #414141;
+    out property <color> action-text: dark ? #262626 : #fafafa;
+    out property <color> focus-ring: accent-key != "blue" ? accent : dark ? #a3a3a3 : #737373;
+    out property <color> field-fill: wallpaper ? glass-tint.with-alpha(0.18 + 0.35 * plate) : bg;
+    out property <color> glass-tint: (has-custom-text ? text-luminance > 0.55 : dark) ? #242424 : #ffffff;
+    out property <float> chrome-opacity: 0.16 + 0.46 * plate;
+    out property <float> panel-opacity: 0.22 + 0.48 * plate;
+    out property <bool> has-custom-text: wallpaper && text-custom.alpha > 0;
+    out property <float> text-luminance: (0.2126 * text-custom.red + 0.7152 * text-custom.green + 0.0722 * text-custom.blue) / 255;
+    out property <color> accent: {
+        if (accent-key == "violet") { return dark ? #a78bfa : #7c3aed; }
+        if (accent-key == "teal") { return dark ? #2dd4bf : #0d9488; }
+        if (accent-key == "amber") { return dark ? #f5ae31 : #b45309; }
+        if (accent-key == "rose") { return dark ? #f472b6 : #db2777; }
+        if (accent-key == "slate") { return dark ? #94a3b8 : #475569; }
+        return dark ? #5b93ff : #2563eb;
+    }
+    out property <color> accent-soft: {
+        if (accent-key == "violet") { return dark ? #2a2143 : #f3eeff; }
+        if (accent-key == "teal") { return dark ? #123b38 : #e6faf7; }
+        if (accent-key == "amber") { return dark ? #3b2e17 : #fef3e2; }
+        if (accent-key == "rose") { return dark ? #3c1b2b : #fdecf5; }
+        if (accent-key == "slate") { return dark ? #232c38 : #eef2f6; }
+        return dark ? #1d2e4e : #eff4ff;
+    }
+    out property <color> accent-text: dark ? #111111 : #ffffff;
+    out property <color> success: dark ? #6ee7b7 : #047857;
+    out property <color> warning: dark ? #fcd34d : #92400e;
+    out property <color> danger: dark ? #fca5a5 : #b91c1c;
+    out property <string> icon-family: "Segoe MDL2 Assets";
+    out property <string> mono-family: "Cascadia Mono";
+    out property <length> small: font-scale == "large" ? 13px : font-scale == "small" ? 11px : 12px;
+    out property <length> body: font-scale == "large" ? 15px : font-scale == "small" ? 12px : 13px;
+    out property <length> title: font-scale == "large" ? 17px : font-scale == "small" ? 14px : 15px;
+    out property <length> heading: font-scale == "large" ? 22px : font-scale == "small" ? 18px : 20px;
+    out property <length> metric: font-scale == "large" ? 28px : font-scale == "small" ? 24px : 26px;
+    out property <length> space-xs: density == "compact" ? 3px : density == "relaxed" ? 5px : 4px;
+    out property <length> space-sm: density == "compact" ? 6px : density == "relaxed" ? 10px : 8px;
+    out property <length> space-md: density == "compact" ? 9px : density == "relaxed" ? 15px : 12px;
+    out property <length> space-lg: density == "compact" ? 12px : density == "relaxed" ? 20px : 16px;
+    out property <length> space-xl: density == "compact" ? 18px : density == "relaxed" ? 30px : 24px;
+    out property <length> gap: space-md;
+    out property <length> row-height: density == "compact" ? 42px : density == "relaxed" ? 58px : 50px;
+}

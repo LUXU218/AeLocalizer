@@ -64,6 +64,12 @@ def _canonical(obj: Any) -> bytes:
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+def _native_pack_code():
+    from ..native_backend import selected
+
+    return selected()
+
+
 def _validate_entry(key: str, value: Dict[str, Any]) -> None:
     if not key or not isinstance(key, str):
         raise PackError(f"词条键必须是非空字符串：{key!r}")
@@ -141,42 +147,53 @@ def build_pack(
         "files": files_meta,
     }
 
+    native = _native_pack_code()
     if sign_key:
-        manifest["signature"] = _sign(manifest, payload, sign_key)
+        manifest["signature"] = _sign(manifest, payload, sign_key, native=native)
 
     manifest_bytes = _canonical(manifest)
 
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        zf.writestr("manifest.json", manifest_bytes)
-        for n, b in payload.items():
-            zf.writestr(n, b)
-    data = buf.getvalue()
+    if native is None:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            zf.writestr("manifest.json", manifest_bytes)
+            for n, b in payload.items():
+                zf.writestr(n, b)
+        data = buf.getvalue()
+    else:
+        try:
+            data = native.dictionary_archive(manifest_bytes, payload)
+        except ValueError as exc:
+            raise PackError(str(exc)) from exc
     if len(data) > MAX_PACK_BYTES:
         raise PackError(f"包体积超过上限 {MAX_PACK_BYTES} 字节")
     return data
 
 
-def _sign(manifest: Dict[str, Any], payload: Dict[str, bytes], key: bytes) -> Dict[str, str]:
-    """ed25519 签名；cryptography 缺失时抛 PackError（调用方决定是否降级）。"""
-    try:
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-        from cryptography.hazmat.primitives import serialization
-    except Exception as exc:  # pragma: no cover
-        raise PackError("缺少 cryptography，无法签名") from exc
-
+def _sign(manifest: Dict[str, Any], payload: Dict[str, bytes], key: bytes, *, native=None) -> Dict[str, str]:
+    """签名涵盖规范化的清单和文件内容。"""
     import base64
 
-    sk = Ed25519PrivateKey.from_private_bytes(key)
-    pub = sk.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw, format=serialization.PublicFormat.Raw
-    )
-    h = hashlib.sha256()
-    h.update(_canonical({k: v for k, v in manifest.items() if k != "signature"}))
-    for n in sorted(payload):
-        h.update(n.encode())
-        h.update(payload[n])
-    sig = sk.sign(h.digest())
+    unsigned = _canonical({k: v for k, v in manifest.items() if k != "signature"})
+    if native is not None:
+        pub, sig = native.sign_dictionary(unsigned, payload, key)
+    else:
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+            from cryptography.hazmat.primitives import serialization
+        except Exception as exc:  # pragma: no cover
+            raise PackError("缺少 cryptography，无法签名") from exc
+
+        sk = Ed25519PrivateKey.from_private_bytes(key)
+        pub = sk.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw, format=serialization.PublicFormat.Raw
+        )
+        h = hashlib.sha256()
+        h.update(unsigned)
+        for n in sorted(payload):
+            h.update(n.encode())
+            h.update(payload[n])
+        sig = sk.sign(h.digest())
     return {
         "alg": "ed25519",
         "publicKey": base64.b64encode(pub).decode(),
@@ -211,21 +228,29 @@ def verify_pack(pack: DictPack) -> tuple[bool, str]:
     sig = pack.manifest["signature"]
     if not isinstance(sig, dict) or sig.get("alg") != "ed25519":
         return False, "签名校验失败（签名格式或算法无效）"
-    try:
-        import base64
+    import base64
 
-        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
-    except ImportError:
-        return False, "无法验证签名（缺少 cryptography）"
-
+    native = _native_pack_code()
+    if native is None:
+        try:
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+        except ImportError:
+            return False, "无法验证签名（缺少 cryptography）"
     try:
-        pub = Ed25519PublicKey.from_public_bytes(base64.b64decode(sig["publicKey"], validate=True))
-        h = hashlib.sha256()
-        h.update(_canonical({k: v for k, v in pack.manifest.items() if k != "signature"}))
-        for n in sorted(payload):
-            h.update(n.encode())
-            h.update(payload[n])
-        pub.verify(base64.b64decode(sig["sig"], validate=True), h.digest())
+        key_bytes = base64.b64decode(sig["publicKey"], validate=True)
+        sig_bytes = base64.b64decode(sig["sig"], validate=True)
+        unsigned = _canonical({k: v for k, v in pack.manifest.items() if k != "signature"})
+        if native is not None:
+            if not native.verify_dictionary(unsigned, payload, key_bytes, sig_bytes):
+                return False, "签名校验失败（可能被篡改或公钥不符）"
+        else:
+            pub = Ed25519PublicKey.from_public_bytes(key_bytes)
+            h = hashlib.sha256()
+            h.update(unsigned)
+            for n in sorted(payload):
+                h.update(n.encode())
+                h.update(payload[n])
+            pub.verify(sig_bytes, h.digest())
         return True, "签名有效"
     except Exception:
         return False, "签名校验失败（可能被篡改或公钥不符）"

@@ -1,12 +1,16 @@
 """Rank the active AE effect catalog with inventory and dictionary metadata."""
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from operator import index
 import os
 import re
+import sys
 import unicodedata
 
+from ._rust_core import SearchIndex
 from .effects import resolve_effect_name
 from .nameeditor import EffectNameLookup, suite_of
 
@@ -268,50 +272,46 @@ def index_catalog(catalog, inventory, translations):
     return results
 
 
-def _token_score(token, effect):
-    if token in effect.names:
-        return 0
-    if any(name.startswith(token) for name in effect.names):
-        return 1
-    if any(token in name for name in effect.names):
-        return 2
-    if any(token in name for name in effect.abbreviations):
-        return 3
-    if any(token in name for name in effect.metadata):
-        return 4
-    return None
+def _search_bytes(text: str) -> bytes:
+    # Preserve Unicode key ordering and any unpaired surrogates in catalog data.
+    return text.encode("utf-8", errors="surrogatepass")
+
+
+class EffectSearchIndex(Sequence[Effect]):
+    """Keep one Rust index per catalog while the filter and query change."""
+
+    _ORIGIN_LABELS = {"": "", "favorite": "收藏", "recent": "最近使用"}
+
+    def __init__(self, effects):
+        self._effects = tuple(effects)
+        self._index = SearchIndex([
+            (_search_bytes(effect.match), _search_bytes(effect.english.casefold()),
+             effect.selected, effect.version_label == _LEGACY,
+             list(map(_search_bytes, effect.full_names)), list(map(_search_bytes, effect.names)),
+             list(map(_search_bytes, effect.abbreviations)), list(map(_search_bytes, effect.metadata)))
+            for effect in self._effects
+        ])
+
+    def __len__(self):
+        return len(self._effects)
+
+    def __getitem__(self, index):
+        return self._effects[index]
+
+    def find(self, query, selected_only, favorites, recent, limit, *, favorites_only):
+        text = _full_name_key(query)
+        if limit is not None:
+            limit = max(-sys.maxsize - 1, min(index(limit), sys.maxsize))
+        rows = self._index.find((
+            _search_bytes(text), list(map(_search_bytes, _WORDS.findall(text))),
+            bool(selected_only), bool(favorites_only),
+            [_search_bytes(key) for key in favorites if isinstance(key, str)],
+            [_search_bytes(key) for key in recent if isinstance(key, str)],
+            limit,
+        ))
+        return [(self._effects[row], self._ORIGIN_LABELS[origin]) for row, origin in rows]
 
 
 def find_effects(effects, query, selected_only, favorites, recent, limit=100, *, favorites_only=False):
-    text = _full_name_key(query)
-    favorite_ids = set(favorites)
-    available = {}
-    exact = []
-    for effect in effects:
-        if text in effect.full_names:
-            exact.append(effect)
-        if (not selected_only or effect.selected) and (not favorites_only or effect.match in favorite_ids):
-            available[effect.match] = effect
-    if not text:
-        picks = [(available[key], "收藏" if key in favorite_ids else "最近使用")
-                 for key in dict.fromkeys((*favorites, *recent)) if key in available]
-        return picks[:limit]
-    if exact:
-        # An active filter can hide a complete hit. Do not substitute fuzzy matches.
-        matches = sorted((effect for effect in exact if effect.match in available),
-                         key=lambda effect: (effect.version_label == _LEGACY, effect.english.casefold(), effect.match))
-        return [(effect, "") for effect in matches[:limit]]
-
-    tokens = _WORDS.findall(text)
-    if not tokens:
-        return []
-    ranking = []
-    whole = "".join(tokens)
-    for effect in available.values():
-        scores = [_token_score(token, effect) for token in tokens]
-        if None in scores:
-            continue
-        ranking.append((whole not in effect.names, sum(scores), effect.version_label == _LEGACY,
-                        effect.english.casefold(), effect.match, effect))
-    ranking.sort()
-    return [(row[-1], "") for row in ranking[:limit]]
+    catalog = effects if isinstance(effects, EffectSearchIndex) else EffectSearchIndex(effects)
+    return catalog.find(query, selected_only, favorites, recent, limit, favorites_only=favorites_only)

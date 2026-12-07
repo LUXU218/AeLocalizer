@@ -67,6 +67,9 @@ class PopupRowOwnershipTest(unittest.TestCase):
             self.assertEqual(rows.call_args.kwargs["deadline"], 11.0)
             self.assertEqual(rows.call_args.kwargs["parade_scan_budget"], 0.20)
             self.assertEqual(rows.call_args.kwargs["rescan_interval"], 2.0)
+            session.scan(finishing_restore=True)
+            self.assertEqual(rows.call_args.kwargs["parade_scan_budget"], session.deadline)
+            self.assertFalse(rows.call_args.kwargs["prefer_current"])
 
     def test_only_enabled_popup_uses_fast_polling(self):
         from runtime import managed_guard as guard
@@ -83,6 +86,39 @@ class PopupRowOwnershipTest(unittest.TestCase):
         with mock.patch("core.paramdiscovery.parameter_rows", return_value=result) as rows:
             session.scan(prefer_current=True)
         self.assertTrue(rows.call_args.kwargs["prefer_current"])
+
+    def test_stop_retires_only_an_independently_reidentified_popup(self):
+        for state in ("retired", "still-alive", "unreadable", "alias"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as temp:
+                record = dict(_rows()[0], pointer=0x300, raw=b"X|Y", original=b"A|B")
+                proc = mock.Mock()
+                header = bytearray(0x78)
+                header[:8] = (VT + (state in ("retired", "alias"))).to_bytes(8, "little")
+                header[8:24] = bytes.fromhex(GUID)
+                header[32:40] = record["parent"].to_bytes(8, "little")
+                header[0x70:0x78] = record["pointer"].to_bytes(8, "little")
+                proc.read.return_value = bytes(header)
+                if state == "unreadable":
+                    proc.read.side_effect = RuntimeError("memory unavailable")
+                session = PopupSession(1, temp, "")
+                session._open = lambda: (proc, _flt())
+                session._vt = VT
+                session.records = [record]
+                session.discovery_pending = True
+                key = session._rec_key(record)
+                session._restore_pending[key] = record["original"]
+                if state == "alias":
+                    session._blocked_current.add(record["pointer"])
+
+                result = session.apply("off", {})
+                if state == "retired":
+                    self.assertEqual(result["reasons"], {"owner-retired": 1})
+                    self.assertFalse(session.needs_restore)
+                    self.assertFalse(LanguageEngine._critical_popup_reasons(result["reasons"]))
+                else:
+                    self.assertEqual(result["reasons"], {"identity-or-type": 1})
+                    self.assertTrue(session.needs_restore)
+                proc.write_exact.assert_not_called()
 
     def test_reobserved_record_moves_to_end_and_reused_pointer_blocks_both_owners(self):
         session = self._session()
@@ -584,7 +620,7 @@ class PartialChannelTest(unittest.TestCase):
                         mock.patch("runtime.managed_guard._redraw_host") as redraw:
                     self.assertEqual(eng.close(), not pending)
                 if pending:
-                    scan.assert_called_once_with()
+                    scan.assert_called_once_with(finishing_restore=True)
                     close.assert_not_called()
                     eng.draw.close.assert_not_called()
                     redraw.assert_not_called()

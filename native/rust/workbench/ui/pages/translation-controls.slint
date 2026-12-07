@@ -1,0 +1,311 @@
+import { ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+
+export global TranslationStyle {
+    out property <length> title: Theme.font-scale == "small" ? 14px : Theme.font-scale == "large" ? 17px : 15px;
+    out property <color> popup: Theme.glass-tint;
+    out property <color> inset: Theme.wallpaper ? Theme.glass-tint.with-alpha(Theme.panel-opacity) : Theme.surface-alt;
+}
+export component TranslationIcon inherits Text {
+    font-family: Theme.icon-family;
+    font-size: 13px;
+    color: Theme.muted;
+    vertical-alignment: center;
+    accessible-role: none;
+}
+
+export component TranslationButton inherits Rectangle {
+    in property <string> text;
+    in property <string> symbol;
+    in property <bool> primary;
+    in property <bool> quiet;
+    in property <bool> checked;
+    in property <bool> checkable;
+    in property <bool> enabled: true;
+    in property <length> side-padding: Theme.space-md;
+    in property <length> text-size: Theme.body;
+    callback clicked();
+    private property <color> ink: primary ? Theme.action-text : Theme.text;
+    private property <bool> pointer-focus;
+    private property <bool> show-focus: key.has-focus && !pointer-focus;
+    min-height: 28px;
+    preferred-height: 34px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 7px;
+    border-width: show-focus ? 2px : quiet ? 0px : 1px;
+    border-color: show-focus ? Theme.focus-ring : primary ? Theme.action-fill : Theme.control-stroke;
+    background: primary ? (touch.has-hover || touch.pressed ? Theme.action-hover : Theme.action-fill)
+        : touch.pressed ? Theme.selection : touch.has-hover ? Theme.hover : quiet ? transparent : Theme.field-fill;
+    opacity: enabled ? 1 : 0.52;
+    forward-focus: key;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-checkable: checkable;
+    accessible-checked: checked;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+
+    HorizontalLayout {
+        padding-left: root.side-padding;
+        padding-right: root.side-padding;
+        spacing: 7px;
+        alignment: center;
+        if root.symbol != "": TranslationIcon { text: root.symbol; color: root.ink; }
+        Text {
+            text: root.text;
+            color: root.ink;
+            font-size: root.text-size;
+            font-weight: 500;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+    key := FocusScope {
+        enabled: root.enabled;
+        focus-changed-event => { if (!self.has-focus) { root.pointer-focus = false; } }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.pointer-focus = true; key.focus(); root.clicked(); }
+    }
+}
+
+export component TranslationField inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> label;
+    in property <string> placeholder;
+    in property <string> symbol;
+    in property <bool> enabled: true;
+    in property <bool> password;
+    in property <bool> inset;
+    in property <length> text-size: Theme.body;
+    in property <length> side-padding: Theme.space-sm;
+    out property <bool> has-focus: input.has-focus;
+    callback accepted();
+    callback edited();
+    callback editing-finished();
+    private property <bool> changed-by-user;
+    min-width: 0px;
+    preferred-height: 34px;
+    horizontal-stretch: 1;
+    vertical-stretch: 0;
+    border-radius: 7px;
+    border-width: input.has-focus ? 2px : inset ? 0px : 1px;
+    border-color: input.has-focus ? Theme.focus-ring : Theme.control-stroke;
+    background: inset ? TranslationStyle.inset : Theme.field-fill;
+    clip: true;
+    forward-focus: input;
+    accessible-role: text-input;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-placeholder-text: placeholder;
+    accessible-read-only: !enabled;
+    accessible-value: password ? "" : text;
+    accessible-action-set-value(value) => {
+        if (root.enabled) {
+            root.text = value;
+            root.changed-by-user = true;
+            root.edited();
+        }
+    }
+
+    function finish-edit() {
+        if (root.changed-by-user) {
+            root.changed-by-user = false;
+            root.editing-finished();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: root.side-padding;
+        padding-right: Theme.space-sm;
+        spacing: Theme.space-sm;
+        if root.symbol != "": TranslationIcon {
+            min-width: 19px;
+            text: root.symbol;
+        }
+        Rectangle {
+            min-width: 0px;
+            horizontal-stretch: 1;
+            Text {
+                x: 0;
+                width: parent.width;
+                visible: input.text == "" && input.preedit-text == "";
+                text: root.placeholder;
+                color: Theme.muted;
+                font-size: root.text-size;
+                overflow: elide;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+                accessible-role: none;
+            }
+            input := TextInput {
+                width: 100%;
+                height: 100%;
+                single-line: true;
+                color: Theme.text;
+                font-size: root.text-size;
+                enabled: root.enabled;
+                input-type: root.password ? InputType.password : InputType.text;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: white;
+                horizontal-alignment: left;
+                vertical-alignment: center;
+                accessible-role: none;
+                accepted => { root.finish-edit(); root.accepted(); }
+                edited => { root.changed-by-user = true; root.edited(); }
+                changed has-focus => { if (!self.has-focus) { root.finish-edit(); } }
+            }
+        }
+    }
+}
+
+export component TranslationChoice inherits Rectangle {
+    in property <[string]> options;
+    in property <[bool]> option-enabled;
+    in property <int> current-index: -1;
+    in property <string> caption;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <length> popup-width: self.width;
+    in property <bool> align-end;
+    in property <bool> native-style;
+    callback selected(int);
+    private property <int> highlighted: -1;
+    private property <bool> expanded: menu.is-open;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    preferred-height: 34px;
+    border-radius: native-style ? 0px : 7px;
+    border-width: native-style && !keyboard.has-focus ? 0px : 1px;
+    border-color: keyboard.has-focus || expanded ? Theme.accent : Theme.control-stroke;
+    background: native-style ? (touch.has-hover && enabled ? #cfcfcf : #dfdfdf)
+        : touch.has-hover ? TranslationStyle.inset : Theme.field-fill;
+    opacity: enabled || native-style ? 1 : 0.52;
+    forward-focus: keyboard;
+    accessible-role: combobox;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-value: caption;
+    accessible-expandable: true;
+    accessible-expanded: expanded;
+    accessible-action-expand => { root.show-menu(); }
+
+    function show-menu() {
+        if (root.enabled && root.options.length > 0) {
+            root.highlighted = max(0, root.current-index);
+            menu.show();
+        }
+    }
+
+    function choose(index: int) {
+        if (index >= 0 && index < root.options.length &&
+            (index >= root.option-enabled.length || root.option-enabled[index])) {
+            menu.close();
+            root.selected(index);
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: Theme.space-md;
+        padding-right: Theme.space-md;
+        spacing: 6px;
+        Text {
+            text: root.caption;
+            color: root.native-style ? (root.enabled ? #202020 : #888888) : Theme.text;
+            vertical-alignment: center; min-width: 0px; overflow: elide; horizontal-stretch: 1;
+        }
+        if !root.native-style: TranslationIcon { text: root.expanded ? "\u{e70e}" : "\u{e70d}"; font-size: 10px; }
+        if root.native-style: Text {
+            text: "\u{e70e}\n\u{e70d}"; font-family: Theme.icon-family; font-size: 9px;
+            color: root.enabled ? #444444 : #888888; vertical-alignment: center; accessible-role: none;
+        }
+    }
+    keyboard := FocusScope {
+        enabled: root.enabled && root.options.length > 0;
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " " || event.text == Key.DownArrow || event.text == Key.UpArrow) {
+                root.show-menu();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.show-menu(); }
+    }
+    menu := PopupWindow {
+        x: root.align-end ? root.width - self.width : 0px;
+        y: root.height + 4px;
+        width: root.popup-width;
+        height: min(root.options.length, 8) * 32px + 8px;
+        close-policy: close-on-click-outside;
+        forward-focus: menu-focus;
+        menu-focus := FocusScope {
+            focus-changed-event => {
+                if (self.has-focus) { options-list.ensure-row-visible(root.highlighted, ScrollBehavior.instant); }
+            }
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { menu.close(); return accept; }
+                if (event.text == Key.Return || event.text == " ") {
+                    root.choose(root.highlighted);
+                    return accept;
+                }
+                if (event.text == Key.DownArrow || event.text == Key.UpArrow) {
+                    root.highlighted = clamp(root.highlighted + (event.text == Key.DownArrow ? 1 : -1), 0, root.options.length - 1);
+                    options-list.ensure-row-visible(root.highlighted, ScrollBehavior.instant);
+                    return accept;
+                }
+                return reject;
+            }
+            Rectangle {
+                background: root.native-style ? #f7f7f7 : TranslationStyle.popup;
+                border-radius: root.native-style ? 0px : 7px;
+                border-width: 1px;
+                border-color: Theme.control-stroke;
+                options-list := ListView {
+                    x: 4px;
+                    y: 4px;
+                    width: parent.width - 8px;
+                    height: parent.height - 8px;
+                    for option[index] in root.options: Rectangle {
+                        property <bool> enabled: index >= root.option-enabled.length || root.option-enabled[index];
+                        height: 32px;
+                        border-radius: 7px;
+                        background: self.enabled && (row-touch.has-hover || index == root.highlighted)
+                            ? (root.native-style ? #dedede : Theme.selection) : transparent;
+                        accessible-role: button;
+                        accessible-label: option;
+                        accessible-enabled: self.enabled;
+                        accessible-action-default => { root.choose(index); }
+                        Text {
+                            x: Theme.space-md;
+                            width: parent.width - 2 * Theme.space-md;
+                            text: option;
+                            color: root.native-style ? (parent.enabled ? #202020 : #888888)
+                                : parent.enabled ? Theme.text : Theme.tertiary;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        row-touch := TouchArea {
+                            enabled: parent.enabled;
+                            mouse-cursor: pointer;
+                            clicked => { root.choose(index); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -201,6 +201,29 @@ def safe_unlink(path: Path):
         pass
 
 
+def _wait_jsx_reply(path, timeout, interval, cancelled=None):
+    from .native_backend import selected
+
+    native = selected()
+    if native is not None:
+        return native.wait_jsx_reply(path, timeout, interval, cancelled)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cancelled and cancelled():
+            raise RuntimeError("读取已取消")
+        if path.exists():
+            try:
+                reply = json.loads(path.read_text(encoding="utf-8-sig"))
+            except ValueError:
+                time.sleep(interval)
+                continue
+            if reply is None:
+                raise RuntimeError("AE 响应不是 JSON 对象")
+            return reply
+        time.sleep(interval)
+    return None
+
+
 def _begin_window_guard(helper_path, hwnd, pid, timeout):
     try:
         helper = C.WinDLL(str(helper_path), use_last_error=True)
@@ -328,21 +351,13 @@ def run_native(p, operations: list, *, action: str = "labels", timeout: int = 30
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        until = time.monotonic() + timeout
-        while time.monotonic() < until:
-            if cancelled and cancelled():
-                raise RuntimeError("读取已取消")
-            if output.exists():
-                try:
-                    result = json.loads(output.read_text(encoding="utf-8-sig"))
-                    if result.get("requestId") != folder.name or result.get("action") != action:
-                        raise RuntimeError("AE 响应的请求身份不匹配,未接受结果")
-                    if not same_identity(result.get("hostIdentity"), expected):
-                        raise RuntimeError("AE 响应的宿主身份不匹配,未接受结果")
-                    return result
-                except ValueError:
-                    pass  # 半个文件,继续等
-            time.sleep(0.1)
+        result = _wait_jsx_reply(output, timeout, 0.1, cancelled)
+        if result is not None:
+            if result.get("requestId") != folder.name or result.get("action") != action:
+                raise RuntimeError("AE 响应的请求身份不匹配,未接受结果")
+            if not same_identity(result.get("hostIdentity"), expected):
+                raise RuntimeError("AE 响应的宿主身份不匹配,未接受结果")
+            return result
         stage = _stage(folder)
         if action == "watchEffects" and not stage:
             from .proc import elevation_mismatch

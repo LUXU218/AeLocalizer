@@ -519,9 +519,13 @@ class TermTranslationResult:
 
 def translate_terms(config, glossary, terms, cancelled, on_progress, on_translator, *, menus=None):
     """Keep same-spelling terms separate while sharing the request budget."""
+    from .native_backend import selected
+
     terms = [row for row in terms if not keep_original(row)]
     contextual = (menus or MenuEvidence()).contextual_labels(terms)
     groups = []
+    native = selected()
+    model_rows = []
     occurrences = defaultdict(int)
     outcome = TermTranslationResult()
     for row in terms:
@@ -531,11 +535,18 @@ def translate_terms(config, glossary, terms, cancelled, on_progress, on_translat
         if zh is not None:
             outcome.accepted.append((row, zh))
             continue
+        if native is not None:
+            model_rows.append(row)
+            continue
         index = occurrences[row.en]
         if index == len(groups):
             groups.append({})
         groups[index][row.en] = row
         occurrences[row.en] += 1
+
+    if model_rows:
+        indices = native.group_auto_requests([row.en for row in model_rows])
+        groups = [{model_rows[i].en: model_rows[i] for i in group} for group in indices]
 
     total = len(terms)
     finish = len(outcome.accepted)

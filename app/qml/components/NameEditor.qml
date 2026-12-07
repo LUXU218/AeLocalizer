@@ -164,7 +164,7 @@ Item {
 
     Connections {
         target: root.backend
-        function onInventoryChanged() { root.refreshNames() }
+        function onInventoryChanged() { if (root.visible) root.refreshNames() }
     }
 
     MouseArea {

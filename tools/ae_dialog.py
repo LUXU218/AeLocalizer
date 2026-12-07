@@ -40,11 +40,6 @@ def main_window():
     return _al.main_window()
 
 
-def list_dialogs():
-    """当前 AE 对话框清单（排查用）。"""
-    return _al.find_dialogs()
-
-
 if __name__ == "__main__":
     n = handle_once(verbose=True)
     print("处理了 %d 个对话框" % n)

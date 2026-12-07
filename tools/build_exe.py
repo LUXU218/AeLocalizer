@@ -27,11 +27,12 @@ UNUSED_QML = (
     "QtQuick/Timeline", "QtQuick/VirtualKeyboard", "Qt/labs/lottieqt",
     "QtCharts", "QtDataVisualization", "QtGraphs", "QtLocation",
     "QtRemoteObjects", "QtScxml", "QtSensors", "QtTest", "QtTextToSpeech", "QtWebView",
+    "QtWebEngine", "QtWebChannel",
 )
 UNUSED_QT_DLL_PREFIXES = (
     "Qt63D", "Qt6Quick3D", "Qt6Charts", "Qt6DataVisualization", "Qt6Graphs",
     "Qt6Location", "Qt6RemoteObjects", "Qt6Scxml", "Qt6Sensors",
-    "Qt6Test", "Qt6TextToSpeech", "Qt6WebView",
+    "Qt6Test", "Qt6TextToSpeech", "Qt6WebView", "Qt6WebEngine", "Qt6WebChannel",
     "Qt6QuickTimeline", "Qt6VirtualKeyboard", "Qt6Lottie",
 )
 
@@ -44,11 +45,17 @@ def trim_qt(internal: Path) -> int:
     unused_dirs = (
         *(qt / "qml" / name for name in UNUSED_QML),
         *(qt / "plugins" / name for name in ("designer", "sqldrivers", "generic", "qmltooling")),
+        qt / "translations" / "qtwebengine_locales",
     )
     discard = {file for folder in unused_dirs for file in folder.rglob("*") if file.is_file()}
     discard.update((qt / "plugins" / "platforminputcontexts").glob("*virtualkeyboard*"))
     discard.update((qt / "resources").glob("*.debug.*"))
     discard.update((qt / "translations").glob("*.qm"))
+    discard.update(internal.rglob("QtWebEngineProcess.exe"))
+    discard.update((qt / "resources").glob("qtwebengine_*.pak"))
+    browser_data = qt / "resources" / "icudtl.dat"
+    if browser_data.is_file():
+        discard.add(browser_data)
 
     candidates = {}
     for folder in (internal, qt):
@@ -89,31 +96,13 @@ DATAS = [
     # paramnative reads these ExtendScript templates from disk at runtime.
     (os.path.join(ROOT, "jsx"), "jsx"),
     (os.path.join(ROOT, "data"), "data"),
-    # ★ 2026-11-17：场景壁纸实时渲染的渲染页与 WebWallGL（MIT，见同目录 LICENSE）。
-    #   漏了它打包版就只剩「提取画面」，而且因为 Loader 静默失败并不报错。
-    (os.path.join(ROOT, "app", "assets"), "app/assets"),
-    # ★★ 2026-11-19 打包验收修正：**运行时引擎必须随包**。
-    #   漏了 runtime/ → 打包版报「未找到 guard_uni 引擎（参数名通道需要它）」，
-    #   这在虚拟机/新机器上 100% 复现（数据目录里也没有 guard_runtime 可退回）。
-    (os.path.join(ROOT, "runtime"), "runtime"),
+    # Guard loads these modules from disk. The neighbouring out/ contains live
+    # reload requests and recovery state belonging to a running workbench.
+    *((str(module), "runtime") for module in sorted((Path(ROOT) / "runtime").glob("*.py"))),
     # 守卫用的 frida 17.26.3（_frida.pyd 约 161MB）。打包版里由
     # `AeLocalizer.exe --run-guard` 自执行入口加载，走 PYTHONPATH 注入。
     (os.path.join(ROOT, ".runtime-deps"), ".runtime-deps"),
 ]
-
-#: ★★ 2026-11-19 发行前修正（实测打包版）：**QtWebEngine 的渲染进程必须有
-#:   `translations/qtwebengine_locales/*.pak`**（连 en-US 都没有就会起不来），
-#:   缺了它场景壁纸只剩黑底 + 遮罩 —— 表现和"没渲染"一模一样，极难查。
-#:   这里显式加进 DATAS，并在瘦身阶段只删 .qm、不删这个子目录。
-def webengine_locale_datas() -> list:
-    base = _pyside_dir()
-    if not base:
-        return []
-    loc = os.path.join(base, "translations", "qtwebengine_locales")
-    if os.path.isdir(loc):
-        return [(loc, "PySide6/translations/qtwebengine_locales")]
-    return []
-
 
 def _pyside_dir() -> str:
     """PySide6 安装目录；拿不到返回空串。"""
@@ -146,14 +135,11 @@ def multimedia_datas() -> list:
     return out
 
 #: 明确排除的大模块（PySide6 默认会拖进一堆用不到的）
-#:
-#: ★★ 2026-11-16：**不能排除 QtMultimedia**。壁纸引擎的视频壁纸要靠它实时播放；
-#:   排除掉的话打包版就没有动态背景（不过界面仍能启动 —— main.qml 把这一层
-#:   关在 VideoBackground.qml 里用 Loader 加载，缺模块只是那一层加载失败）。
-#:   QtMultimediaWidgets 仍然排除：本项目只用 QML 的 VideoOutput，不用 QVideoWidget。
 EXCLUDES = [
     "PySide6.Qt3DCore", "PySide6.Qt3DRender", "PySide6.Qt3DAnimation",
     "PySide6.QtMultimediaWidgets",
+    "PySide6.QtWebEngineCore", "PySide6.QtWebEngineQuick", "PySide6.QtWebEngineWidgets",
+    "PySide6.QtWebChannel",
     "PySide6.QtCharts", "PySide6.QtDataVisualization",
     # QtWidgets 必须保留（PySide6 包的 __init__ 会导入它）
     "PySide6.QtBluetooth", "PySide6.QtNfc", "PySide6.QtPositioning",
@@ -180,8 +166,14 @@ EXCLUDES = [
 def build_startup_helper(directory: Path, compiler: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     output = directory / "AeLocalizerStartup.exe"
+    source = Path(ROOT) / "native/startup.c"
+    if Path(compiler).stem.lower() == "cl":
+        subprocess.run([compiler, "/nologo", "/O1", "/MT", "/utf-8", "/DUNICODE", "/D_UNICODE",
+                        f"/Fo{directory / 'startup.obj'}", f"/Fe{output}", str(source),
+                        "/link", "/SUBSYSTEM:WINDOWS", "user32.lib", "shell32.lib"], check=True)
+        return output
     subprocess.run([compiler, "-std=c11", "-Os", "-Wall", "-Wextra", "-municode", "-mwindows",
-                    "-s", "-o", str(output), str(Path(ROOT) / "native/startup.c"),
+                    "-s", "-o", str(output), str(source),
                     "-luser32", "-lshell32"], check=True)
     return output
 
@@ -189,8 +181,14 @@ def build_startup_helper(directory: Path, compiler: str) -> Path:
 def build_host_identity_helper(directory: Path, compiler: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     output = directory / "ae_host_identity.dll"
+    source = Path(ROOT) / "native/ae_host_identity.c"
+    if Path(compiler).stem.lower() == "cl":
+        subprocess.run([compiler, "/nologo", "/O1", "/MT", "/utf-8", "/LD",
+                        f"/Fo{directory / 'ae_host_identity.obj'}", f"/Fe{output}", str(source),
+                        "/link", f"/IMPLIB:{directory / 'ae_host_identity.lib'}", "user32.lib"], check=True)
+        return output
     subprocess.run([compiler, "-std=c11", "-Os", "-Wall", "-Wextra", "-shared",
-                    "-s", "-o", str(output), str(Path(ROOT) / "native/ae_host_identity.c"),
+                    "-s", "-o", str(output), str(source),
                     "-lkernel32", "-luser32"], check=True)
     return output
 
@@ -244,10 +242,17 @@ def main() -> int:
     except ImportError:
         print("[错误] 未安装 PyInstaller：pip install pyinstaller")
         return 2
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: F401
+    except ImportError:
+        print("[错误] 缺少词典签名依赖，请在当前构建环境安装 requirements.txt。")
+        return 2
 
-    compiler = shutil.which("x86_64-w64-mingw32-gcc") or shutil.which("gcc")
+    compiler = shutil.which("x86_64-w64-mingw32-gcc") or shutil.which("gcc") or shutil.which("cl")
     if not compiler:
-        raise RuntimeError("打包需要 64 位 MinGW-w64 GCC，请将 bin 目录加入 PATH。")
+        raise RuntimeError("打包需要 64 位 MinGW-w64 GCC 或 MSVC 工具链。")
+
+    subprocess.run([sys.executable, os.path.join(HERE, "build_rust.py")], check=True)
 
     for d in (DIST, BUILD):
         if os.path.isdir(d):
@@ -273,11 +278,23 @@ def main() -> int:
     if onefile:
         cmd.append("--onefile")
     cmd += ["--add-data", "%s%snative" % (host_identity, os.pathsep)]
+    guard_directory = os.environ.get("AELOC_RUST_GUARD_DIR")
+    if guard_directory:
+        sys.path.insert(0, ROOT)
+        from core.guardruntime import rust_guard
+
+        rust_guard(guard_directory)
+        for member in ("aelocalizer-guard-host.exe", "version.json", "LICENSE"):
+            source = Path(guard_directory).resolve() / member
+            cmd += ["--add-data", f"{source}{os.pathsep}native/rust-guard"]
+    rust_licenses = os.path.join(ROOT, "native", "rust", "target", "rust-licenses.txt")
+    cmd += ["--add-data", rust_licenses + os.pathsep + "licenses"]
     for src, dst in DATAS:
         if os.path.exists(src):
             cmd += ["--add-data", "%s%s%s" % (src, os.pathsep, dst)]
-    for src, dst in multimedia_datas() + webengine_locale_datas():
+    for src, dst in multimedia_datas():
         cmd += ["--add-data", "%s%s%s" % (src, os.pathsep, dst)]
+    cmd += ["--additional-hooks-dir", os.path.join(HERE, "pyinstaller_hooks")]
     for mod in EXCLUDES:
         cmd += ["--exclude-module", mod]
 
@@ -289,9 +306,6 @@ def main() -> int:
         "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtQuickControls2",
         "PySide6.QtGui", "PySide6.QtCore", "PySide6.QtWidgets",
         "PySide6.QtMultimedia",
-    # ★ 2026-11-17：场景实时渲染（可选依赖 PySide6-WebEngine）。没装的机器上
-    #   这三个 import 会失败，但 app/main.py 里是 try 包裹的，降级为「提取画面」。
-    "PySide6.QtWebEngineQuick", "PySide6.QtWebEngineCore", "PySide6.QtWebChannel",
     # ★ 2026-11-19：守卫（runtime/managed_guard.py）在 `--run-guard` 里 import frida，
     #   而 frida 来自 .runtime-deps（不在 PyInstaller 分析范围内）。它依赖的这几个
     #   标准库必须一起收进来，否则打包版报 "No module named 'asyncio'"。

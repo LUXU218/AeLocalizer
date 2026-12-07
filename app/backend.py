@@ -13,7 +13,6 @@ import re
 import sys
 import threading
 import time
-from collections import Counter
 from dataclasses import replace
 from typing import Dict, List, Optional
 
@@ -23,18 +22,13 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QCursor, QGuiApplication
 
 from app.background_session import BackgroundSession, BackgroundState
-from app.dictmodel import DictListModel
 from app.engine_session import EngineOperation, EngineSessionState, host_identity
 from app.groupmodel import GroupListModel
 from app.namemodel import NameListModel
 
-from core.ai.client import ChatClient
-from core.ai.gates import was_historical_translation
-from core.ai.pipeline import BudgetExceeded, Cache, Cancelled, TranslateResult, Translator
 from core.ai.prompt import TermContext
-from core.ai.providers import AIConfig, PRESETS, mask_key
+from core.ai.providers import PRESETS, mask_key
 from core import engine, enginedict, guardruntime
-from core.dictpack import PackError
 from core.dictstore import DictStore
 from core.encoder import WORLD_ANSI, describe
 from core.effects import load_effect_names, merge_into_store
@@ -46,6 +40,7 @@ from core.pipl import find_ae_installs
 from core.workflow import preflight
 from app.backend_parts.auto_translation import AutoTranslationMixin
 from app.backend_parts.dictionary_tools import DictionaryToolsMixin
+from app.backend_parts.translation_draft import TranslationDraftMixin
 from app.backend_parts.worker import Worker
 from app.backend_parts.panel_ui import PanelController
 from app.backend_parts.settings_ui import SettingsUiMixin
@@ -273,15 +268,16 @@ def _adaptation_warning(version, result):
     return f"AE {version} " + "；".join(issues) if issues else ""
 
 
-class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, SettingsUiMixin, QObject):
+class AppBackend(
+    AutoTranslationMixin, DictionaryToolsMixin, TranslationDraftMixin,
+    WallpaperUiMixin, SettingsUiMixin, QObject,
+):
     """QML 的唯一入口对象。"""
 
     #: 后台 Python 线程不能直接创建/连接 QThread；统一排队回 owner 线程。
     _runDispatch = Signal(object)
     # ---- 通知 ----
     toast = Signal(str, str)          # (级别 info/warn/error, 文本)
-    aiProgressChanged = Signal()
-    aiDraftChanged = Signal()
     #: 请求 QML 弹出效果名表文件选择框
     effectsPickRequested = Signal()
     inventoryChanged = Signal()
@@ -292,8 +288,10 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
     exitReady = Signal()
     #: 效果名编辑器的勾选变化（批量操作按钮的可用状态）
     nameSelectionChanged = Signal()
-    #: 词典内容变了（编辑/新增/导入/接受草稿）→ 词典面板重新载入
-    dictChanged = Signal()
+
+    @property
+    def _store_path(self) -> str:
+        return os.path.join(DATA_ROOT, "store.json")
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -308,7 +306,6 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         self._busyText = ""
         self._engineAutoTried = False
         self._engineAutoTriedAt = 0.0
-        self._engineStopQuiet = False
         #: AE 启动任务是否在跑（后台线程，防止重复点「启动 AE」）
         self._aeLaunching = False
         self._workers: List[Worker] = []
@@ -326,9 +323,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         # 效果名编辑器支持直接修改效果名和修订 AI 译名。
         self._nameModel = NameListModel(self)
         self._nameRows: list = []
-        # 效果名页共用的词典浏览与编辑模型。
-        self._dictModel = DictListModel(self)
-        self._dictVersion = 0
+        self._init_dictionary_tools(DATA_ROOT)
         self._effectsPath = ""
         self._status = "就绪"
 
@@ -385,12 +380,8 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         self._uiFont = ''
         self._textColor = ''
         self._fontCache = None           # 系统字体列表缓存（首次进设置页才枚举）
-        # ---- 壁纸引擎接入（2026-11-16）----
-        # ★ 必须在 _loadUiSettings 之前初始化：它要恢复 bg_video 路径。
-        self._we_init()
+        self._initWallpaper()
         self._loadUiSettings()
-        # ★ 2026-11-17：设置读完后把「场景实时渲染」接回来（端口随机，必须重启服务）
-        self._restoreBgScene()
         # ★ API Key：启动时从 DPAPI 密文里解出来（磁盘上从无明文）
         self._aiKey = ""
         self._aiKeySaved = False
@@ -403,22 +394,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
                 self._aiKeySaved = True
         except Exception:
             pass
-        # ★ 2026-10-23：50 -> 25。一批 50 条时模型容易漏条目/串行/乱缩成 "BC"。
-        #   注意这里才是真正生效的值 —— AIConfig 的同名字段只是兜底默认，
-        #   _ai_config() 会用 self._aiBatch 覆盖它。
-        self._aiProgress = 0
-        self._aiProgressText = ""
-        self._aiCost = 0.0
-        self._aiDraft: List[dict] = []
-        self._aiDraftSummary = ""
-        self._aiDraftIssue = ""
-        self._aiDraftContexts: Dict[str, TermContext] = {}
-        self._aiDraftBase = {}
-        self._aiDraftScope = None
-        #: 草稿是否已过期（勾选变了但没重新翻译）
-        self._aiDraftStale = False
-        self._translator: Optional[Translator] = None
-        self._aiCache = Cache(os.path.join(DATA_ROOT, "ai-cache.json"))
+        self._init_translation_draft(DATA_ROOT)
         # ★ 2026-11-01 解耦:core 不再反向 import app.backend,数据根由这里注入
         try:
             from core import paramnative as _pn
@@ -474,7 +450,6 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         self._liveHostProbeAt = 0.0
         self._liveHostSnapshot = None
         self._init_auto_translation(DATA_ROOT)
-        self._init_dictionary_tools(DATA_ROOT)
         self.background_session = BackgroundSession(self, DATA_ROOT)
         self._engineSession.resume_background(engine.background_language_session())
         self._liveAutoEnabled = self._live_auto_allowed()
@@ -763,155 +738,6 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         """搜索框过滤（在模型里做，避免 QML 重建数组导致滚动跳顶）。"""
         self._groupModel.setFilter(text)
 
-    # ---------------------------------------------------- 词典（可编辑）
-
-    def _bump_dict(self):
-        """词典内容变了 → 通知词典面板（其它地方改动 store 时也要调）。"""
-        self._dictVersion += 1
-        self.dictChanged.emit()
-
-    @Property(QObject, constant=True)
-    def dictModel(self):
-        """词典全量表模型（QML ListView 用，支持关键词过滤和单行更新）。"""
-        return self._dictModel
-
-    #: 效果名的厂商前缀。词典包里有些效果名对应的插件当前没装 / 没勾选，
-    #: 不会出现在 self._nameRows 里，靠前缀兜住。
-    _EFFECT_PREFIX = re.compile(
-        r"^(BCC |BCC\+|S_[A-Z0-9]|Trapcode |Magic Bullet |Universe |Particular|"
-        r"Optical Flares|Element 3D|Plexus|Starglow|Colorista|Continuum |"
-        r"GenArts |Boris FX |Rowbyte |Red Giant )")
-
-    def _effect_name_keys(self) -> set:
-        """收集插件清单中的效果名，供词典页排除。
-
-        效果名和参数名共用 DictStore，resolve() 会同时返回两类条目。
-        效果名由专用编辑器管理，词典页聚焦参数和下拉项。
-        """
-        try:
-            return {(r.en or "").strip() for r in self._nameRows if r.en}
-        except Exception:
-            return set()
-
-    def _is_effect_name(self, key: str, known: set) -> bool:
-        """这个词典键是不是效果名（而不是参数名 / 下拉值）。"""
-        k = (key or "").strip()
-        if not k:
-            return False
-        if k in known:
-            return True
-        # 下拉值常带 "A|B|C"，前缀规则对它们没有意义
-        if "|" in k:
-            return False
-        return bool(self._EFFECT_PREFIX.match(k))
-
-
-    @Slot(result=str)
-    def refreshDict(self):
-        """从词典仓库重建全量表（切到词典子页 / 导入词典包后调）。
-
-        ★ 2026-11-01 性能：按 store.revision 缓存 —— 2 万条逐条 describe 拼
-          QVariantList 是词典子页每次打开的全量成本，内容没变就不再重拼
-          （dictstore._invalidate 时 revision 自增）。
-        """
-        try:
-            rev = self._store.revision
-            if getattr(self, "_dictRowsRev", None) != rev:
-                world = self._pipl_world()
-                names = self._effect_name_keys()
-                rows = [
-                    {"en": k, "zh": r.zh, "layer": r.layer,
-                     "gauge": describe(k, r.zh, world)}
-                    for k, r in self._store.resolve().items()
-                    if not self._is_effect_name(k, names)
-                ]
-                for key, (zh, locked) in self._store.auto_scope_entries().items():
-                    effect, parameter, en = key.split("\x1f")[-3:]
-                    rows.append({
-                        "en": en, "zh": zh, "layer": "auto_locked" if locked else "auto",
-                        "scopeKey": key, "scopeLabel": f"{effect} / {parameter}",
-                        "gauge": "按效果和参数应用",
-                    })
-                self._dictTotal = self._dictModel.setRows(rows)
-                self._dictRowsRev = rev
-            return "共 %d 条参数/下拉译名（效果名在「效果名」子页改）" % int(
-                getattr(self, "_dictTotal", 0))
-        except Exception as exc:
-            return "载入词典失败：%s" % str(exc)[:80]
-
-    def release_workspace_dictionary(self) -> None:
-        """Discard rebuildable dictionary data after the workspace closes."""
-        self._dictModel.clear()
-        self._dictRowsRev = None
-        self._store.clear_resolution_cache()
-
-    @Slot(str)
-    def filterDict(self, keyword: str):
-        """按原文、译文或专属译名的效果与参数过滤。"""
-        self._dictModel.setFilter(keyword or "")
-
-    @Slot(str, str, result=str)
-    def saveScopedDictEntry(self, key: str, zh: str):
-        """按效果、参数和原文定位并锁定专属译名。"""
-        if getattr(self, "_dictionaryClearing", False):
-            return "正在清空词典，请稍后保存"
-        zh = zh.strip()
-        if not zh:
-            return "请填写中文译名"
-        revision = self._store.revision
-        try:
-            if not self._store.edit_auto_scope(os.path.join(DATA_ROOT, "store.json"), key, zh):
-                return "无法保存该词条，请核对译名后重试"
-            if (getattr(self, "_dictRowsRev", None) == revision
-                    and self._dictModel.updateScopedEntry(key, zh, "auto_locked")):
-                self._dictRowsRev = self._store.revision
-            self._auto_publish()
-            return "已保存并锁定译名"
-        except (OSError, ValueError) as exc:
-            return "保存失败：%s" % str(exc)[:80]
-
-    @Slot(str, str, result=str)
-    def saveDictEntry(self, en: str, zh: str):
-        """编辑一条词典词条。
-
-        ★ 和效果名编辑器的 saveName 同一套语义：
-          · zh 非空 → 写进 user_locked 层（最高优先级，AI/词典包都覆盖不了）
-          · zh 为空 → 删掉用户词条，恢复词典包/内置层的原值
-                     （如果这条本来就是用户自己加的，删掉后整条消失）
-        """
-        en = (en or "").strip()
-        zh = (zh or "").strip()
-        if not en:
-            return "缺少英文原名"
-        try:
-            if zh:
-                self._store.upsert_user(en, zh, locked=True)
-            else:
-                self._store.remove_user(en)
-            self._store.save(os.path.join(DATA_ROOT, "store.json"))
-            self._hot_reload_notify()
-            r = self._store.resolve().get(en)
-            if r is None:
-                self._dictModel.removeEntry(en)
-            else:
-                self._dictModel.updateEntry(
-                    en, r.zh, r.layer, describe(en, r.zh, self._pipl_world()))
-            self._bump_dict()
-            return "已保存：%s → %s" % (en, zh or "（恢复词典原值）")
-        except Exception as exc:
-            return "保存失败：%s" % str(exc)[:80]
-
-    @Slot(str, str, result=str)
-    def addDictEntry(self, en: str, zh: str):
-        """新增一条词条（英文原名必须没打过空，译文也不能为空）。"""
-        en = (en or "").strip()
-        zh = (zh or "").strip()
-        if not en:
-            return "请填写英文原名"
-        if not zh:
-            return "请填写中文译名"
-        return self.saveDictEntry(en, zh)
-
     # ---------------- 效果名批量复制 ----------------
 
     @Slot(result=str)
@@ -1088,15 +914,6 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             "unknown": unknown,
         }
 
-    def _invalidateAiDraft(self) -> None:
-        """勾选范围变了 -> 旧草稿作废（但不清空，让用户还能决定接受/丢弃）。
-
-        只打一个 stale 标记，界面上提示「这是上次翻译的结果，请重新翻译」。
-        """
-        if self._aiDraft and not self._aiDraftStale:
-            self._aiDraftStale = True
-            self.aiDraftChanged.emit()
-
     def _syncGroupModel(self, reset: bool = False) -> None:
         """把当前库存同步给列表模型。
 
@@ -1182,6 +999,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
     def engineSessionView(self):
         status = engine.control_status()
         confirmed = engine.profile_runtime_confirmed(status)
+        rust = engine.using_rust_guard(status)
         with self._liveIntentLock:
             session = replace(self._engineSession)
             effect, language, _ = self.channelState()
@@ -1195,7 +1013,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         elif not confirmed:
             summary = "已检测引擎，当前配置未确认"
         else:
-            summary = "当前配置引擎已就绪"
+            summary = "当前配置 Rust 引擎已就绪" if rust else "当前配置引擎已就绪"
 
         language_phase = session.language_phase(language, status, running=running, confirmed=confirmed)
         if language_phase == "applied":
@@ -1214,6 +1032,13 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
 
         effect_phase = session.effect_phase(effect, running=running, confirmed=confirmed,
                                             host=host_identity(status.get("host")))
+        if rust and running:
+            command = session.requested_language_command(language)
+            effect_phase = "waiting-receipt"
+            if (confirmed and command is not None and command.title is effect
+                    and command.acknowledged(status) and status.get("title_ready")
+                    and not status.get("title_error") and not status.get("title_restore_unknown")):
+                effect_phase = "ready" if effect else "paused"
         effect_text = {
             "waiting-engine": "效果名通道：设置为开，等待引擎",
             "waiting-receipt": "效果名通道正在开启" if effect else "正在恢复效果原名",
@@ -1394,7 +1219,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         if self._live_intent()[0]:
             self._live_intent_set(True)
         if not self._engineBusy and engine.engine_running():
-            if guardruntime.managed_code_outdated(engine.DATA_ROOT):
+            if not engine.using_rust_guard() and guardruntime.managed_code_outdated(engine.DATA_ROOT):
                 self._restart_for_scope_runtime()
             elif not self._reload_engine_channels(allow_empty=True):
                 self.toast.emit("warn", "插件选择已保存，运行中的引擎暂未切换范围")
@@ -1646,6 +1471,9 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
                 # effect 现在由 managed runtime 的单 Frida host 承载；没有
                 # guard 时先拉起 host（参数词典可为空），不在 GUI 直接 attach。
                 self.startEngine()
+            elif engine.using_rust_guard():
+                self._reload_engine_channels(allow_empty=True)
+                return
             if not on:
                 self._live_hook_stop("restore")
 
@@ -1867,69 +1695,6 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         self._bump_dict()
         self.toast.emit("info", "已载入效果名 %d 条（新增 %d）" % (len(table), added))
 
-    @Slot(str)
-    def importPack(self, path: str):
-        if not path or not os.path.exists(path):
-            self.toast.emit("warn", "请先选择一个 .aeloc 词典包")
-            return
-        try:
-            with open(path, "rb") as f:
-                data = f.read()
-            pv = self._store.preview_import(data)
-            if not pv.verify_ok:
-                raise PackError(pv.verify_msg)
-            info = self._store.import_pack(data)
-            self._store.save(os.path.join(DATA_ROOT, "store.json"))
-            self._hot_reload_notify()
-            self.stateChanged.emit()
-            self._bump_dict()
-            self.toast.emit(
-                "info", "已导入 %s v%s（%d 条，%s）· %s"
-                % (info.name, info.version, info.entries, info.verify_msg, pv.summary)
-            )
-        except Exception as exc:
-            self.toast.emit("error", "导入失败：%s" % exc)
-
-    @Slot(str, result=str)
-    def exportDict(self, path: str):
-        """把当前全部生效词条导出为可重新导入的 .aeloc 词典包。"""
-        path = (path or "").strip().replace("file:///", "")
-        if not path:
-            return "未指定导出路径"
-        if not path.lower().endswith(".aeloc"):
-            path += ".aeloc"
-        try:
-            from core.dictpack.pack import build_pack, write_pack
-
-            entries = {}
-            for k, r in self._store.resolve().items():
-                if r.zh:
-                    entries[k] = {"zh": r.zh, "priority": 50,
-                                  "note": "来源:%s" % r.layer}
-            if not entries:
-                return "词典为空，没有可导出的内容"
-            data = build_pack(
-                pack_id="com.aelocalizer.user-backup",
-                name="AeLocalizer 词典备份",
-                version=time.strftime("%Y.%m.%d"),
-                author="AeLocalizer",
-                entries=entries,
-                applies_to={
-                    "aeVersions": ["2021", "2022", "2023", "2024", "2025", "2026"],
-                    "plugins": [],
-                    "encoding": "auto",
-                },
-                description="当前生效词条的完整备份（%d 条）" % len(entries),
-            )
-            write_pack(data, path)
-            msg = "已导出 %d 条到 %s" % (len(entries), path)
-            self.toast.emit("info", msg)
-            return msg
-        except Exception as exc:
-            msg = "导出失败：%s" % str(exc)[:100]
-            self.toast.emit("error", msg)
-            return msg
-
     @Slot(result="QVariantList")
     def preflight(self):
         if not self._inv:
@@ -2115,7 +1880,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         need = [g for g in self._inv.selected()
                 if CH_PARAM in g.channels or CH_ENUM in g.channels]
         reopened = getattr(self, "_reopenedBackground", None)
-        old_runtime = guardruntime.managed_code_outdated(engine.DATA_ROOT)
+        old_runtime = not engine.using_rust_guard() and guardruntime.managed_code_outdated(engine.DATA_ROOT)
         if (reopened and self._langWant and not old_runtime
                 and engine.active_language_session() == reopened):
             # Opening the settings window alone must leave the current user's session in place.
@@ -2171,9 +1936,10 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
                         str(p.get("image") or "AfterFX.exe"))}
             if not host["pid"] or not host["ctime"]:
                 return False
+            title = self.channelState()[0] if engine.using_rust_guard() else None
             with self._liveIntentLock:
                 command = self._engineSession.language_command(
-                    host_identity(host), self.channelState()[1], time.monotonic_ns())
+                    host_identity(host), self.channelState()[1], time.monotonic_ns(), title=title)
                 sent = self._engineSession.sent_language_command
             if sent == command:
                 status = engine.control_status()
@@ -2183,7 +1949,8 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
                 self._write_param_identity(procs)
             except Exception:
                 pass
-            ok = bool(engine.send_control(command.mode, command.generation, host))
+            options = {} if command.title is None else {"title": command.title}
+            ok = bool(engine.send_control(command.mode, command.generation, host, **options))
             if ok:
                 with self._liveIntentLock:
                     if (self._engineSession.language_generation == command.generation
@@ -2209,27 +1976,32 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         except Exception:
             return ""
 
-    def _lang_capture_inputs(self, need):
+    def _lang_capture_inputs(self, need, *, rust=None):
         """Exact inputs captured before resolve/build; never read current later."""
         try:
             ids = tuple(sorted(str(g.group_id) for g in need))
         except Exception:
             ids = ()
-        return {
+        snapshot = {
             "rev": int(getattr(self._store, "revision", 0)),
             "ids": ids,
             "scope": self._effect_scope(CH_PARAM),
             "scoped_in_payload": getattr(self._store, "scoped_popup_overrides", None) is not None,
             "fallback_terms": getattr(self._store, "include_packaged_effect_names", True),
         }
+        if rust is None:
+            rust = engine.using_rust_guard()
+        if rust:
+            snapshot["title_scope"] = self._effect_scope(CH_EFFECT)
+        return snapshot
 
     def _lang_inputs_signature(self, snap, fingerprint):
         return (int(snap.get("rev") or 0), tuple(snap.get("ids") or ()),
                 snap.get("scope"), bool(snap.get("scoped_in_payload")),
-                snap.get("fallback_terms", True), str(fingerprint or ""))
+                snap.get("fallback_terms", True), str(fingerprint or ""),
+                "title_scope" in snap, snap.get("title_scope"))
 
-    @staticmethod
-    def _prepare_language_payload(entries, snapshot):
+    def _prepare_language_payload(self, entries, snapshot):
         options = {}
         if snapshot["scope"] is not None:
             options["effect_scope"] = snapshot["scope"]
@@ -2237,6 +2009,16 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             options["scoped_in_payload"] = True
         if not snapshot.get("fallback_terms", True):
             options["fallback_terms"] = False
+        if "title_scope" in snapshot:
+            scope = snapshot["title_scope"]
+            options["effect_titles"] = {
+                "scope": None if scope is None else sorted(scope),
+                "translations": {
+                    key: value for key, value in self._live_mapping().items()
+                    if _fits_live_effect_title(key) and _fits_live_effect_title(value)
+                    and value != key and "|" not in key
+                },
+            }
         return engine.prepare_dict(entries, **options)
 
     def _lang_current_inputs(self, need=None):
@@ -2262,12 +2044,13 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         need = [g for g in self._inv.selected()
                 if CH_PARAM in g.channels or CH_ENUM in g.channels]
         lang_on = bool(self.channelState()[1])
+        title_on = engine.using_rust_guard() and bool(self.channelState()[0])
         if not need and not allow_empty and not lang_on:
             return False
         # OFF is ALWAYS a mode-only control operation. Do not compute an empty
         # "need" signature and republish: mutating same groups' channels to
         # empty must not destroy the trusted payload needed by the next ON.
-        if not lang_on:
+        if not lang_on and not title_on:
             try:
                 self._send_language_control()
                 QTimer.singleShot(350, self.stateChanged.emit)
@@ -2298,7 +2081,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
                         snap0, expected)
                 else:
                     self._langPayloadSig = None
-                if lang_on:
+                if lang_on or title_on:
                     engine.request_reload()
                     with self._liveIntentLock:
                         self._engineSession.refresh_language(time.monotonic_ns())
@@ -2348,17 +2131,16 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         # 外部共享资产不改。运行时 OUT/TMP/lock 都随 runtime 落到用户目录。
         try:
             # 源永远是项目模板，runtime 实际文件每次启动前校验/修复。
-            try:
-                guardruntime.ensure_runtime(
-                    engine.DATA_ROOT, guardruntime.template_path())
-            except guardruntime.RuntimeUpgradeRequired:
-                # 本项目模板的旧部署：做一次原子升级（不删 out/control/tmp，
-                # 不要求用户重新初始化）；只有未知/外部 guard 才拒绝。
-                if not guardruntime.can_auto_upgrade(engine.DATA_ROOT):
-                    raise
-                guardruntime.ensure_runtime(
-                    engine.DATA_ROOT, guardruntime.template_path(), force=True)
-            gp = guardruntime.runtime_guard(engine.DATA_ROOT)
+            if not engine.rust_guard_selected():
+                try:
+                    guardruntime.ensure_runtime(
+                        engine.DATA_ROOT, guardruntime.template_path())
+                except guardruntime.RuntimeUpgradeRequired:
+                    if not guardruntime.can_auto_upgrade(engine.DATA_ROOT):
+                        raise
+                    guardruntime.ensure_runtime(
+                        engine.DATA_ROOT, guardruntime.template_path(), force=True)
+                gp = guardruntime.runtime_guard(engine.DATA_ROOT)
         except guardruntime.RuntimeUpgradeRequired as _e:
             self._engineDictReason = "引擎词典未生成：%s" % str(_e)[:120]
             self.toast.emit("error", str(_e) + "；请先完成一次初始化。")
@@ -2382,7 +2164,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
 
         # Capture the complete input snapshot BEFORE resolve. The worker must
         # never derive its cache key from newer current values.
-        snap0 = self._lang_capture_inputs(need)
+        snap0 = self._lang_capture_inputs(need, rust=engine.rust_guard_selected())
         entries = self._language_dictionary_entries() if need else {}
         # An empty payload lets the engine observe new effects and receive the
         # first automatic translation through the regular reload path.
@@ -2395,6 +2177,15 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         self.stateChanged.emit()
 
         def work():
+            previous = engine.control_status()
+            if (engine.profile_runtime_confirmed(previous)
+                    and (previous.get("backend") == "rust") != engine.rust_guard_selected()):
+                stopped, message = engine.stop_engine()
+                if not stopped:
+                    return None, False, message
+                previous = engine.control_status()
+            if not engine.rust_guard_selected() and engine.rust_recovery_pending(previous):
+                return None, False, "Rust 引擎仍有 AE 原文需要恢复，请使用 Rust 入口完成恢复。"
             res = self._prepare_language_payload(entries, snap0)
             try:
                 with self._liveIntentLock:
@@ -2437,7 +2228,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
                 except Exception:
                     self._send_language_control()
             else:
-                self._engineDictReason = "引擎词典已生成但引擎启动失败：%s" % (
+                self._engineDictReason = "引擎启动失败：%s" % (
                     str(msg).splitlines()[0][:120] if msg else "未知原因")
                 self.toast.emit("error", msg)
             self.refreshEngine()
@@ -2496,7 +2287,6 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             ok, msg = payload
             self._engineSession.finish(stop_result=bool(ok))
             self._status = self._engineSession.stop_status
-            self._engineStopQuiet = False
             self.toast.emit("info" if ok else "warn", msg)
             # managed host 已退出：effect proxy 一并失效，下一次 effect ON
             # 必须新建 proxy/session，不能复用本地 running 缓存。
@@ -2520,7 +2310,6 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         def stop_fail(msg):
             self._engineSession.finish(stop_result=False)
             self._status = self._engineSession.stop_status
-            self._engineStopQuiet = False
             self.refreshEngine()
             if on_finished:
                 on_finished(False)
@@ -2679,16 +2468,15 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             result["channels"] = channels
         return result
 
-    def _nudge_dump(self, gp, wait_s: float = 0.0) -> bool:
+    def _nudge_dump(self, out_dir, wait_s: float = 0.0) -> bool:
         """让守护「立刻」把采集落盘（DUMP_NOW.flag），不再等 60 秒周期。
 
         只按 60 秒周期写 all_param_names.json 会让刚展开的参数缺席。
         点击提取时请求立即写入当前采集结果。
-        守护主循环 1 秒一拍，看到 <hook>/out/DUMP_NOW.flag 就强制 get_collected()
+        守护主循环看到采集目录里的 DUMP_NOW.flag 就立即
         落盘。这里丢标志；wait_s>0 时轮询文件 mtime 等它刷新（按钮点击可以等
         1~2 秒，自动刷新不等，避免每 4 秒卡 UI）。
         """
-        out_dir = os.path.join(os.path.dirname(gp), "out")
         names = os.path.join(out_dir, "all_param_names.json")
         flag = os.path.join(out_dir, "DUMP_NOW.flag")
         try:
@@ -2784,8 +2572,9 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             except Exception:
                 pass
 
-        gp, why = engine.find_guard()
-        if not gp:
+        out_dir = engine.collect_dir()
+        if not out_dir:
+            _, why = engine.find_guard()
             return {"seen": 0, "items": [],
                     "note": ("warn", why or "找不到引擎，请先在翻译/效果名页启动一次引擎")}
         # ★ 2026-11-02 即时落盘：守护只在 60 秒周期写采集，用户展开插件马上
@@ -2796,10 +2585,10 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             try:
                 # ★ 2026-11-02: 不再在 UI 线程里等 1.6 秒（守护要 1~2 秒才落盘，
                 #   等不满就白卡）。丢 flag 立即返回，卡片由 4 秒刷新自动接上。
-                self._nudge_dump(gp, 0.0)
+                self._nudge_dump(out_dir, 0.0)
             except Exception:
                 pass
-        path = os.path.join(os.path.dirname(gp), "out", "all_param_names.json")
+        path = os.path.join(out_dir, "all_param_names.json")
         if not os.path.exists(path):
             return {"seen": 0, "items": [],
                     "note": ("warn", "还没有采集文件：启动引擎后，在 AE 里把插件加到图层并展开参数，再点提取（引擎会即时落盘）")}
@@ -2847,8 +2636,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         #   不存在（首次会话/守护刚重启）时下面的 try 不会执行到赋值。
         miss_why: dict = {}
         try:
-            _rn_path = os.path.join(os.path.dirname(gp), "out",
-                                    "renamed_names.json")
+            _rn_path = os.path.join(out_dir, "renamed_names.json")
             if os.path.exists(_rn_path):
                 with open(_rn_path, encoding="utf-8") as f:
                     _rn = _json.load(f)
@@ -2858,8 +2646,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
                     renamed_set = {_norm_name(x) for x in _rn if isinstance(x, str)}
                 # 从 rename_miss.json 读取未生效原因，区分 tooLong、entfail 和 flush-gone。
                 try:
-                    _mm_path = os.path.join(os.path.dirname(gp), "out",
-                                           "rename_miss.json")
+                    _mm_path = os.path.join(out_dir, "rename_miss.json")
                     if os.path.exists(_mm_path):
                         with open(_mm_path, encoding="utf-8") as f:
                             _mm = _json.load(f)
@@ -2912,13 +2699,13 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
                 continue
             items.append({"en": s, "kind": "param"})
         # ---- 枚举缺词（下拉值）★ 2026-10-26 通用下拉 ----
-        #   引擎把枚举通道没命中的词收集到 <hook>/out/enum_missing.json;
+        #   引擎把枚举通道没命中的词收集到 enum_missing.json。
         #   词典里补上这些词(单词级)并重启引擎, 下拉值即可汉化
         #   (guard 已从 CN 加载应用侧枚举表)。
         try:
             import re as _re
 
-            em_path = os.path.join(os.path.dirname(gp), "out", "enum_missing.json")
+            em_path = os.path.join(out_dir, "enum_missing.json")
             if os.path.exists(em_path):
                 with open(em_path, encoding="utf-8") as f:
                     misses = _json.load(f)
@@ -2985,65 +2772,6 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         with open(os.path.join(out_dir, "label_diagnostics.json"), encoding="utf-8") as handle:
             snapshot = json.load(handle)
         return snapshot.get("rows", []) if isinstance(snapshot, dict) else []
-    @Slot()
-    def aiFillMissing(self) -> None:
-        """补词卡一键 AI 补译(2026-10-29):当前缺词清单直接交给 AI,
-        译名自动记入词典并热换生效 —— 不再需要手抄英文去外部 AI。
-
-        复用「翻译」页选择的服务商，支持 DeepSeek、自定义端点和本地 Ollama。
-        """
-        if self._busy:
-            self.toast.emit("warn", "有任务正在进行，请等它完成")
-            return
-        cap = self.captureMissingParams()
-        items = [it for it in (cap.get("items") or [])
-                 if not it.get("junk") and not it.get("stuck")]
-        if not items:
-            self.toast.emit("info", "没有缺词 —— 词典已覆盖采集到的全部参数/下拉词")
-            return
-        names = [it["en"] for it in items]
-        contexts: Dict[str, TermContext] = {
-            it["en"]: {"kind": it["kind"]} for it in items if it.get("kind")
-        }
-        cfg = self._ai_config()
-        problems = cfg.validate()
-        if problems:
-            self.toast.emit("warn", "配置不完整：" + problems[0])
-            return
-
-        tr = Translator(cfg, cache=self._aiCache, glossary=self._terms_for_ai())
-        self._busy = True
-        self.stateChanged.emit()
-
-        def work():
-            return tr.translate(names, contexts=contexts)
-
-        def done(res):
-            self._busy = False
-            self.stateChanged.emit()
-            pairs = [{"en": e.en, "zh": e.used_zh or e.zh} for e in res.accepted_entries]
-            n = self.commitCapturedWords(pairs) if pairs else 0
-            rej = res.progress.rejected
-            if res.errors:
-                self.toast.emit("error", "AI 补译未完成：" + res.errors[0][:160])
-                return
-            if n:
-                self.toast.emit("info",
-                                "AI 补译 %d 条已记入并热换生效(拒绝 %d 条)"
-                                % (n, rej))
-            else:
-                self.toast.emit("warn",
-                                "AI 没有给出可用译名(拒绝 %d 条)—— 可手填后「记入」"
-                                % rej)
-
-        def fail(msg):
-            self._busy = False
-            self.stateChanged.emit()
-            self.toast.emit("error", msg.splitlines()[0][:200])
-
-        # 直接复用 _run 的失败通道:work 抛异常走 toast
-        self._run(work, done, _busy_text="AI 补译中…")
-
     @Slot("QVariantList", result=int)
     def commitCapturedWords(self, pairs):
         """把提取面板里填好的译名批量记入词典（user_locked 层）。
@@ -3052,15 +2780,8 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         """
         n = 0
         try:
-            for p in pairs:
-                en = str((p or {}).get("en") or "").strip()
-                zh = str((p or {}).get("zh") or "").strip()
-                if not en or not zh:
-                    continue
-                self._store.upsert_user(en, zh, locked=True)
-                n += 1
+            n = self._store.save_captured_words(os.path.join(DATA_ROOT, "store.json"), pairs)
             if n:
-                self._store.save(os.path.join(DATA_ROOT, "store.json"))
                 self._hot_reload_notify()
                 self.refreshDict()
                 self._bump_dict()
@@ -3106,9 +2827,9 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             return {"options": [], "message": "已保存的专属译名不可读。"}
         origins = {}
         message = "没有可读取的菜单采集记录。"
-        gp, _ = engine.find_guard()
-        if gp and (not self._live_auto_allowed() or ae_running()):
-            path = os.path.join(os.path.dirname(gp), "out", "label_diagnostics.json")
+        out_dir = engine.collect_dir()
+        if out_dir and (not self._live_auto_allowed() or ae_running()):
+            path = os.path.join(out_dir, "label_diagnostics.json")
             try:
                 with open(path, encoding="utf-8") as handle:
                     snapshot = json.load(handle)
@@ -3334,18 +3055,7 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             return ""
         return p
 
-    @Slot(str, result=str)
-    def describeEntry(self, key: str):
-        r = self._store.lookup(key)
-        if not r:
-            return "未命中"
-        world = self._pipl_world()
-        return describe(key, r.zh, world)
-
     # ---------------------------------------------------------- AI 属性
-
-    #: settings.json 里 AI 配置的键名（跟 ae_version 同一个文件）
-    _AI_SETTING_KEYS = ("ai_provider", "ai_base_url", "ai_model")
 
     def _loadAiSettings(self) -> None:
         """启动时恢复上次选的服务商 / Base URL / 模型。
@@ -3574,377 +3284,9 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
         self.toast.emit("info", "已恢复上一个 API Key（%s）" % mask_key(k))
         return "已恢复"
 
-    @Property(int, notify=aiProgressChanged)
-    def aiProgress(self):
-        return self._aiProgress
-
-    @Property(str, notify=aiProgressChanged)
-    def aiProgressText(self):
-        return self._aiProgressText
-
-    @Property(str, notify=aiProgressChanged)
-    def aiCostText(self):
-        return "$%.4f" % self._aiCost
-
-    @Property(str, notify=aiDraftChanged)
-    def aiDraftSummary(self):
-        return self._aiDraftSummary
-
-    @Property(bool, notify=aiDraftChanged)
-    def aiDraftStale(self):
-        """草稿是否已过期（勾选变了但草稿还是上次的）。
-
-        ★ 2026-10-22 实测问题：
-          用户勾选 DLSS 两组，切到 AI 翻译页却看到 Sapphire 的 S_Wipe* 一堆条目。
-          取词逻辑其实是对的（只取勾选组），但 _aiDraft 从来不清空，
-          所以显示的是【上一次翻译留下的旧草稿】，很容易误解成"勾选没生效"。
-        """
-        return self._aiDraftStale
-
-    @Property("QVariantList", notify=aiDraftChanged)
-    def aiDraft(self):
-        return self._aiDraft
-
-    @Property(int, notify=aiDraftChanged)
-    def aiDraftCount(self):
-        return len(self._aiDraft)
-
-    @Property(int, notify=aiDraftChanged)
-    def aiDraftAcceptableCount(self):
-        return sum(bool(row.get("zh")) and row.get("status") != "conflict" for row in self._aiDraft)
-
-    @Property(bool, notify=aiDraftChanged)
-    def aiDraftCanRetry(self):
-        return not self._aiDraftStale and any(
-            not row.get("zh") and row["en"] in self._aiDraftContexts for row in self._aiDraft)
-
-    def _terms_for_ai(self) -> Dict[str, Dict[str, object]]:
-        """从当前词典选出短术语供 AI 参考，排除已知错译。"""
-        try:
-            res = self._store.resolve()
-        except Exception:
-            return {}
-        out: Dict[str, Dict[str, object]] = {}
-        for k, r in res.items():
-            zh = (r.zh or "").strip()
-            if not zh or len(zh) > 12:
-                continue
-            en = (k or "").strip()
-            if not en or len(en.split()) > 4:
-                continue
-            if zh.lower() == en.lower() or was_historical_translation(en, zh):
-                continue
-            out[en] = {"zh": zh}
-        return out
-
     @Property(QObject, constant=True)
     def panelLocalization(self):
         return self._panelLocalization
-
-    def _ai_config(self) -> AIConfig:
-        return AIConfig(
-            provider=self._aiProvider,
-            base_url=self._aiBaseUrl,
-            model=self._aiModel,
-            api_key=self._aiKey,
-            batch_size=self._aiBatch,
-            budget_usd=self._aiBudget,
-        )
-
-    def _ai_scope(self):
-        groups = self._inv.selected() if self._inv else ()
-        return self._version, self._root, tuple(group.group_id for group in groups)
-
-    def _has_current_translation_inventory(self):
-        if self._inv and (not self._inv.ae_version or self._inv.ae_version == self._version):
-            return True
-        self.toast.emit("warn", "请先扫描当前 AE 版本的插件")
-        return False
-
-    @staticmethod
-    def _draft_resolutions(resolved, contexts):
-        from core.nameeditor import EffectNameLookup
-
-        names = EffectNameLookup({en: row.zh for en, row in resolved.items() if row.zh})
-        return {en: resolved.get(names.source_key(en) if context.get("kind") == "effect" else en)
-                for en, context in contexts.items()}
-
-    def _start_ai_draft(self, collect, *, retry=False, glossary_exclude=()):
-        if self._busy or self.autoTranslationRunning:
-            self.toast.emit("warn", "有翻译任务正在进行，请稍候")
-            return
-        cfg = self._ai_config()
-        scope = self._ai_scope()
-        base = self._store.resolve()
-        glossary = self._terms_for_ai()
-        for en in glossary_exclude:
-            glossary.pop(en, None)
-        old = {row["en"]: row for row in self._aiDraft} if retry else {}
-        tr = Translator(cfg, cache=self._aiCache, glossary=glossary)
-        self._translator = tr
-        self._aiProgress = 0
-        self._aiCost = 0.0
-        self._aiProgressText = "正在统计待译条目…"
-        self.aiProgressChanged.emit()
-
-        def progress(p):
-            self._aiProgress = p.percent
-            self._aiCost = p.cost_usd
-            self._aiProgressText = "%d/%d · %s" % (p.done, p.total, p.message)
-            self.aiProgressChanged.emit()
-
-        def work():
-            contexts, local = collect()
-            pending = [en for en in contexts if en not in local]
-            result = TranslateResult()
-            if pending:
-                problems = cfg.validate()
-                if problems:
-                    detail = "请先配置翻译服务 · " + problems[0]
-                    result.errors.append(detail)
-                    result.pending.update(dict.fromkeys(pending, detail))
-                else:
-                    try:
-                        result = tr.translate(pending, contexts=contexts, on_progress=progress)
-                    except (BudgetExceeded, Cancelled) as exc:
-                        result = exc.result
-            return contexts, local, result
-
-        def done(outcome):
-            contexts, local, result = outcome
-            self._translator = None
-            if result.blocking_status or result.service_confirmed:
-                self._auto_service_outcome(cfg, result.blocking_status, result.progress.message, explicit=True)
-            rows = dict(old)
-            received = {}
-            for report in result.reports:
-                for entry in report.entries:
-                    received[entry.en] = {
-                        "en": entry.en, "zh": (entry.used_zh or entry.zh) if entry.accepted else "",
-                        "status": entry.status, "reason": entry.reason or "",
-                    }
-            for en, zh in local.items():
-                received[en] = {"en": en, "zh": zh, "status": "local", "reason": "来自本地效果名表"}
-            for en in contexts:
-                rows[en] = received.get(en) or {
-                    "en": en, "zh": "", "status": "pending",
-                    "reason": result.pending.get(en, "服务未返回此词条"),
-                }
-            self._aiDraft = sorted(rows.values(), key=lambda row: not bool(row["zh"]))
-            if not retry:
-                self._aiDraftContexts = contexts
-                self._aiDraftBase = self._draft_resolutions(base, contexts)
-            self._aiDraftScope = scope
-            self._aiDraftStale = scope != self._ai_scope()
-            self._aiDraftIssue = (result.progress.message if result.blocking_status else
-                                  result.errors[0] if result.errors else "")
-            ready = self.aiDraftAcceptableCount
-            unfinished = self.aiDraftCount - ready
-            self._aiDraftSummary = ("可接受 %d · 待处理 %d · 花费 $%.4f" %
-                                    (ready, unfinished, result.progress.cost_usd))
-            if self._aiDraftIssue:
-                self._aiDraftSummary += " · " + self._aiDraftIssue
-            self._aiProgress = result.progress.percent if unfinished else 100
-            self._aiProgressText = "还有待处理词条" if unfinished else "完成"
-            if not self._aiDraft:
-                self._aiDraftSummary = "勾选的插件没有待译条目"
-                self._aiProgressText = self._aiDraftSummary
-            self.aiDraftChanged.emit()
-            self.aiProgressChanged.emit()
-            self.toast.emit("warn" if self._aiDraftIssue else "info",
-                            self._aiDraftIssue or self._aiDraftSummary)
-
-        def fail(_msg):
-            self._translator = None
-            self._aiProgressText = "翻译任务未完成"
-            self.aiProgressChanged.emit()
-            self.toast.emit("error", self._aiProgressText)
-
-        self._run(work, done, _busy_text="正在翻译…", _on_fail=fail, _toast_fail=False)
-
-    @Slot()
-    def testAiConnection(self):
-        if self._busy:
-            self.toast.emit("warn", "有任务正在进行，请等它完成")
-            return
-        cfg = self._ai_config()
-        problems = cfg.validate()
-        if problems:
-            self.toast.emit("warn", "配置不完整：" + problems[0])
-            return
-
-        def probe():
-            client = ChatClient(cfg, timeout=30)
-            return client.chat([
-                {"role": "system", "content": "只回一个词：OK"},
-                {"role": "user", "content": "ping"},
-            ], max_tokens=8)
-
-        def done(res):
-            self.toast.emit("info", "连接成功 · %s · %.1fs" % (res.model or cfg.model, res.elapsed))
-
-        self._run(probe, done, _busy_text="正在测试连接…")
-
-    @Slot()
-    def startTranslate(self):
-        if not self._has_current_translation_inventory():
-            return
-        inv = self._inv
-        groups = tuple(inv.selected())
-        resolved = self._store.resolve()
-
-        def collect():
-            from core import nameeditor, paramfilter
-            from core.ai.gates import run_gates
-            from core.diag import is_placeholder
-
-            contexts = {}
-            local = []
-            data_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
-            continuum = nameeditor.EffectNameLookup(load_effect_names(os.path.join(data_dir, "bcc_zh.json")))
-            for row in nameeditor.collect_rows(inv, self._store, groups=groups, verified_only=True):
-                if row.locked or _CJK_RE.search(row.en) or (row.zh and row.zh.casefold() != row.en.casefold()):
-                    continue
-                context = {"kind": "effect", "plugin": row.suite}
-                if row.slot:
-                    context["gbk_bytes"] = row.slot
-                contexts[row.en] = context
-                if row.suite == "Continuum":
-                    zh = continuum.get(row.en)
-                    if zh:
-                        local.append({"en": row.en, "zh": zh})
-
-            # The runtime's observation stream can also contain effect titles.
-            effect_names = {f.display_name.strip() for g in inv.groups for f in g.files if f.display_name}
-            candidates = [en for en in engine.seen_param_names()
-                          if en not in effect_names and not is_placeholder(en) and
-                          (en not in resolved or resolved[en].zh == en)]
-            if candidates:
-                hit, _, _ = paramfilter.filter_for_groups(groups, candidates)
-                for en in sorted(hit):
-                    contexts.setdefault(en, {"kind": "enum" if "|" in en else "param"})
-            approved = run_gates(local, world=None, contexts=contexts).accepted
-            return contexts, {entry.en: entry.used_zh or entry.zh for entry in approved}
-
-        self._start_ai_draft(collect)
-
-    @Slot()
-    def retryDraft(self):
-        if self._busy or self.autoTranslationRunning:
-            self.toast.emit("warn", "有翻译任务正在进行，请稍候")
-            return
-        if not self.aiDraftCanRetry or self._aiDraftScope != self._ai_scope():
-            self.toast.emit("warn", "请按当前插件勾选重新生成草稿")
-            return
-        contexts = {row["en"]: self._aiDraftContexts[row["en"]] for row in self._aiDraft
-                    if not row.get("zh") and row["en"] in self._aiDraftContexts}
-        current = self._draft_resolutions(self._store.resolve(), contexts)
-        finished = {en for en, resolution in current.items()
-                    if resolution and resolution != self._aiDraftBase.get(en)
-                    and (resolution.locked or resolution.zh.casefold() != en.casefold())}
-        if finished:
-            self._aiDraft = [row for row in self._aiDraft if row["en"] not in finished]
-            for en in finished:
-                contexts.pop(en)
-                self._aiDraftContexts.pop(en, None)
-                self._aiDraftBase.pop(en, None)
-            self._aiDraftSummary = "已有译文 %d 条 · 待处理 %d 条" % (
-                len(finished), self.aiDraftCount - self.aiDraftAcceptableCount)
-            self.aiDraftChanged.emit()
-        if not contexts:
-            return
-        self._start_ai_draft(lambda: (contexts, {}), retry=True, glossary_exclude=contexts)
-
-    @Slot()
-    def cancelTranslate(self):
-        if self._translator:
-            self._translator.cancel()
-            self.toast.emit("warn", "已请求取消")
-        else:
-            self.toast.emit("info", "当前没有正在进行的翻译")
-
-    @Slot()
-    def acceptDraft(self):
-        if self._busy or getattr(self, "_dictionaryClearing", False):
-            return
-        entries = {}
-        remaining = []
-        current = self._draft_resolutions(self._store.resolve(), self._aiDraftContexts)
-        for row in self._aiDraft:
-            en = row["en"]
-            if not row.get("zh") or row.get("status") == "conflict":
-                remaining.append(row)
-            elif en in self._aiDraftBase and current.get(en) != self._aiDraftBase[en]:
-                remaining.append(dict(row, status="conflict", reason="生成草稿后该词条已有改动"))
-            else:
-                entries[en] = row["zh"]
-        if entries:
-            targets = {}
-            for en in entries:
-                resolution = current.get(en)
-                targets[en] = (resolution.key if resolution and resolution.layer in ("user", "user_locked")
-                               else en)
-            counts = Counter(targets.values())
-            saved = {(targets[en] if counts[targets[en]] == 1 else en): zh for en, zh in entries.items()}
-            try:
-                self._store.save_user_entries(os.path.join(DATA_ROOT, "store.json"), saved)
-            except (OSError, ValueError):
-                self.toast.emit("error", "保存词典失败，草稿已保留")
-                return
-        self._aiDraft = remaining
-        for en in entries:
-            self._aiDraftContexts.pop(en, None)
-            self._aiDraftBase.pop(en, None)
-        self._aiDraftSummary = "已接受 %d 条到我的词典" % len(entries)
-        if remaining:
-            self._aiDraftSummary += " · 待处理 %d 条" % len(remaining)
-            if self._aiDraftIssue:
-                self._aiDraftSummary += " · " + self._aiDraftIssue
-        else:
-            self._aiDraftIssue = ""
-        if entries:
-            self.refreshNames()
-            self._hot_reload_notify()
-            self._bump_dict()
-        self.aiDraftChanged.emit()
-        self.stateChanged.emit()
-        self.toast.emit("info" if entries else "warn", self._aiDraftSummary)
-
-    @Slot()
-    def discardDraft(self):
-        if self._busy or not self._aiDraft:
-            self.toast.emit("warn", "没有待丢弃的草稿")
-            return
-        n = len(self._aiDraft)
-        self._aiDraft = []
-        self._aiDraftContexts = {}
-        self._aiDraftBase = {}
-        self._aiDraftIssue = ""
-        self._aiDraftScope = None
-        self._aiDraftStale = False
-        self._aiDraftSummary = "已丢弃 %d 条草稿" % n
-        self.aiDraftChanged.emit()
-        self.toast.emit("info", self._aiDraftSummary)
-
-    @Slot(int, str)
-    def setDraftZh(self, row: int, zh: str):
-        """草稿区逐条手填/修改译文（2026-10-28）。
-
-        被拒/未译的条目就地改完,点「全部接受」时一起入典 ——
-        之前 UI 文案说"手填后也能一起接受"但草稿行是只读的,名不副实。
-        """
-        if self._busy or row < 0 or row >= len(self._aiDraft):
-            return
-        zh = (zh or "").strip()
-        entry = self._aiDraft[row]
-        if entry.get("zh") == zh:
-            return
-        if entry.get("status") == "conflict":
-            en = entry["en"]
-            self._aiDraftBase.update(self._draft_resolutions(
-                self._store.resolve(), {en: self._aiDraftContexts.get(en, {})}))
-        entry.update(zh=zh, status="ok" if zh else "pending", reason="")
-        self.aiDraftChanged.emit()
 
     # ============================================================
     # 实时写入(2026-10-27,A/B/C 三方案):
@@ -4018,20 +3360,6 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             return False
         self._liveRegistrySig = snapshot
         return True
-
-    def _live_one_ae(self):
-        """恰好一个运行中的 AE → 它的进程信息字典;否则 None。"""
-        try:
-            from core import proc as _proc
-
-            procs = _proc.list_ae_hosts()
-        except Exception:
-            return None
-        if not procs:
-            return None
-        if len(procs) > 1:
-            return None
-        return procs[0]
 
     def _live_auto_allowed(self) -> bool:
         """常驻自动行为(效果名补写/启动预扫)的沙盒闸。
@@ -4137,11 +3465,13 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             self._lastLangCheckAt = time.monotonic()
             try:
                 self._send_language_control(procs)
-                if any(self.channelState()[:2]):
+                if any(self.channelState()[:2]) and not engine.using_rust_guard():
                     self._auto_adapt_async(self._running_ae_version(procs), hosts=procs)
             except Exception:
                 pass
             self.engineSessionChanged.emit()
+        if engine.using_rust_guard():
+            return
         if self._busy or self._engineBusy or not self._inv:
             # 固定字符串会被去重。记录当前等待的条件和时间。
             _why = ("busy" if self._busy else
@@ -4264,6 +3594,8 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
             pass
 
     def _effects_need_window(self):
+        if engine.using_rust_guard():
+            return False
         hook = getattr(self, "_liveHook", None)
         if hook is not None and hook.running() and not hook.paused():
             return True
@@ -4517,6 +3849,8 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
 
     def _live_hook_stop(self, reason: str = "") -> None:
         """Wait for the current OFF request to restore the effect titles."""
+        if engine.using_rust_guard():
+            return
         if getattr(self, "_liveShutdown", False):
             return
         _want, _gen = self._live_intent()
@@ -4595,23 +3929,6 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
                 f.write("%s  %s\n" % (time.strftime("%m-%d %H:%M:%S"), note))
         except Exception:
             pass
-
-    @Slot()
-    def refreshPalette(self):
-        """刷新 AE「效果和预设」面板:纯窗口消息,不动鼠标、不抢前台。"""
-
-        def work():
-            from core import palette, proc
-
-            procs = proc.list_ae_processes()
-            if len(procs) != 1:
-                raise RuntimeError("AE 未运行或开了多个,无法定位面板")
-            return palette.refresh(procs[0]["pid"], timeout=10, data_root=DATA_ROOT)
-
-        def done(_res):
-            self.toast.emit("info", "已刷新「效果和预设」面板")
-
-        self._run(work, done, _busy_text="正在刷新效果面板…")
 
     # ---- AE 构建自动适配 ----
 
@@ -4737,7 +4054,8 @@ class AppBackend(AutoTranslationMixin, DictionaryToolsMixin, WallpaperUiMixin, S
 
     def _auto_adapt_async(self, version: str, force: bool = False, *, hosts=None) -> None:
         """Verify one live AE session in the background, with bounded retry frequency."""
-        if (not version or self._busy or getattr(self, "_liveShutdown", False)
+        if (engine.rust_guard_selected() or engine.using_rust_guard()
+                or not version or self._busy or getattr(self, "_liveShutdown", False)
                 or getattr(self, "_autoAdaptRunning", False)):
             return
         if hosts is None:

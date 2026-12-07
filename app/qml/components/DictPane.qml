@@ -74,20 +74,40 @@ ColumnLayout {
         }
     }
 
+    function selectedPath(url) {
+        return typeof backend.localFilePath === "function"
+               ? backend.localFilePath(url) : url.toString().replace("file:///", "")
+    }
+
     FileDialog {
         id: effectsDialog
         title: "选择效果名词典（JSON）"
         nameFilters: ["JSON 文件 (*.json)", "所有文件 (*)"]
         onAccepted: if (root.backend)
-                        root.backend.pickEffectsFileResult(selectedFile.toString().replace("file:///", ""))
+                        root.backend.pickEffectsFileResult(root.selectedPath(selectedFile))
     }
 
     FileDialog {
         id: importDialog
         title: "选择词典包（.aeloc）"
         nameFilters: ["词典包 (*.aeloc)", "所有文件 (*)"]
-        onAccepted: if (root.backend)
-                        root.backend.importPack(selectedFile.toString().replace("file:///", ""))
+        onAccepted: {
+            if (!root.backend) return
+            var path = root.selectedPath(selectedFile)
+            if (typeof root.backend.previewPack !== "function") {
+                root.backend.importPack(path)
+                return
+            }
+            var preview = root.backend.previewPack(path)
+            if (!preview.ok) {
+                root.tip = preview.error
+                return
+            }
+            packReview.packPath = path
+            packReview.summary = preview.data.preview
+            packReview.allowed = preview.data.verified
+            packReview.open()
+        }
     }
 
     FileDialog {
@@ -96,7 +116,37 @@ ColumnLayout {
         fileMode: FileDialog.SaveFile
         nameFilters: ["词典包 (*.aeloc)"]
         onAccepted: if (root.backend)
-                        root.tip = root.backend.exportDict(selectedFile.toString().replace("file:///", ""))
+                        root.tip = root.backend.exportDict(root.selectedPath(selectedFile))
+    }
+
+    Basic.Dialog {
+        id: packReview
+        property string packPath: ""
+        property string summary: ""
+        property bool allowed: false
+        title: "预览词典包"
+        parent: Basic.Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(480, parent ? parent.width - Theme.spaceLg : 480)
+        modal: true
+        standardButtons: allowed ? Basic.Dialog.Ok | Basic.Dialog.Cancel : Basic.Dialog.Close
+        onOpened: {
+            if (allowed) {
+                standardButton(Basic.Dialog.Ok).text = "导入"
+                standardButton(Basic.Dialog.Cancel).text = "取消"
+            } else {
+                standardButton(Basic.Dialog.Close).text = "关闭"
+            }
+        }
+        onAccepted: if (allowed && root.backend) root.backend.importPack(packPath)
+        contentItem: Text {
+            text: packReview.summary
+            textFormat: Text.PlainText
+            color: Theme.textPrimary
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontBody
+            wrapMode: Text.WordWrap
+        }
     }
 
     Basic.Dialog {
@@ -250,7 +300,7 @@ ColumnLayout {
 
                 FileAction {
                     text: "载入效果名表"
-                    onTriggered: if (root.backend) root.backend.pickEffectsFile()
+                    onTriggered: effectsDialog.open()
                 }
                 FileAction {
                     text: "导入词典包"

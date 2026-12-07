@@ -7,6 +7,8 @@ import time
 from dataclasses import dataclass
 from typing import Dict, Optional, Set
 
+from .native_backend import selected
+
 #: 引擎认的词典文件名（guard_uni 的 _find_dict_dir 就是找它）
 DICT_FILE = "extra_overrides.json"
 #: 引擎优先认的加密版（目录解析先看 .dat）
@@ -62,6 +64,7 @@ def build_engine_dict(
     effect_scope: Optional[Set[str]] = None,
     scoped_in_payload: bool = False,
     fallback_terms: bool = True,
+    effect_titles: Optional[dict] = None,
 ) -> DictBuildResult:
     """把译名表写到引擎词典目录，可按名称排除指定词条。"""
     res = DictBuildResult(total=len(entries))
@@ -82,21 +85,27 @@ def build_engine_dict(
         payload[EFFECT_SCOPE_KEY] = sorted(effect_scope)
     if scoped_in_payload:
         payload["\x1fscoped_popup_in_payload"] = True
+    if effect_titles is not None:
+        payload["\x1feffect_titles"] = effect_titles
     blob = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     res.payload_sha256 = hashlib.sha256(blob).hexdigest()
-    tmp = path + ".tmp." + uuid.uuid4().hex
-    with open(tmp, "wb") as f:
-        f.write(blob)
-        f.flush()
-        os.fsync(f.fileno())
-    for i in range(40):
-        try:
-            os.replace(tmp, path)
-            break
-        except PermissionError:
-            if i == 39:
-                raise
-            time.sleep(0.02)
+    native = selected()
+    if native is not None:
+        native.publish_dictionary(path, blob)
+    else:
+        tmp = path + ".tmp." + uuid.uuid4().hex
+        with open(tmp, "wb") as f:
+            f.write(blob)
+            f.flush()
+            os.fsync(f.fileno())
+        for i in range(40):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if i == 39:
+                    raise
+                time.sleep(0.02)
 
     # ★ 必须同时写 .dat：引擎的目录解析把 .dat 放在外层循环，
     #   只写 .json 抢不到它自己目录里的全量 .dat（实测确认）。
@@ -154,6 +163,15 @@ def _ensure_enum_dict(out_dir: str, words: Dict[str, str], *, fallback_terms: bo
                 base = read_dict_file(src) or {}
             except Exception:
                 base = {}
+
+        native = selected()
+        if native is not None:
+            from .legacy.dict_key import DICT_KEY
+
+            count = native.write_enum_dictionary(dst, list(base.items()), list(words.items()), DICT_KEY)
+            if not count and not fallback_terms and os.path.isfile(dst):
+                os.remove(dst)
+            return count
 
         merged = dict(base)
         for k, v in words.items():

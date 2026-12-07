@@ -685,7 +685,8 @@ class LanguageEngine:
         """
         return {k: v for k, v in (reasons or {}).items()
                 if k not in ("capacity", "capacity-unverified", "unchanged-no-translation",
-                             "unchanged-already", "off-already", "display-only")}
+                             "unchanged-already", "off-already", "off-unwritten",
+                             "owner-retired", "display-only")}
 
     def _popup_progress(self, mode):
         """Return (current_rows_complete, reason) and sync diagnostics.
@@ -975,7 +976,7 @@ class LanguageEngine:
                 # Rescan only when there are native strings to restore.
                 self._set_stop("popup-scan", "begin")
                 try:
-                    self.popup.scan()
+                    self.popup.scan(finishing_restore=True)
                     self._set_stop("popup-scan", "done")
                 except Exception as exc:
                     self._set_stop("popup-scan", "scan-exception", repr(exc))
@@ -1003,7 +1004,8 @@ class LanguageEngine:
                                    json.dumps(critical, ensure_ascii=False))
                     self.popup_restore_unknown = True
                     return False
-                self._set_stop("popup-restore", "done")
+                retired = int((res.get("reasons") or {}).get("owner-retired", 0))
+                self._set_stop("popup-restore", "done", f"owner-retired={retired}" if retired else "")
             if self.popup is not None:
                 self._set_stop("popup-close", "begin")
                 self.popup.close()
@@ -1248,25 +1250,142 @@ class ControlState:
         return True, "", False
 
 
+def _guard_unc_root(text):
+    if not text.startswith("\\\\") or text.startswith("\\\\?\\") or text.startswith("\\\\.\\"):
+        return False
+    return len([part for part in text[2:].split("\\") if part]) == 2
+
+
+def guard_lock_path(data_root):
+    """Canonical DATA_ROOT identity shared with the Rust guard mutex."""
+    path = os.path.abspath(os.fspath(data_root)).replace("/", "\\")
+    text = path.rstrip("\\")
+    if not text:
+        return "\\"
+    drive_root = (
+        len(text) == 2
+        and text[1] == ":"
+        and text[0].isascii()
+        and text[0].isalpha()
+    )
+    if drive_root or _guard_unc_root(text):
+        text += "\\"
+    return text.lower()
+
+
+def _guard_mutex_name_for_path(path):
+    import hashlib
+
+    return "Global\\AeLocalizerManagedGuard-" + hashlib.sha256(
+        path.encode("utf-8")).hexdigest()[:24]
+
+
+def guard_mutex_name(data_root):
+    return _guard_mutex_name_for_path(guard_lock_path(data_root))
+
+
+def _guard_root(text):
+    drive_root = (
+        len(text) == 2
+        and text[1] == ":"
+        and text[0].isascii()
+        and text[0].isalpha()
+    )
+    return drive_root or _guard_unc_root(text)
+
+
+def _legacy_lock_paths(data_root):
+    """Old Python/Rust DATA_ROOT spellings whose locks must stay exclusive."""
+    raw = os.fsdecode(os.fspath(data_root)).replace("/", "\\")
+    absolute = os.path.abspath(raw).replace("/", "\\")
+    paths = set()
+
+    def add(text):
+        text = text.rstrip("\\")
+        if not text:
+            paths.add("\\")
+            return
+        if _guard_root(text):
+            base = text + "\\"
+            paths.update((base, base.upper(), base.lower()))
+            return
+        for value in (text, text + "\\"):
+            paths.update((value, value.upper(), value.lower()))
+
+    add(absolute)
+    # Old Rust preserved a trailing separator that abspath removes.
+    if raw.endswith("\\") and not absolute.endswith("\\"):
+        add(absolute + "\\")
+    return paths
+
+
+def guard_mutex_names(data_root):
+    names = [guard_mutex_name(data_root)]
+    for path in sorted(_legacy_lock_paths(data_root)):
+        name = _guard_mutex_name_for_path(path)
+        if name not in names:
+            names.append(name)
+    return names
+
+
+class _GuardMutex:
+    def __init__(self, handles):
+        self._handles = list(handles)
+
+    def close(self):
+        handles, self._handles = self._handles, []
+        if not handles:
+            return
+        try:
+            k = ctypes.WinDLL("kernel32", use_last_error=True)
+            k.CloseHandle.argtypes = [ctypes.c_void_p]
+            k.CloseHandle.restype = ctypes.c_int
+            for handle in handles:
+                k.CloseHandle(ctypes.c_void_p(handle))
+        except Exception:
+            pass
+
+    def __bool__(self):
+        return bool(self._handles)
+
+
 def _mutex(data_root):
     """Process-lifetime named mutex keyed by DATA_ROOT; second process exits."""
+    handles = []
     try:
-        import hashlib
-
-        name = "Global\\AeLocalizerManagedGuard-" + hashlib.sha256(
-            os.path.abspath(data_root).encode("utf-8")).hexdigest()[:24]
+        names = guard_mutex_names(data_root)
         k = ctypes.WinDLL("kernel32", use_last_error=True)
         k.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
         k.CreateMutexW.restype = ctypes.c_void_p
-        h = k.CreateMutexW(None, 0, name)
-        if not h or ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-            return None
-        return h
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.CloseHandle.restype = ctypes.c_int
+        for name in names:
+            h = k.CreateMutexW(None, 0, name)
+            if not h:
+                break
+            if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+                k.CloseHandle(h)
+                break
+            handles.append(h)
+        else:
+            return _GuardMutex(handles)
     except Exception:
-        return None
+        pass
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
+        k.CloseHandle.restype = ctypes.c_int
+        for handle in handles:
+            k.CloseHandle(ctypes.c_void_p(handle))
+    except Exception:
+        pass
+    return None
 
 
 def main(argv):
+    mtx = _mutex(DATA_ROOT)
+    if not mtx:
+        return 4
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(CTL, exist_ok=True)
     os.makedirs(TMP, exist_ok=True)
@@ -1277,9 +1396,6 @@ def main(argv):
             os.remove(os.path.join(OUT, _stale))
         except OSError:
             pass
-    mtx = _mutex(DATA_ROOT)
-    if not mtx:
-        return 4
     own = _proc_identity(os.getpid())
     if not own or not own.get("ctime"):
         return 3
@@ -1360,8 +1476,6 @@ def main(argv):
                 # Keep both hooks available until their native text has been restored.
                 if prepare_shutdown():
                     stopped = True
-                    state.state = "stopped"
-                    state.phase = "control"
                     break
                 state.mode = "stop"
                 state.state = "stopping"
@@ -1541,16 +1655,27 @@ def main(argv):
             state.pending = True
             _atomic_json(ST, state.status(os.getpid(), own["ctime"]))
             time.sleep(0.15)
-        try:
-            if effect_server is not None:
-                while not effect_server.stop(2.0):
-                    _log("effect broker still has accepted handler; "
-                         "not detaching owner")
-                    time.sleep(0.15)
-            if effect_owner is not None:
-                effect_owner.stop()
-        except Exception as exc:
-            _log("effect teardown failed: %r" % (exc,))
+        state.mode = "stop"
+        state.state = state.phase = "stopping"
+        state.pending = True
+        state.stop_stage = "effect-close"
+        state.stop_reason = "releasing"
+        while True:
+            _atomic_json(ST, state.status(os.getpid(), own["ctime"]))
+            try:
+                if effect_server is not None and not effect_server.stop(2.0):
+                    state.stop_reason = "broker-pending"
+                else:
+                    effect_server = None
+                    if effect_owner is not None:
+                        effect_owner.stop()
+                    break
+            except Exception as exc:
+                if state.stop_reason != "release-error" or state.stop_detail != repr(exc):
+                    _log("effect teardown failed: %r" % (exc,))
+                state.stop_reason = "release-error"
+                state.stop_detail = repr(exc)
+            time.sleep(0.15)
         _sync_language_diag(state, lang)
         status = state.status(os.getpid(), own["ctime"], ready=False)
         status.update(mode="stop", state="stopped", phase="control", pending=False,

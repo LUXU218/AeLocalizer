@@ -8,7 +8,7 @@ SettingCard {
     objectName: "wallpaperSettings"
     property var backend: null
     readonly property string kind: backend ? backend.backgroundKind : "none"
-    readonly property bool adjustable: ["image", "library-image", "scene", "video"].includes(kind)
+    readonly property bool adjustable: ["image", "video"].includes(kind)
     property bool expanded: false
     onAdjustableChanged: if (!adjustable) expanded = false
     title: "工作台壁纸"
@@ -19,7 +19,12 @@ SettingCard {
         nameFilters: ["图片 (*.png *.jpg *.jpeg *.webp *.bmp)"]
         onAccepted: if (card.backend) card.backend.setBgImage(selectedFile.toString())
     }
-    WallpaperPicker { id: library; backend: card.backend }
+    FileDialog {
+        id: videoPicker
+        title: "选择本地视频"
+        nameFilters: ["视频 (*.mp4 *.webm *.mkv *.avi *.mov)"]
+        onAccepted: if (card.backend) card.backend.setBgVideo(selectedFile.toString())
+    }
 
     RowLayout {
         Layout.fillWidth: true
@@ -35,9 +40,7 @@ SettingCard {
             Text {
                 objectName: "wallpaperStatus"
                 text: ({
-                    "none": "使用主题底色", "image": "本地图片", "library-image": "壁纸库图片",
-                    "video": "视频壁纸", "scene": "实时场景壁纸", "saved-scene": "已保存的场景壁纸",
-                    "preparing": "正在准备壁纸…"
+                    "none": "使用主题底色", "image": "本地图片", "video": "本地视频"
                 })[card.kind]
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontTitle
@@ -48,7 +51,7 @@ SettingCard {
         Button {
             objectName: "clearWallpaperButton"
             text: "清除壁纸"
-            enabledButton: card.kind !== "none"
+            enabledButton: !!card.backend && card.kind !== "none" && !card.backend.busy
             onClicked: card.backend.clearWallpaperBackground()
         }
     }
@@ -57,16 +60,14 @@ SettingCard {
         Layout.fillWidth: true
         spacing: Theme.spaceSm
         Button {
-            objectName: "wallpaperLibraryButton"
-            text: "打开壁纸库"
-            primary: true
-            enabledButton: !!card.backend && card.backend.weAvailable
-            onClicked: library.open()
+            text: "选择本地图片"
+            enabledButton: !!card.backend && !card.backend.busy
+            onClicked: imagePicker.open()
         }
         Button {
-            text: "选择本地图片"
-            enabledButton: !!card.backend
-            onClicked: imagePicker.open()
+            text: "选择本地视频"
+            enabledButton: !!card.backend && !card.backend.busy
+            onClicked: videoPicker.open()
         }
         Item { Layout.fillWidth: true }
         Button {
@@ -76,14 +77,6 @@ SettingCard {
             onClicked: card.expanded = !card.expanded
         }
     }
-    Text {
-        visible: !!card.backend && !card.backend.weAvailable
-        text: "未检测到 Wallpaper Engine，可使用本地图片。"
-        font.family: Theme.fontFamily
-        font.pixelSize: Theme.fontSmall
-        color: Theme.textSecondary
-    }
-
     ColumnLayout {
         visible: card.adjustable && card.expanded
         Layout.fillWidth: true
@@ -150,13 +143,12 @@ SettingCard {
         }
         Adjustment {
             title: "面板磨砂"; low: 0; high: 60
-            visible: card.kind === "image" || card.kind === "library-image"
+            visible: card.kind === "image"
             setting: card.backend ? card.backend.glassBlur : 0
             onAdjusted: v => card.backend.setGlassBlur(Math.round(v))
         }
         SettingRow {
             title: "填充方式"
-            visible: card.kind !== "scene"
             Segmented {
                 current: card.backend ? card.backend.bgFit : "cover"
                 options: [{key: "cover", label: "铺满裁切"}, {key: "contain", label: "完整显示"}]

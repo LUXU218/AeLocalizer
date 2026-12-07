@@ -36,6 +36,8 @@ locations.json
 /fake_dict_dir/
 /runtime/out/
 /native/utf8fixer/AE_SDK/
+/native/rust/target/
+/core/_rust_core.pyd
 /param_dumps/
 .idea/
 .vscode/

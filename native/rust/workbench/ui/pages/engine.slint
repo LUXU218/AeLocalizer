@@ -1,0 +1,414 @@
+import { ScrollView } from "std-widgets.slint";
+import { GlassPanel } from "../appearance.slint";
+import { ActionControl, WorkbenchButton as Button } from "../controls.slint";
+import { Theme } from "../theme.slint";
+
+export struct EngineCheck {
+    title: string,
+    detail: string,
+    warning: bool,
+    action: string,
+}
+
+export struct CompatibilityIssue {
+    vendor: string,
+    path: string,
+    directory: string,
+    reason: string,
+    disabled: bool,
+}
+
+export global EngineState {
+    in property <[EngineCheck]> checks;
+    in property <[CompatibilityIssue]> compatibility;
+    in property <bool> compatibility-busy;
+    in property <string> dictionary-diagnostic;
+    callback set-compatibility(string, string, bool);
+}
+
+component Surface inherits GlassPanel {
+    border-width: Theme.wallpaper ? 0px : 1px;
+    border-color: Theme.border;
+    vertical-stretch: 0;
+
+    VerticalLayout {
+        padding-left: Theme.space-lg;
+        padding-right: Theme.space-lg;
+        padding-top: Theme.space-md;
+        padding-bottom: Theme.space-md;
+        spacing: Theme.space-sm;
+        @children
+    }
+}
+
+component SectionTitle inherits Text {
+    color: Theme.text;
+    font-size: Theme.title;
+    font-weight: 600;
+    vertical-stretch: 0;
+}
+
+component Detail inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    wrap: word-wrap;
+    vertical-stretch: 0;
+}
+
+component ChannelSwitch inherits ActionControl {
+    in property <bool> checked;
+
+    height: 44px;
+    border-radius: 6px;
+    background: self.hovered ? Theme.hover : transparent;
+    opacity: self.enabled ? 1 : 0.52;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: checked;
+
+    HorizontalLayout {
+        padding-left: Theme.space-sm;
+        padding-right: Theme.space-sm;
+        spacing: Theme.space-sm;
+        Text {
+            text: root.label;
+            color: Theme.text;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        Text {
+            text: root.checked ? "设置为开" : "设置为关";
+            color: Theme.muted;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+        Rectangle {
+            width: 34px;
+            height: 18px;
+            cross-axis-self-alignment: center;
+            border-radius: 9px;
+            border-width: 1px;
+            border-color: root.checked ? Theme.action-fill : Theme.control-stroke;
+            background: root.checked ? Theme.action-fill : Theme.field-fill;
+            Rectangle {
+                width: 12px;
+                height: 12px;
+                x: root.checked ? 19px : 3px;
+                y: 3px;
+                border-radius: 6px;
+                background: root.checked ? Theme.action-text : Theme.muted;
+            }
+        }
+    }
+}
+
+component Disclosure inherits ActionControl {
+    in-out property <bool> expanded;
+    height: 38px;
+    border-radius: 6px;
+    background: expanded || self.hovered ? Theme.hover : transparent;
+    accessible-checkable: true;
+    accessible-checked: expanded;
+    activate => { root.expanded = !root.expanded; }
+
+    HorizontalLayout {
+        padding-left: Theme.space-sm;
+        padding-right: Theme.space-sm;
+        spacing: Theme.space-sm;
+        Text {
+            text: root.label;
+            color: Theme.text;
+            font-weight: 600;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            accessible-role: none;
+        }
+        Text {
+            text: root.expanded ? "\u{e70e}" : "\u{e70d}";
+            color: Theme.muted;
+            font-family: Theme.icon-family;
+            font-size: Theme.small;
+            vertical-alignment: center;
+            accessible-role: none;
+        }
+    }
+}
+
+export component EnginePage inherits Rectangle {
+    in property <bool> ready;
+    in property <bool> scanned;
+    in property <bool> installed;
+    in property <bool> available;
+    in property <bool> running;
+    in property <bool> confirmed;
+    in property <bool> starting;
+    in property <bool> stopping;
+    in property <bool> busy;
+    in property <bool> effect-enabled;
+    in property <bool> language-enabled;
+    in property <bool> fixer-installed;
+    in property <string> summary;
+    in property <string> profile-directory;
+    in property <string> effect-status;
+    in property <string> language-status;
+    private property <CompatibilityIssue> compatibility-target;
+    callback start();
+    callback stop();
+    callback channel(string, bool);
+    callback action(string);
+
+    function reveal-advanced() {
+        viewport.content-y = min(viewport.content-y, min(0px, viewport.visible-height - page.min-height));
+    }
+
+    viewport := ScrollView {
+        horizontal-scrollbar-policy: always-off;
+        content-height: page.min-height;
+        page := VerticalLayout {
+            x: (parent.width - self.width) / 2;
+            width: Math.min(parent.width, 1100px);
+            height: self.min-height;
+            spacing: Theme.space-md;
+
+            Surface {
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    min-height: 32px;
+                    SectionTitle { text: "运行时引擎"; cross-axis-self-alignment: center; }
+                    Rectangle {
+                        height: 24px;
+                        width: min(280px, badge-text.preferred-width + 30px);
+                        cross-axis-self-alignment: center;
+                        border-radius: 6px;
+                        background: root.running ? Theme.selection : Theme.surface-alt;
+                        HorizontalLayout {
+                            padding-left: Theme.space-sm;
+                            padding-right: Theme.space-sm;
+                            spacing: 6px;
+                            Rectangle {
+                                width: 6px;
+                                height: 6px;
+                                cross-axis-self-alignment: center;
+                                border-radius: 3px;
+                                background: root.confirmed ? Theme.success : root.busy ? Theme.warning : Theme.tertiary;
+                            }
+                            badge-text := Text {
+                                text: root.summary == "汉化引擎未启动" ? "引擎未运行" : root.summary;
+                                color: Theme.text;
+                                font-size: Theme.small;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                        }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "打开日志"; enabled: root.ready; clicked => { root.action("open-engine-log"); } }
+                    Button {
+                        text: "停止引擎";
+                        border-color: self.focused ? Theme.focus-ring : Theme.danger;
+                        enabled: (root.running || root.starting) && !root.stopping;
+                        clicked => { root.stop(); }
+                    }
+                    Button {
+                        text: root.running ? "重启引擎" : "启动引擎";
+                        primary: true;
+                        enabled: root.ready && root.available && !root.busy;
+                        clicked => { root.start(); }
+                    }
+                }
+                if root.profile-directory != "": Detail { text: "当前配置目录  " + root.profile-directory; }
+                if EngineState.dictionary-diagnostic != "": Detail {
+                    text: EngineState.dictionary-diagnostic;
+                    color: Theme.warning;
+                }
+            }
+
+            Surface {
+                SectionTitle { text: "汉化通道"; }
+                Rectangle {
+                    border-radius: 6px;
+                    border-width: Theme.wallpaper ? 0px : 1px;
+                    border-color: Theme.border;
+                    VerticalLayout {
+                        padding: 1px;
+                        ChannelSwitch {
+                            label: "效果名";
+                            checked: root.effect-enabled;
+                            enabled: root.ready && !root.stopping;
+                            activate => { root.channel("effect", !self.checked); }
+                        }
+                        if root.effect-status != "": VerticalLayout {
+                            padding-left: Theme.space-sm;
+                            padding-right: Theme.space-sm;
+                            padding-bottom: Theme.space-sm;
+                            Detail { text: root.effect-status; }
+                        }
+                        Rectangle { height: 1px; background: Theme.border-soft; }
+                        ChannelSwitch {
+                            label: "参数名与下拉值";
+                            checked: root.language-enabled;
+                            enabled: root.ready && !root.stopping;
+                            activate => { root.channel("lang", !self.checked); }
+                        }
+                        if root.language-status != "": VerticalLayout {
+                            padding-left: Theme.space-sm;
+                            padding-right: Theme.space-sm;
+                            padding-bottom: Theme.space-sm;
+                            Detail { text: root.language-status; }
+                        }
+                    }
+                }
+            }
+
+            if EngineState.checks.length > 0 || EngineState.compatibility.length > 0: Surface {
+                SectionTitle { text: "检查与兼容性"; }
+                for issue in EngineState.checks: HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    Rectangle {
+                        width: 6px;
+                        height: 6px;
+                        cross-axis-self-alignment: center;
+                        border-radius: 3px;
+                        background: issue.warning ? Theme.warning : Theme.danger;
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+                        Detail { text: issue.title; color: Theme.text; font-weight: 600; }
+                        if issue.detail != "": Detail { text: issue.detail; }
+                    }
+                    if issue.action != "": Button {
+                        text: issue.action == "engine-retrust" ? "重新信任当前 AE" :
+                            issue.action == "engine-fixer-install" ? "安装 UTF-8 修复层" : "启用第三方插件汉化";
+                        enabled: root.ready && !root.busy && (issue.action == "engine-enable-third-party" ? root.scanned : root.installed);
+                        clicked => { root.action(issue.action); }
+                    }
+                }
+                for issue in EngineState.compatibility: HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    Rectangle {
+                        width: 6px;
+                        height: 6px;
+                        cross-axis-self-alignment: center;
+                        border-radius: 3px;
+                        background: issue.disabled ? Theme.success : Theme.warning;
+                    }
+                    Detail {
+                        text: (issue.disabled ? issue.vendor + " · 已停用" : issue.reason)
+                            + (issue.directory == "" ? "" : "\n" + issue.directory);
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: issue.disabled ? "恢复" : "停用";
+                        accessible-label: self.text + " " + (issue.directory == "" ? issue.vendor : issue.directory);
+                        border-color: self.focused ? Theme.focus-ring : issue.disabled ? Theme.control-stroke : Theme.danger;
+                        enabled: root.ready && !root.busy && !EngineState.compatibility-busy;
+                        clicked => { root.compatibility-target = issue; vendor-dialog.show(); }
+                    }
+                }
+            }
+
+            Surface {
+                SectionTitle { text: "高级"; }
+                VerticalLayout {
+                    fixer-disclosure := Disclosure {
+                        label: "UTF-8 修复层";
+                        changed expanded => { if (self.expanded) { root.reveal-advanced(); } }
+                    }
+                    if fixer-disclosure.expanded: HorizontalLayout {
+                        padding: Theme.space-sm;
+                        Button {
+                            text: root.fixer-installed ? "移除" : "安装";
+                            enabled: root.ready && root.installed && !root.busy;
+                            clicked => { root.action(root.fixer-installed ? "engine-fixer-remove" : "engine-fixer-install"); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    Rectangle { height: 1px; background: Theme.border-soft; }
+                    rescue-disclosure := Disclosure {
+                        label: "AE 启动故障处理";
+                        changed expanded => { if (self.expanded) { root.reveal-advanced(); } }
+                    }
+                    if rescue-disclosure.expanded: HorizontalLayout {
+                        padding: Theme.space-sm;
+                        spacing: Theme.space-sm;
+                        Button {
+                            text: "停止引擎并结束 AE";
+                            border-color: self.focused ? Theme.focus-ring : Theme.danger;
+                            enabled: root.ready && !root.busy;
+                            clicked => { root.action("engine-rescue-target"); }
+                        }
+                        Button { text: "启动 AE"; enabled: root.ready && root.installed; clicked => { root.action("engine-launch"); } }
+                        Button { text: "关闭阻挡对话框"; enabled: root.ready; clicked => { root.action("engine-dismiss-dialogs"); } }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    Rectangle { height: 1px; background: Theme.border-soft; }
+                    maintenance-disclosure := Disclosure {
+                        label: "模块校验与插件选择";
+                        changed expanded => { if (self.expanded) { root.reveal-advanced(); } }
+                    }
+                    if maintenance-disclosure.expanded: HorizontalLayout {
+                        padding: Theme.space-sm;
+                        spacing: Theme.space-sm;
+                        Button {
+                            text: "重新信任当前 AE";
+                            enabled: root.ready && root.installed && !root.busy;
+                            clicked => { root.action("engine-retrust"); }
+                        }
+                        Button {
+                            text: "勾选第三方插件并开启通道";
+                            enabled: root.ready && root.scanned && !root.busy;
+                            clicked => { root.action("engine-enable-selection"); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                }
+            }
+        }
+    }
+    vendor-dialog := PopupWindow {
+        width: min(root.width - 16px, 600px);
+        height: vendor-content.preferred-height;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        close-policy: no-auto-close;
+        forward-focus: vendor-focus;
+        vendor-focus := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { vendor-dialog.close(); return accept; }
+                return reject;
+            }
+        }
+        Surface {
+            background: Theme.surface;
+            vendor-content := VerticalLayout {
+                padding: Theme.space-lg;
+                spacing: Theme.space-sm;
+                SectionTitle { text: (root.compatibility-target.disabled ? "恢复 " : "停用 ") + root.compatibility-target.vendor; }
+                Detail { text: root.compatibility-target.path; }
+                Detail {
+                    text: root.compatibility-target.disabled ? "插件目录将移回 MediaCore，重新启动 AE 后加载。" :
+                        "插件目录将移出 MediaCore，重新启动 AE 后停止加载。";
+                }
+                HorizontalLayout {
+                    spacing: Theme.space-sm;
+                    Rectangle { horizontal-stretch: 1; }
+                    Button { text: "取消"; clicked => { vendor-dialog.close(); } }
+                    Button {
+                        text: root.compatibility-target.disabled ? "恢复插件" : "停用插件";
+                        enabled: !EngineState.compatibility-busy;
+                        clicked => {
+                            EngineState.set-compatibility(root.compatibility-target.vendor, root.compatibility-target.path, root.compatibility-target.disabled);
+                            vendor-dialog.close();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -26,6 +26,7 @@ class EffectOwner:
         self.closing = False
         self.restore_pass = False
         self.restore_ready = False
+        self._stop_progress = None
         self.toggle_redraw_gen = None
 
     def _check_host(self, host):
@@ -97,13 +98,7 @@ class EffectOwner:
                     self._redraw(pid)
                     if progress is None or progress["pending"]:
                         raise RuntimeError("effect-restore-pending")
-                try:
-                    self.hook.stop()
-                except Exception:
-                    pass
-                self.hook = None
-                self.host = None
-                self.sig = None
+                self.stop()
             from core.live_hook import DisplayHook
 
             hook = DisplayHook()
@@ -343,6 +338,14 @@ class EffectOwner:
             progress = self.hook.restore_titles()
             if progress is None:
                 return False
+            wake = progress.get("wake") or {}
+            count = progress["pending"]
+            reason = wake.get("restoreBlock", "")
+            state = count, reason, bool(wake.get("read"))
+            if count and wake and state != self._stop_progress:
+                self._stop_progress = state
+                self.log("effect title restore pending=%d reason=%s wake=%s/%s" % (
+                    count, reason or "-", wake.get("read", 0), wake.get("posted", 0)))
             if not self.restore_pass or progress["pending"]:
                 self.restore_pass = True
                 self._redraw(int(self.host["pid"]))
@@ -357,10 +360,7 @@ class EffectOwner:
     def stop(self):
         with self.lock:
             if self.hook is not None:
-                try:
-                    self.hook.stop()
-                except Exception:
-                    pass
+                self.sig = None
+                self.hook.stop()
                 self.hook = None
                 self.host = None
-                self.sig = None

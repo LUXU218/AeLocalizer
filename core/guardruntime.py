@@ -12,6 +12,7 @@ import os
 import shutil
 
 PROTOCOL_VERSION = "aeloc-managed-guard/1"
+RUST_GUARD_BINARY = "aelocalizer-guard-host.exe"
 
 # 受控运行时部署文件全集（managed_guard.py 部署名为 guard_uni.py）。
 # manifest 的整体集合、升级判定与 _source_deps_sha 都以它为准。
@@ -30,12 +31,34 @@ class RuntimeUpgradeRequired(RuntimeError):
     pass
 
 
+def rust_guard_selected() -> bool:
+    return os.environ.get("AELOC_ENGINE_BACKEND", "").strip().casefold() == "rust"
+
+
 def _sha256(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for b in iter(lambda: f.read(1 << 20), b""):
             h.update(b)
     return h.hexdigest()
+
+
+def rust_guard(directory, *, verify=True) -> str:
+    """Resolve the package's fixed binary name and verify its manifest."""
+    directory = os.path.abspath(directory)
+    binary = os.path.join(directory, RUST_GUARD_BINARY)
+    with open(os.path.join(directory, "version.json"), encoding="utf-8-sig") as handle:
+        manifest = json.load(handle)
+    if (not isinstance(manifest, dict) or manifest.get("schema") != 1
+            or manifest.get("runtime") != "rust-guard"
+            or manifest.get("protocol") != PROTOCOL_VERSION
+            or manifest.get("target") != "x86_64-pc-windows-msvc"
+            or manifest.get("binary") != RUST_GUARD_BINARY
+            or not os.path.isfile(binary)):
+        raise ValueError("Rust Guard 清单或平台不匹配")
+    if verify and manifest.get("sha256") != _sha256(binary):
+        raise ValueError("Rust Guard 文件校验失败")
+    return binary
 
 
 def template_path() -> str:

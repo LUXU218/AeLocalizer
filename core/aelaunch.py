@@ -366,31 +366,6 @@ def ae_main_windows() -> List[Tuple[int, str]]:
     return out
 
 
-def live_ae_target() -> Tuple[int, str]:
-    """唯一一个有主窗口的 AE → (pid, exe); 没有或有多个返回 (0, "")。
-
-    ★ 必须按主窗口挑: 本机常驻大量 `AfterFX.exe -r` 留下的无窗口桩进程,
-      按进程表数 AE 永远不唯一。
-    """
-    wins = ae_main_windows()
-    if len(wins) != 1:
-        return 0, ""
-    h, _title = wins[0]
-    try:
-        pid = int(_pid_of_window(h) or 0)
-    except Exception:
-        pid = 0
-    if pid <= 0 or not _alive(pid):
-        return 0, ""
-    exe = ""
-    try:
-        from .aejsx import exe_of_pid
-
-        exe = exe_of_pid(pid)
-    except Exception:
-        exe = ""
-    return pid, exe
-
 def wait_ready(timeout: float = 25.0, verbose: bool = False) -> bool:
     """等 AE 主窗口就绪，期间自动点掉挡路对话框。"""
     end = time.time() + max(3.0, timeout)

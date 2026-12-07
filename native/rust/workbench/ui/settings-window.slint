@@ -1,0 +1,52 @@
+import { WorkbenchButton } from "controls.slint";
+import { SettingsPage } from "pages/settings.slint";
+import { Theme } from "theme.slint";
+
+export component SettingsWorkspace inherits Window {
+    title: "AeLocalizer · 设置";
+    preferred-width: 780px;
+    preferred-height: 620px;
+    min-width: 660px;
+    min-height: 460px;
+    background: Theme.bg;
+    default-font-family: Theme.font-family;
+    default-font-size: Theme.body;
+
+    in property <bool> ready;
+    in property <string> app-version;
+    in property <string> notice;
+    in-out property <int> section;
+    callback open-workbench(int);
+
+    VerticalLayout {
+        padding: Theme.space-md;
+        spacing: Theme.space-sm;
+        HorizontalLayout {
+            spacing: Theme.space-sm;
+            Text {
+                text: "壁纸、数据、更新和诊断将在完整工作台中打开。";
+                color: Theme.muted;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+            WorkbenchButton {
+                text: "打开完整工作台";
+                clicked => { root.open-workbench(root.section); }
+            }
+        }
+        if root.notice != "": Text {
+            text: root.notice;
+            color: Theme.warning;
+            wrap: word-wrap;
+        }
+        SettingsPage {
+            detached: true;
+            ready: root.ready;
+            app-version: root.app-version;
+            section <=> root.section;
+            open-workbench(section) => { root.open-workbench(section); }
+        }
+    }
+}

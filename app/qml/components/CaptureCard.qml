@@ -18,19 +18,22 @@ Item {
     property var activeEditor: null
     property double lastEditAt: 0
 
+    readonly property bool captureAvailable: !backend || backend.captureAvailable !== false
     readonly property int panePadding: Theme.spaceMd
     readonly property int kindWidth: 94
     readonly property real englishWidth: (captureList.width - 2 * panePadding - kindWidth) * 0.43
     readonly property var displayedRows: kindFilter === "all" ? rows
                                         : rows.filter(row => rowKind(row) === kindFilter)
     readonly property int filledCount: Object.keys(zhMap).length
-    readonly property var autoHistory: backend ? backend.autoTranslationHistory : []
+    readonly property var autoHistory: backend && autoDetails.visible && autoDetails.showHistory
+                                       ? backend.autoTranslationHistory : []
     readonly property var autoPending: backend ? backend.autoTranslationPending : []
 
     Basic.Dialog {
         id: autoDetails
         objectName: "captureAutoDetailsDialog"
         property bool showHistory: true
+        readonly property bool observingHistory: visible && showHistory
         readonly property var batch: showHistory && batchPicker.currentIndex >= 0
                                      ? card.autoHistory[batchPicker.currentIndex] : null
         property var selectedTerm: null
@@ -45,6 +48,10 @@ Item {
         header: null
         footer: null
         closePolicy: Basic.Popup.CloseOnEscape
+        onObservingHistoryChanged: {
+            if (card.backend && typeof card.backend.setAutoTranslationHistoryVisible === "function")
+                card.backend.setAutoTranslationHistoryVisible(observingHistory)
+        }
         onOpened: {
             batchPicker.currentIndex = card.autoHistory.length ? 0 : -1
             selectedTerm = null
@@ -220,7 +227,10 @@ Item {
         width: Math.min(600, Math.max(340, card.width - 32))
         x: (card.width - width) / 2
         y: (card.height - height) / 2
-        standardButtons: Basic.Dialog.Cancel
+        padding: Theme.spaceMd
+        header: null
+        footer: null
+        closePolicy: Basic.Popup.CloseOnEscape
         property var options: []
         property string captureMessage: ""
         function refreshOptions() {
@@ -234,8 +244,22 @@ Item {
             verifiedOptions.checked = false
             refreshOptions()
         }
+        background: Rectangle {
+            radius: Theme.radiusDialog
+            color: Theme.popupFill
+            border.color: Theme.controlStroke
+        }
+        Basic.Overlay.modal: Rectangle { color: Qt.rgba(0, 0, 0, Theme.dark ? 0.52 : 0.32) }
         contentItem: ColumnLayout {
             spacing: Theme.spaceSm
+            Text {
+                Layout.fillWidth: true
+                text: effectOverrideDialog.title
+                color: Theme.textPrimary
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontHeading
+                font.weight: Font.DemiBold
+            }
             Text {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
@@ -245,9 +269,15 @@ Item {
             Basic.CheckBox {
                 id: verifiedOptions
                 text: "列出已在 AE 18.0.1.1 核验的 Sapphire 条目"
+                palette.windowText: Theme.textPrimary
+                palette.text: Theme.textPrimary
+                palette.button: Theme.fieldFill
+                palette.buttonText: Theme.textPrimary
+                palette.base: Theme.fieldFill
+                palette.window: Theme.popupFill
                 onClicked: effectOverrideDialog.refreshOptions()
             }
-            Basic.ComboBox {
+            ChoiceBox {
                 id: scopedPicker
                 Layout.fillWidth: true
                 model: effectOverrideDialog.options
@@ -259,18 +289,41 @@ Item {
             Basic.TextField {
                 id: scopedText
                 Layout.fillWidth: true
+                implicitHeight: 34
                 placeholderText: "输入译名（留空则移除覆盖）"
                 maximumLength: 120
                 enabled: scopedPicker.currentIndex >= 0
+                color: Theme.textPrimary
+                placeholderTextColor: Theme.textSecondary
+                selectionColor: Theme.accent
+                selectedTextColor: "#FFFFFF"
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontBody
+                selectByMouse: true
+                background: Rectangle {
+                    radius: Theme.radiusControl
+                    color: Theme.fieldFill
+                    border.width: 1
+                    border.color: scopedText.activeFocus ? Theme.accent : Theme.controlStroke
+                }
             }
-            Button {
-                Layout.alignment: Qt.AlignRight
-                text: "保存覆盖"
-                enabledButton: scopedPicker.currentIndex >= 0
-                onClicked: {
-                    var choice = scopedPicker.model[scopedPicker.currentIndex]
-                    if (card.backend.saveEffectOption(choice.effect, choice.parameter, choice.en, scopedText.text))
-                        effectOverrideDialog.close()
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: Theme.spaceSm
+                Item { Layout.fillWidth: true }
+                Button {
+                    text: "取消"
+                    quiet: true
+                    onClicked: effectOverrideDialog.close()
+                }
+                Button {
+                    text: "保存覆盖"
+                    enabledButton: scopedPicker.currentIndex >= 0
+                    onClicked: {
+                        var choice = scopedPicker.model[scopedPicker.currentIndex]
+                        if (card.backend.saveEffectOption(choice.effect, choice.parameter, choice.en, scopedText.text))
+                            effectOverrideDialog.close()
+                    }
                 }
             }
         }
@@ -324,7 +377,7 @@ Item {
     }
 
     function extract() {
-        if (!backend)
+        if (!backend || !captureAvailable)
             return
         applyCapture(backend.captureMissingParams())
         extracted = true
@@ -401,6 +454,23 @@ Item {
         extract()
     }
 
+    function openEffectOverride() {
+        effectOverrideDialog.open()
+    }
+
+    function previewFirstEffectOption() {
+        if (effectOverrideDialog.options.length === 0)
+            return
+        scopedPicker.currentIndex = 0
+        scopedText.text = effectOverrideDialog.options[0].zh || ""
+        scopedPicker.popup.open()
+    }
+
+    function openAutoHistory() {
+        autoDetails.showHistory = true
+        autoDetails.open()
+    }
+
     Connections {
         target: card.backend
         function onCatalogChanged() { card.applyCatalog() }
@@ -433,19 +503,20 @@ Item {
                 Button {
                     objectName: "extractCaptureButton"
                     text: "提取"
-                    enabledButton: card.backend && !card.backend.busy
+                    enabledButton: card.backend && !card.backend.busy && card.captureAvailable
                     onClicked: card.extract()
                 }
                 Button {
                     objectName: "enumerateCaptureButton"
                     text: "全量枚举"
-                    enabledButton: card.backend && !card.backend.busy
+                    enabledButton: card.backend && !card.backend.busy && card.captureAvailable
                     onClicked: card.backend.captureCatalog()
                 }
                 Button {
                     objectName: "corpusCaptureButton"
                     text: "语料全量"
                     enabledButton: card.backend && !card.backend.busy
+                                   && (card.captureAvailable || card.backend.corpusDiffAvailable === true)
                     onClicked: card.backend.corpusFullDiff()
                 }
 
@@ -455,7 +526,8 @@ Item {
                     objectName: "aiFillCaptureButton"
                     text: "一键补译当前合成"
                     primary: true
-                    enabledButton: card.backend && !card.backend.busy && !card.backend.autoTranslationRunning
+                    enabledButton: card.backend && !card.backend.busy
+                                   && !card.backend.autoTranslationRunning && card.captureAvailable
                     onClicked: card.backend.translateCurrentComposition()
                 }
             }
@@ -481,7 +553,7 @@ Item {
                         objectName: "autoTranslateNewEffectsToggle"
                         label: "自动补译当前合成"
                         checked: card.backend ? card.backend.autoTranslateNewEffects : false
-                        enabled: !!card.backend
+                        enabled: !!card.backend && card.captureAvailable
                         onToggled: nextState => card.backend.setAutoTranslateNewEffects(nextState)
                     }
                     Item { Layout.fillWidth: true }
@@ -524,6 +596,17 @@ Item {
                     text: card.backend && card.backend.autoTranslationStatus
                           ? card.backend.autoTranslationStatus
                           : "补译当前合成中的已有和新增效果；缺词使用「翻译」页配置的服务。"
+                    textFormat: Text.PlainText
+                }
+
+                Text {
+                    Layout.fillWidth: true
+                    visible: !card.captureAvailable
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSmall
+                    color: Theme.warn
+                    wrapMode: Text.Wrap
+                    text: "当前构建未启用 AE 实时采集与自动补译。可使用离线语料、手动补录和已有的补译历史。"
                     textFormat: Text.PlainText
                 }
             }
@@ -838,7 +921,9 @@ Item {
                                 wrapMode: Text.Wrap
                                 visible: card.rows.length === 0
                                 text: !card.extracted
-                                      ? "在 AE 中展开效果参数，再点「提取」。"
+                                      ? (card.captureAvailable
+                                         ? "在 AE 中展开效果参数，再点「提取」。"
+                                         : "可从右侧手动添加词条；AE 提取需要汉化引擎。")
                                       : card.seenCount === 0
                                         ? "打开 AE 并展开效果参数，引擎采集后会自动刷新。"
                                         : "若 AE 仍显示英文，可手动添加，或重启引擎后重新提取。"

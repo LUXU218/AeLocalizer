@@ -219,23 +219,6 @@ def _readable(mbi) -> bool:
     return (prot & 0xFF) in (0x02, 0x04, 0x08, 0x20, 0x40)
 
 
-def iter_regions(p: Process):
-    """遍历进程里可读已提交区域（按 VirtualQueryEx 线性走）。"""
-    start = 0x10000
-    limit = 0x7FFFFFFFFFFF
-    while start < limit:
-        mbi = virtual_query(p, start)
-        if mbi is None or (mbi.RegionSize or 0) <= 0:
-            start += 0x10000
-            continue
-        base = mbi.BaseAddress or 0
-        size = mbi.RegionSize or 0
-        if _readable(mbi):
-            yield base, size
-        nxt = base + size
-        start = nxt if nxt > start else start + 0x10000
-
-
 def iter_writable_regions(p: Process):
     """所有「可读且可写」的已提交区域（不限 MEM_PRIVATE）。
 
@@ -1804,12 +1787,6 @@ SLOT = 32
 MEM_PRIVATE = 0x20000
 
 
-def iter_private_regions(p: Process):
-    """只走私有堆(MEM_PRIVATE): 名字槽都在堆里, 扫模块镜像既慢又没必要。"""
-    for base, size in private_region_map(p).items():
-        yield base, size
-
-
 class NameTable:
     """按工程里的英文名找实例名字槽, 原地写中文 / 还原。"""
 
@@ -2055,11 +2032,6 @@ _WALK_CACHE: Dict[int, Dict] = {}
 _WALK_BUSY: set = set()
 #: 根向量为空时，冷 discover 的全局节流（pid -> monotonic）
 _EMPTY_ROOTS_AT: Dict[int, float] = {}
-
-
-def effect_diag() -> Dict[str, object]:
-    """上一拍 EffectNameTable 的诊断快照（只读）。"""
-    return dict(_EFFECT_DIAG)
 
 
 class EffectNameTable(object):

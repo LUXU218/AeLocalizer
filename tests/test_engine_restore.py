@@ -79,6 +79,24 @@ class GuardStopTest(unittest.TestCase):
         self.assertIn("原文", message)
         self.stopped.assert_not_called()
 
+    def test_a_stopped_rust_receipt_still_requires_title_confirmation(self):
+        self.live = False
+        self.receipt.update(backend="rust", state="stopped", title_restore_unknown=True)
+        self.assertFalse(engine_mod.stop_engine()[0])
+        self.stopped.assert_not_called()
+
+    def test_backend_swap_requires_rust_to_restore_its_live_ae_session(self):
+        self.receipt.update(backend="rust", native_recovery_host={
+            "pid": 30, "ctime": 70, "image": r"C:\Program Files\Adobe\AfterFX.exe"})
+        with mock.patch.object(engine_mod, "_pid_liveness", return_value=True):
+            self.assertTrue(engine_mod.rust_recovery_pending(self.receipt))
+            self.receipt["state"] = "stopped"
+            self.assertFalse(engine_mod.rust_recovery_pending(self.receipt))
+            self.receipt["title_restore_unknown"] = True
+            self.assertTrue(engine_mod.rust_recovery_pending(self.receipt))
+        with mock.patch.object(engine_mod, "_pid_liveness", return_value=False):
+            self.assertFalse(engine_mod.rust_recovery_pending(self.receipt))
+
     def test_retry_requires_restoration_even_after_the_guard_has_died(self):
         self.receipt.update(state="stopping", effect_restore_pending=True, popup_restore_unknown=True)
         with mock.patch.object(engine_mod.time, "sleep", side_effect=lambda _: setattr(self, "live", False)):

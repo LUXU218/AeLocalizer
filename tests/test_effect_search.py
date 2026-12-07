@@ -284,6 +284,7 @@ class File {
 }
 class ExternalObject { identity() { return JSON.stringify(host); } }
 class CompItem {}
+const PropertyType = {PROPERTY: 1};
 function layer(index, names, layerIds) {
     const effects = [];
     function remove() {
@@ -311,14 +312,24 @@ function layer(index, names, layerIds) {
             get name() { return read("name"); },
             get matchName() { return read("matchName"); },
             get propertyIndex() { return read("propertyIndex"); },
+            numProperties: 1,
+            property() {
+                if (layerState.failRead) throw new Error("parameter read failed");
+                return {name: read("name") + " Parameter " + index, matchName: "S_Glow-0001",
+                    propertyType: PropertyType.PROPERTY};
+            },
             remove() { read("propertyIndex"); effect.remove(); }
         };
     }
     names.forEach(add);
+    const layerState = {};
     const stack = {get numProperties() { return effects.length; },
         property(i) { return effects[i - 1] ? reference(effects[i - 1]) : null; },
-        canAddProperty: match => match === "S_Glow", addProperty: () => reference(add("Added Glow"))};
-    const result = {index, name: "Layer " + index, effects, property() { return stack; }};
+        canAddProperty: match => match === "S_Glow", addProperty() {
+            if (layerState.failAdd) throw new Error("effect add failed");
+            return reference(add("Added Glow"));
+        }};
+    const result = {index, name: "Layer " + index, effects, state: layerState, property() { return stack; }};
     if (layerIds) result.id = index + 10;
     return result;
 }
@@ -416,6 +427,29 @@ Object.assign(wire, {action: "applyEffect", projectToken: read.projectToken,
                             self.assertEqual(receipt["changed"], 2 if action == "apply" else 1)
                             self.assertEqual(value["names"], edited)
                             self.assertEqual(value["undo"], [undo, "end"])
+
+    def test_jsx_collects_only_new_instances_after_every_layer_was_added(self):
+        apply = """
+const read = receipts[0];
+Object.assign(wire, {action: "applyEffect", projectToken: read.projectToken,
+    requestId: "apply-request", selectionSnapshot: read.selectionSnapshot,
+    operations: ["S_Glow"], collectAddedParameters: true});
+"""
+        added = [["Glow", "Glow 2", "Added Glow"], ["Glow 2", "Added Glow"]]
+        cases = (
+            ("", 2, ["Added Glow Parameter 1", "Added Glow Parameter 2"], added),
+            ("wire.collectAddedParameters = false;", 2, [], added),
+            ("layers[1].state.failRead = true;", 2, [], added),
+            ("layers[1].state.failAdd = true;", 0, [], [["Glow", "Glow 2"], ["Glow 2"]]),
+        )
+        for mutation, changed, parameters, names in cases:
+            with self.subTest(mutation=mutation):
+                value = self.run_bridge("", mutation, apply)
+                _, receipt = value["receipts"]
+                self.assertEqual(receipt["changed"], changed)
+                self.assertEqual("error" in receipt, changed == 0)
+                self.assertEqual([row["name"] for row in receipt.get("parameters", [])], parameters)
+                self.assertEqual(value["names"], names)
 
     def test_jsx_refuses_a_same_named_replacement_layer_without_layer_id(self):
         initial = 'wire.hostVersion = app.version = "18.2x37"; app.project = project(null, false);'

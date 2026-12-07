@@ -2,18 +2,15 @@
 from __future__ import annotations
 
 import os
-import re
 from typing import Iterable, List, Sequence, Set, Tuple
+
+from ._rust_core import matching_parameter_names
 
 #: 单文件大小上限
 MAX_FILE_BYTES = 48 * 1024 * 1024
 #: 总扫描预算
 MAX_TOTAL_BYTES = 96 * 1024 * 1024
 MAX_FILES = 400
-
-#: 提取可打印字符串（参数名都是 ASCII 可见字符）
-_STR_RE = re.compile(rb"[\x20-\x7e]{2,80}")
-
 
 def matched_by_files(
     paths: Sequence[str],
@@ -22,18 +19,12 @@ def matched_by_files(
     max_bytes: int = MAX_TOTAL_BYTES,
     max_files: int = MAX_FILES,
 ) -> Tuple[Set[str], bool]:
-    """在给定文件里搜参数名，返回 (命中集合, 是否被预算截断)。
-
-    ★ 为什么用"提取字符串再求交集"而不是"对每个名字做 in 搜索"：
-      实测 1732 个名字 × 每个文件 = 每个文件搜 1732 次（还有 UTF-16 形态），
-      60 组全选的 848MB 要跑 15 秒以上。
-      反过来每个文件只正则遍历一次、把出现的字符串丢进集合，
-      再和名字集合求交集 —— 复杂度从 O(文件数×名字数) 降到 O(总字节数)。
-    """
+    """逐文件匹配可打印的 ASCII 参数名，返回命中集合和预算截断状态。"""
     want: Set[str] = {n for n in names if n and 2 <= len(n) <= 80}
     if not want:
         return set(), False
 
+    ascii_names = {name.encode("ascii") for name in want if name.isascii()}
     found: Set[str] = set()
     used_bytes = 0
     used_files = 0
@@ -59,10 +50,7 @@ def matched_by_files(
         used_files += 1
         used_bytes += size
 
-        for m in _STR_RE.finditer(data):
-            s = m.group(0).decode("ascii", "ignore").strip()
-            if s and s in want:
-                found.add(s)
+        found.update(name.decode("ascii") for name in matching_parameter_names(data, ascii_names))
         if len(found) == len(want):
             break
 

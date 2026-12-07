@@ -8,6 +8,7 @@ from .panel_files import Files,inside,digest,document
 from .panel_files import write_json_atomic
 from . import jsx_labels, panel_cache
 from .signed_cep import COPY_PREFIX
+from ..native_backend import selected
 
 OVERLAY='.ae-localizer-ui.js'
 MARK='<!-- ae-localizer-ui-v1 -->'
@@ -184,10 +185,14 @@ class Localizer:
     def cached_report(self,cancelled=lambda:False):
         """Return only a validated existing report; never start a scan."""
         if cancelled():raise RuntimeError('已取消读取')
-        return panel_cache.get(self.target.key,self.target.root,self.files,(jsx_labels.REVISION,MAX_FILE,MAX_TOTAL,MAX_TERMS),cancelled)
+        return panel_cache.get(self.target.key,self.target.root,self.files,self._rules(),cancelled)
+
+    @staticmethod
+    def _rules():
+        return (jsx_labels.REVISION, selected() is not None, MAX_FILE, MAX_TOTAL, MAX_TERMS)
     def extract(self,cancelled=lambda:False,*,force=False):
         if cancelled():raise RuntimeError('已取消读取')
-        rules=(jsx_labels.REVISION,MAX_FILE,MAX_TOTAL,MAX_TERMS)
+        rules=self._rules()
         if not force:
             cached=self.cached_report(cancelled)
             if cached is not None:return cached
@@ -252,6 +257,11 @@ class Localizer:
                     elif tag=='script' and Path(child).suffix.lower()=='.js' and not any(p in ('node_modules','vendor','vendors') for p in Path(child).parts):
                         js=read(child,optional=True)
                         if js is None:continue
+                        native = selected()
+                        if native is not None:
+                            for label,kind,line in native.cep_script_labels(js):
+                                add(label,kind,child,line)
+                            continue
                         # Only explicitly named UI properties; never arbitrary code string constants.
                         for m in re.finditer(r'\b(?:label|caption|tooltip|helpTip|placeholder|title|textContent|innerText)\s*[:=]\s*("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')',js):
                             add(jsx_labels.unquote(m.group(1)),'tip' if m.group().startswith(('tooltip','helpTip','title')) else 'text',child,js.count('\n',0,m.start())+1)
@@ -269,9 +279,14 @@ class Localizer:
         allowed={r['text'] for r in report['terms']};translations={k:validate_text(k,v) for k,v in translations.items() if k in allowed and v}
         if not translations:raise ValueError('没有可应用的译文')
         if t.kind=='jsx':
-            raw=self._read(t.entry);source,enc,bom=decode(raw);sites,_=jsx_labels.analyse(source)
-            changed=jsx_labels.apply(source,sites,translations)
-            jsx_labels.analyse(changed) # syntax/escape recogniser must accept generated source too
+            raw=self._read(t.entry);source,enc,bom=decode(raw)
+            native = selected()
+            if native is not None:
+                changed = native.translate_script_ui(source, translations)
+            else:
+                sites,_=jsx_labels.analyse(source)
+                changed=jsx_labels.apply(source,sites,translations)
+                jsx_labels.analyse(changed)
             return {t.entry:encode(changed,enc,bom)}
         changes={}
         for rel in report['pages']:

@@ -11,8 +11,6 @@ QtObject {
     property string bgImage: ""
     property real bgDim: 0.85
     property string bgVideo: ""
-    property string bgSceneUrl: ""
-    property int bgSceneRev: 0
 
     property int bgBlur: 24
     property int bgBrightness: 100
@@ -156,7 +154,6 @@ QtObject {
     readonly property int durSlow: reduceMotion ? 0 : 240
     readonly property int durPage: reduceMotion ? 0 : 320
 
-    readonly property bool hasAnyBg: bgImage !== "" || bgVideo !== "" || bgSceneUrl !== ""
+    readonly property bool hasAnyBg: bgImage !== "" || bgVideo !== ""
     readonly property bool bgIsVideo: bgVideo !== ""
-    readonly property bool bgIsScene: bgSceneUrl !== ""
 }

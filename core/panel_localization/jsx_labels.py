@@ -1,6 +1,7 @@
 """Non-executing ScriptUI recogniser. Unknown syntax is refused, never evaluated."""
 from dataclasses import dataclass
 import json,re
+from ..native_backend import selected
 
 @dataclass
 class Token:
@@ -104,6 +105,16 @@ def tokens(source):
 UI={'button','statictext','panel','group','checkbox','radiobutton','dropdownlist','listbox','tabbedpanel','tab','item'}
 
 def analyse(source):
+    native = selected()
+    if native is not None:
+        labels, literals, warnings = native.script_ui_labels(source)
+        sites = []
+        for start, end, text, kind, control, literal in labels:
+            site = dict(a=start, b=end, text=text, kind=kind, control=control)
+            if literal is not None:
+                site["outer"] = literals[literal]
+            sites.append(site)
+        return sites, warnings
     if source.lstrip('\ufeff \t\r\n').startswith('@JSXBIN@'):raise ValueError('JSXBIN 编码脚本不支持自动修改')
     ts=tokens(source);stack=[];pairs={}
     for i,t in enumerate(ts):

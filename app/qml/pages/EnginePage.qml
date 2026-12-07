@@ -131,6 +131,7 @@ Item {
                                 objectName: "engineFixerAction"
                                 text: root.backend && root.backend.fixerInstalled ? "移除" : "安装"
                                 enabledButton: !!root.backend && !root.backend.busy
+                                               && root.backend.engineAvailable !== false
                                 onClicked: {
                                     if (root.backend.fixerInstalled)
                                         root.backend.removeFixer()
@@ -162,7 +163,7 @@ Item {
                                 objectName: "engineRescueAction"
                                 text: "停止引擎并结束 AE"
                                 danger: true
-                                enabledButton: !!root.backend
+                                enabledButton: !!root.backend && root.backend.engineAvailable !== false
                                 onClicked: root.backend.rescueStopAll()
                             }
 
@@ -174,9 +175,16 @@ Item {
                             }
 
                             Button {
+                                objectName: "engineRetrustCurrentAction"
+                                text: "重新信任当前 AE"
+                                enabledButton: !!root.backend && !!root.backend.currentVersion && !root.backend.busy
+                                onClicked: root.backend.retrustAe()
+                            }
+
+                            Button {
                                 objectName: "engineDismissAction"
                                 text: "关闭阻挡对话框"
-                                enabledButton: !!root.backend
+                                enabledButton: !!root.backend && root.backend.engineAvailable !== false
                                 onClicked: root.backend.dismissAEDialogs()
                             }
                         }

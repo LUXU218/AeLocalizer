@@ -248,6 +248,32 @@ class DictStore:
         self._layers["user_locked"] = locked
         self._invalidate()
 
+    def save_captured_words(self, path: str, pairs) -> int:
+        """Commit the entire accepted capture before changing the visible dictionary."""
+        from .native_backend import selected
+
+        rows = []
+        for pair in pairs:
+            en = str((pair or {}).get("en") or "").strip()
+            zh = str((pair or {}).get("zh") or "").strip()
+            if en and zh:
+                rows.append((en, zh))
+        if not rows:
+            return 0
+        native = selected()
+        if native is not None:
+            user, locked = native.captured_layers(self._layers["user"], self._layers["user_locked"], rows)
+        else:
+            user, locked = self._layers["user"].copy(), self._layers["user_locked"].copy()
+            for en, zh in rows:
+                user.pop(en, None)
+                locked[en] = zh
+        self._save_dictionary(path, dict(self._payload(), user=user, user_locked=locked))
+        self._layers["user"], self._layers["user_locked"] = user, locked
+        self.clear_resolution_cache()
+        self.revision += len(rows)
+        return len(rows)
+
     def remove_user(self, key: str) -> bool:
         hit = False
         for name in ("user", "user_locked"):
@@ -545,6 +571,13 @@ class DictStore:
 
     @staticmethod
     def _save_payload(path: str | Path, obj: dict) -> None:
+        from .native_backend import selected
+
+        native = selected()
+        if native is not None:
+            data = json.dumps(obj, ensure_ascii=False, default=_PackEntry.as_json).encode("utf-8")
+            native.publish_dictionary(path, data)
+            return
         folder = os.path.dirname(os.path.abspath(path))
         os.makedirs(folder, exist_ok=True)
         tmp = None

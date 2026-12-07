@@ -1,0 +1,727 @@
+import { ListView, TextEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { AppearanceSurface, GlassPanel } from "../appearance.slint";
+import { ActionControl, SegmentButton, WorkbenchButton as Button, WorkbenchInput } from "../controls.slint";
+import { TranslationChoice } from "translation-controls.slint";
+
+export struct CaptureTerm {
+    source: string,
+    target: string,
+    kind: string,
+    effect: string,
+    parameter: string,
+    reason: string,
+    state: string,
+    origin: string,
+}
+
+export struct CaptureOption {
+    label: string,
+    term: CaptureTerm,
+}
+
+export struct CaptureHistoryTerm {
+    term: CaptureTerm,
+    locked: bool,
+}
+
+export struct CaptureBatch {
+    id: string,
+    label: string,
+    rows: [CaptureHistoryTerm],
+}
+
+export global CaptureState {
+    in property <[CaptureTerm]> terms;
+    in property <[CaptureTerm]> displayed-terms;
+    in property <[CaptureTerm]> submitted-terms;
+    in-out property <int> term-filter;
+    in property <string> capture-message;
+    in property <int> seen;
+    in property <bool> extracted;
+    in property <int> filled;
+    in-out property <bool> capture-running;
+    in property <bool> catalog-running;
+    in-out property <string> paste;
+    in property <[CaptureOption]> options;
+    in property <[string]> option-labels;
+    in-out property <bool> include-verified;
+    in-out property <int> option-index: -1;
+    in-out property <string> option-target;
+    in property <string> option-message;
+    in property <bool> option-loading;
+    in property <bool> option-saving;
+    in property <bool> option-completed;
+    in property <bool> auto-available;
+    in property <bool> auto-enabled;
+    in property <bool> auto-running;
+    in property <bool> auto-can-retry;
+    in property <string> auto-status;
+    in property <[CaptureTerm]> pending;
+    in property <[CaptureBatch]> batches;
+    in property <[string]> batch-labels;
+    in-out property <int> batch-index: -1;
+    in property <[CaptureHistoryTerm]> history-terms;
+    in-out property <int> history-filter;
+    in-out property <int> history-index: -1;
+    in-out property <string> history-target;
+    in-out property <bool> confirm-undo;
+    in property <bool> history-saving;
+    in property <string> feedback;
+    in property <bool> feedback-error;
+    callback action(string);
+    callback edit-term(int, string) -> string;
+    callback enable-auto(bool);
+}
+
+component Surface inherits GlassPanel {
+    border-width: Theme.wallpaper ? 0px : 1px;
+    border-color: Theme.border;
+    border-radius: 9px;
+}
+
+component Label inherits Text {
+    color: Theme.text;
+    font-size: Theme.title;
+    font-weight: 600;
+}
+
+component Caption inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+}
+
+component AutoSwitch inherits ActionControl {
+    in property <bool> checked;
+    height: 32px;
+    border-radius: 6px;
+    background: self.hovered ? Theme.hover : transparent;
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: checked;
+
+    HorizontalLayout {
+        spacing: Theme.space-sm;
+        Rectangle {
+            width: 34px;
+            height: 18px;
+            cross-axis-self-alignment: center;
+            border-radius: 9px;
+            border-width: 1px;
+            border-color: root.checked ? Theme.action-fill : Theme.control-stroke;
+            background: root.checked ? Theme.action-fill : Theme.field-fill;
+            Rectangle {
+                width: 12px;
+                height: 12px;
+                x: root.checked ? 19px : 3px;
+                y: 3px;
+                border-radius: 6px;
+                background: root.checked ? Theme.action-text : Theme.tertiary;
+            }
+        }
+        Caption { text: root.label; color: root.enabled ? Theme.text : Theme.muted; accessible-role: none; }
+    }
+}
+
+component TermColumns inherits HorizontalLayout {
+    padding-left: Theme.space-md;
+    padding-right: Theme.space-md;
+    spacing: Theme.space-sm;
+    @children
+}
+
+component CaptureRow inherits Rectangle {
+    in property <CaptureTerm> term;
+    in property <int> row-index;
+    in property <length> english-width;
+    out property <bool> editing: translation.has-focus || source.has-focus;
+    callback focus-edit(bool);
+    callback leave-edit();
+
+    height: 35px;
+    clip: true;
+    background: editing ? Theme.selection : transparent;
+
+    changed editing => { root.focus-edit(root.editing); }
+    TermColumns {
+        Caption {
+            width: 94px;
+            text: (root.term.kind == "enum" ? "下拉" : root.term.kind == "checkbox" ? "复选框" :
+                root.term.kind == "effect" ? "效果名" : root.term.kind == "manual" ? "手动" : "参数")
+                + (root.term.state == "stuck" ? " · 未生效" : root.term.state == "same" ? " · 未译" :
+                    root.term.state == "junk" ? " · 待确认" : root.term.kind == "manual" ? "" : " · 未收录");
+            color: root.term.state == "stuck" || root.term.state == "same" ? Theme.warning : Theme.muted;
+            overflow: elide;
+        }
+        Rectangle {
+            width: root.english-width;
+            clip: true;
+            source := TextInput {
+                width: parent.width;
+                height: parent.height;
+                text: root.term.source;
+                read-only: true;
+                single-line: true;
+                font-family: Theme.mono-family;
+                font-size: Theme.small;
+                vertical-alignment: center;
+                color: Theme.text;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.accent-text;
+                accessible-label: root.term.source;
+            }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            clip: true;
+            if translation.text == "" && !translation.has-focus: Caption {
+                x: 0px;
+                width: parent.width;
+                text: root.term.state == "stuck" ? (root.term.reason == "capacity" ? "译文超出显示容量" : "已有译文，当前未观察到生效") : "输入译名";
+                overflow: elide;
+            }
+            translation := TextInput {
+                width: parent.width;
+                height: parent.height;
+                text: root.term.target;
+                single-line: false;
+                wrap: no-wrap;
+                color: Theme.text;
+                selection-background-color: Theme.accent;
+                selection-foreground-color: Theme.accent-text;
+                vertical-alignment: center;
+                accessible-label: root.term.source + " 的中文译名";
+                edited => {
+                    let value = CaptureState.edit-term(root.row-index, self.text);
+                    if (value != self.text) { self.text = value; }
+                }
+                key-pressed(event) => {
+                    if (event.text == Key.Return) { root.leave-edit(); return accept; }
+                    return reject;
+                }
+            }
+        }
+    }
+    Rectangle {
+        x: Theme.space-md;
+        y: parent.height - 1px;
+        width: parent.width - 2 * Theme.space-md;
+        height: 1px;
+        background: Theme.border-soft;
+    }
+}
+
+component DetailRow inherits ActionControl {
+    in property <CaptureTerm> term;
+    in property <bool> selected;
+    in property <bool> locked;
+
+    height: 44px;
+    border-radius: 6px;
+    background: selected ? Theme.selection : self.hovered ? Theme.hover : transparent;
+    label: term.source + (term.target == "" ? "" : "  →  " + term.target);
+    VerticalLayout {
+        padding-left: Theme.space-sm;
+        padding-right: Theme.space-sm;
+        alignment: center;
+        spacing: 2px;
+        Text { text: root.label; color: Theme.text; overflow: elide; }
+        Caption {
+            text: root.term.effect + (root.term.parameter == "" ? "" : " / " + root.term.parameter)
+                + (root.locked ? " · 已锁定" : "") + (root.term.reason == "" ? "" : " · " + root.term.reason);
+            overflow: elide;
+        }
+    }
+}
+
+export component CapturePage inherits Rectangle {
+    in property <bool> ready: true;
+    in property <bool> engine-running;
+    private property <bool> auto-history;
+    private property <int> editing-row: -1;
+    private property <bool> option-completed: CaptureState.option-completed;
+    private property <bool> capture-busy: CaptureState.capture-running || CaptureState.catalog-running;
+    private property <length> manual-width: Math.clamp(self.width * 0.29, 170px, 272px);
+    private property <length> english-width: max(72px, (self.width - manual-width - 2 * Theme.space-md - 106px) * 0.43);
+    min-width: 0px;
+
+    changed option-completed => { if (root.option-completed) { override-dialog.close(); } }
+
+    function auto-details(history: bool) {
+        root.auto-history = history;
+        CaptureState.confirm-undo = false;
+        auto-dialog.show();
+        if (history) { CaptureState.action("capture-history"); }
+    }
+
+    Timer {
+        interval: 500ms;
+        running: root.ready && CaptureState.catalog-running;
+        triggered => { CaptureState.action("poll-catalog"); }
+    }
+    Timer {
+        interval: 4000ms;
+        running: root.ready && root.engine-running && CaptureState.extracted && !root.capture-busy
+            && CaptureState.filled == 0 && root.editing-row == -1 && CaptureState.submitted-terms.length == 0;
+        triggered => { CaptureState.action("quiet-capture"); }
+    }
+
+    VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+        spacing: Theme.space-md;
+        Surface {
+            vertical-stretch: 0;
+            HorizontalLayout {
+                padding: Theme.space-sm;
+                padding-left: Theme.space-md;
+                padding-right: Theme.space-md;
+                spacing: Theme.space-sm;
+                Button { text: "提取"; enabled: root.ready && !root.capture-busy; clicked => { CaptureState.action("capture-missing"); } }
+                Button {
+                    text: CaptureState.catalog-running ? "枚举中…" : "全量枚举";
+                    enabled: root.ready && !root.capture-busy;
+                    clicked => { CaptureState.action("capture-catalog"); }
+                }
+                Button { text: "语料全量"; enabled: root.ready && !root.capture-busy; clicked => { CaptureState.action("corpus-full-diff"); } }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: CaptureState.auto-running ? "补译中…" : "一键补译当前合成";
+                    primary: true;
+                    enabled: root.ready && CaptureState.auto-available && !CaptureState.auto-running;
+                    clicked => { CaptureState.action("translate-composition"); }
+                }
+            }
+        }
+        Surface {
+            vertical-stretch: 0;
+            VerticalLayout {
+                padding: Theme.space-sm;
+                padding-left: Theme.space-md;
+                padding-right: Theme.space-md;
+                spacing: Theme.space-xs;
+                HorizontalLayout {
+                    spacing: Theme.space-xs;
+                    AutoSwitch {
+                        label: "自动补译当前合成";
+                        cross-axis-self-alignment: center;
+                        enabled: root.ready && CaptureState.auto-available;
+                        checked: CaptureState.auto-enabled;
+                        activate => { CaptureState.enable-auto(!self.checked); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    Button {
+                        text: "待处理（" + CaptureState.pending.length + "）";
+                        quiet: true;
+                        enabled: CaptureState.pending.length > 0;
+                        clicked => { root.auto-details(false); }
+                    }
+                    if CaptureState.auto-can-retry: Button {
+                        text: "重试待处理";
+                        quiet: true;
+                        enabled: root.ready && CaptureState.auto-available && !CaptureState.auto-running;
+                        clicked => { CaptureState.action("retry-pending"); }
+                    }
+                    Button {
+                        text: "最近自动补译";
+                        quiet: true;
+                        enabled: root.ready;
+                        clicked => { root.auto-details(true); }
+                    }
+                }
+                Caption {
+                    text: CaptureState.auto-status != "" ? CaptureState.auto-status
+                        : "补译当前合成中的已有和新增效果，使用「插件翻译」页配置的服务。";
+                    wrap: word-wrap;
+                }
+            }
+        }
+        HorizontalLayout {
+            spacing: Theme.space-md;
+            vertical-stretch: 1;
+            Surface {
+                clip: true;
+                horizontal-stretch: 1;
+                VerticalLayout {
+                    spacing: 0px;
+                    HorizontalLayout {
+                        padding-left: Theme.space-md;
+                        padding-right: Theme.space-md;
+                        padding-top: Theme.space-sm;
+                        padding-bottom: Theme.space-xs;
+                        Label { text: "待补词"; horizontal-stretch: 1; }
+                        Caption {
+                            text: (CaptureState.extracted ? "已采集 " + CaptureState.seen + " 项 · " : "")
+                                + (CaptureState.term-filter == 0 ? CaptureState.terms.length + " 条" :
+                                    CaptureState.displayed-terms.length + " / " + CaptureState.terms.length + " 条");
+                        }
+                    }
+                    if CaptureState.capture-message != "": VerticalLayout {
+                        padding-left: Theme.space-md;
+                        padding-right: Theme.space-md;
+                        Caption { text: CaptureState.capture-message; color: Theme.warning; wrap: word-wrap; }
+                    }
+                    HorizontalLayout {
+                        padding-left: Theme.space-md;
+                        padding-right: Theme.space-md;
+                        padding-bottom: Theme.space-sm;
+                        spacing: Theme.space-xs;
+                        Rectangle {
+                            cross-axis-self-alignment: center;
+                            border-radius: 7px;
+                            background: Theme.surface-alt;
+                            HorizontalLayout {
+                                padding: 2px;
+                                spacing: 2px;
+                                for filter[index] in ["全部", "参数", "下拉", "复选框", "效果名", "手动"]: SegmentButton {
+                                    text: filter;
+                                    inset: true;
+                                    selected: index == CaptureState.term-filter;
+                                    clicked => {
+                                        CaptureState.term-filter = index;
+                                        root.editing-row = -1;
+                                        CaptureState.action("filter-terms");
+                                        captured-list.content-y = 0px;
+                                    }
+                                }
+                            }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: "复制英文清单";
+                            quiet: true;
+                            enabled: root.ready && CaptureState.terms.length > 0;
+                            clicked => { CaptureState.action("copy"); }
+                        }
+                    }
+                    Rectangle {
+                        height: 30px;
+                        background: Theme.surface-alt;
+                        TermColumns {
+                            x: 0px;
+                            width: parent.width;
+                            Caption { text: "类型"; width: 94px; }
+                            Caption { text: "英文原文"; width: root.english-width; }
+                            Caption { text: "中文译名"; horizontal-stretch: 1; }
+                        }
+                    }
+                    Rectangle {
+                        vertical-stretch: 1;
+                        captured-list := ListView {
+                            for row[index] in CaptureState.displayed-terms: CaptureRow {
+                                term: row;
+                                row-index: index;
+                                english-width: root.english-width;
+                                focus-edit(focused) => {
+                                    if (focused) { root.editing-row = index; }
+                                    else if (root.editing-row == index) { root.editing-row = -1; }
+                                }
+                                leave-edit => { table-focus.focus(); }
+                            }
+                        }
+                        table-focus := FocusScope { focus-on-click: false; }
+                        if CaptureState.displayed-terms.length == 0: VerticalLayout {
+                            padding: Theme.space-md;
+                            alignment: center;
+                            spacing: Theme.space-xs;
+                            Label {
+                                text: CaptureState.terms.length > 0 ? "此类暂无待补词" :
+                                    !CaptureState.extracted ? "还未提取缺词" :
+                                    CaptureState.seen > 0 ? "本次采集未发现待补词" : "暂未采集到参数";
+                                font-size: Theme.body;
+                                horizontal-alignment: center;
+                            }
+                            if CaptureState.terms.length == 0: Caption {
+                                text: !CaptureState.extracted ? "在 AE 中展开效果参数，再点「提取」。" :
+                                    CaptureState.seen == 0 ? "打开 AE 并展开效果参数，引擎采集后会自动刷新。" :
+                                    "AE 仍显示英文时，可手动添加，或重启引擎后重新提取。";
+                                horizontal-alignment: center;
+                                wrap: word-wrap;
+                            }
+                        }
+                    }
+                }
+            }
+            Surface {
+                width: root.manual-width;
+                VerticalLayout {
+                    padding: Theme.space-md;
+                    spacing: Theme.space-sm;
+                    Label { text: "手动添加"; }
+                    Rectangle {
+                        min-height: 42px;
+                        vertical-stretch: 1;
+                        clip: true;
+                        accessible-role: text-input;
+                        accessible-label: "手动补词";
+                        accessible-value: CaptureState.paste;
+                        accessible-placeholder-text: "英文 → 中文";
+                        accessible-action-set-value(value) => { CaptureState.paste = value; }
+                        accessible-action-set-selection-offsets(anchor, focus) => { manual-input.set-selection-offsets(anchor, focus); }
+                        forward-focus: manual-input;
+                        manual-input := TextEdit {
+                            width: parent.width;
+                            height: parent.height;
+                            text <=> CaptureState.paste;
+                            placeholder-text: "英文 → 中文";
+                            accessible-role: none;
+                            wrap: char-wrap;
+                        }
+                    }
+                    Button {
+                        text: "按效果改下拉译名";
+                        quiet: true;
+                        enabled: root.ready && !CaptureState.option-saving;
+                        clicked => { CaptureState.action("open-options"); override-dialog.show(); }
+                    }
+                    Button {
+                        text: "解析并添加";
+                        enabled: CaptureState.paste != "";
+                        clicked => { CaptureState.action("parse"); }
+                    }
+                }
+            }
+        }
+        Surface {
+            vertical-stretch: 0;
+            HorizontalLayout {
+                padding: Theme.space-sm;
+                padding-left: Theme.space-md;
+                padding-right: Theme.space-md;
+                spacing: Theme.space-sm;
+                Caption {
+                    text: CaptureState.feedback;
+                    color: CaptureState.feedback-error ? Theme.danger : Theme.muted;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                Button {
+                    text: "记入词典（" + CaptureState.filled + "）";
+                    enabled: root.ready && CaptureState.filled > 0 && CaptureState.submitted-terms.length == 0;
+                    primary: true;
+                    clicked => { CaptureState.action("commit-words"); }
+                }
+            }
+        }
+    }
+
+    override-dialog := PopupWindow {
+        x: -root.absolute-position.x;
+        y: -root.absolute-position.y;
+        width: AppearanceSurface.viewport-width;
+        height: AppearanceSurface.viewport-height;
+        close-policy: no-auto-close;
+        forward-focus: override-focus;
+        override-focus := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { override-dialog.close(); return accept; }
+                return reject;
+            }
+            Rectangle { background: #27282980; }
+            Rectangle {
+                width: min(root.width - 16px, 600px);
+                height: override-content.preferred-height;
+                x: root.absolute-position.x + (root.width - self.width) / 2;
+                y: root.absolute-position.y + (root.height - self.height) / 2;
+                background: #ffffff;
+                border-color: #353637;
+                border-width: 1px;
+                accessible-role: groupbox;
+                accessible-label: "按效果修改下拉译名";
+                override-content := VerticalLayout {
+                    padding: 11px;
+                    spacing: 8px;
+                    Text { text: "按效果修改下拉译名"; font-size: 12px; font-weight: 700; min-height: 16px; color: #202020; }
+                    Rectangle { height: 8px; }
+                    Text { text: CaptureState.option-message; min-height: 16px; font-size: 12px; color: #5e5e5e; wrap: word-wrap; }
+                    ActionControl {
+                        label: "列出已在 AE 18.0.1.1 核验的 Sapphire 条目";
+                        height: 36px;
+                        accessible-role: checkbox;
+                        accessible-checkable: true;
+                        accessible-checked: CaptureState.include-verified;
+                        enabled: root.ready && !CaptureState.option-loading && !CaptureState.option-saving;
+                        activate => {
+                            CaptureState.include-verified = !CaptureState.include-verified;
+                            CaptureState.action("effect-options");
+                        }
+                        Rectangle {
+                            x: 6px; y: 4px; width: 28px; height: 28px;
+                            border-width: 1px; border-color: #bcbcbc;
+                            background: parent.hovered ? #efefef : #ffffff;
+                            if CaptureState.include-verified: Text {
+                                text: "\u{e73e}"; font-family: Theme.icon-family; font-size: 14px;
+                                color: #202020; horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+                            }
+                        }
+                        Text {
+                            x: 39px; height: parent.height; width: parent.width - self.x;
+                            text: parent.label; color: parent.enabled ? #202020 : #787878;
+                            font-size: 12px; vertical-alignment: center; overflow: elide; accessible-role: none;
+                        }
+                    }
+                    TranslationChoice {
+                        native-style: true;
+                        height: 40px;
+                        options: CaptureState.option-labels;
+                        current-index: CaptureState.option-index;
+                        caption: CaptureState.option-index >= 0 ? CaptureState.option-labels[CaptureState.option-index] : "请选择效果、参数和下拉项";
+                        label: "选择要单独翻译的下拉选项";
+                        enabled: CaptureState.option-labels.length > 0 && !CaptureState.option-loading && !CaptureState.option-saving;
+                        selected(index) => {
+                            CaptureState.option-index = index;
+                            CaptureState.action("choose-option");
+                        }
+                    }
+                    WorkbenchInput {
+                        native-style: true;
+                        height: 40px;
+                        text <=> CaptureState.option-target;
+                        placeholder-text: "输入译名（留空则移除覆盖）";
+                        enabled: CaptureState.option-index >= 0 && !CaptureState.option-loading && !CaptureState.option-saving;
+                        accessible-label: "选中项的专属译名";
+                        accepted => { if (self.enabled) { CaptureState.action("save-option"); } }
+                    }
+                    HorizontalLayout {
+                        Rectangle { horizontal-stretch: 1; }
+                        Button {
+                            text: "保存覆盖";
+                            enabled: root.ready && CaptureState.option-index >= 0 && !CaptureState.option-loading && !CaptureState.option-saving;
+                            clicked => { CaptureState.action("save-option"); }
+                        }
+                    }
+                    Rectangle { height: 8px; }
+                    HorizontalLayout {
+                        Rectangle { horizontal-stretch: 1; }
+                        ActionControl {
+                            label: "取消";
+                            width: parent.width / 2;
+                            height: 40px;
+                            background: self.hovered || self.pressed ? #cfcfcf : #dfdfdf;
+                            activate => { override-dialog.close(); }
+                            Text {
+                                text: parent.label; color: #202020; font-size: 12px;
+                                horizontal-alignment: center; vertical-alignment: center; accessible-role: none;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    auto-dialog := PopupWindow {
+        x: -root.absolute-position.x;
+        y: -root.absolute-position.y;
+        width: AppearanceSurface.viewport-width;
+        height: AppearanceSurface.viewport-height;
+        close-policy: no-auto-close;
+        forward-focus: auto-focus;
+        auto-focus := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { auto-dialog.close(); return accept; }
+                return reject;
+            }
+            Rectangle { background: Theme.dark ? #00000085 : #00000052; }
+            Surface {
+                width: min(parent.width - 32px, 620px);
+                height: min(parent.height - 32px, 480px);
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Theme.glass-tint;
+                border-color: Theme.control-stroke;
+                border-width: 1px;
+                border-radius: 14px;
+                VerticalLayout {
+                    padding: Theme.space-xl;
+                    spacing: Theme.space-sm;
+                    Label { text: root.auto-history ? "最近自动补译" : "待处理"; font-size: Theme.heading; }
+                    if !root.auto-history && CaptureState.auto-status != "": Caption { text: CaptureState.auto-status; wrap: word-wrap; }
+                    if root.auto-history: HorizontalLayout {
+                        spacing: Theme.space-sm;
+                        TranslationChoice {
+                            horizontal-stretch: 1;
+                            options: CaptureState.batch-labels;
+                            current-index: CaptureState.batch-index;
+                            caption: CaptureState.batch-index >= 0 ? CaptureState.batch-labels[CaptureState.batch-index] : "暂无已保存的补译";
+                            label: "补译批次";
+                            enabled: CaptureState.batch-labels.length > 0 && !CaptureState.history-saving;
+                            selected(index) => { CaptureState.batch-index = index; CaptureState.action("choose-batch"); }
+                        }
+                        Button { text: "刷新历史"; quiet: true; enabled: root.ready && !CaptureState.history-saving; clicked => { CaptureState.action("capture-history"); } }
+                    }
+                    if root.auto-history && CaptureState.batches.length > 0: HorizontalLayout {
+                        spacing: 2px;
+                        for filter[index] in ["全部", "参数", "下拉", "已锁定"]: SegmentButton {
+                            text: filter;
+                            inset: true;
+                            selected: index == CaptureState.history-filter;
+                            clicked => { CaptureState.history-filter = index; CaptureState.action("filter-history"); }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                    }
+                    if root.auto-history: Rectangle {
+                        vertical-stretch: 1;
+                        ListView {
+                            for row[index] in CaptureState.history-terms: DetailRow {
+                                term: row.term;
+                                selected: index == CaptureState.history-index;
+                                locked: row.locked;
+                                activate => {
+                                    if (!CaptureState.history-saving) {
+                                        CaptureState.history-index = index;
+                                        CaptureState.history-target = row.term.target;
+                                    }
+                                }
+                            }
+                        }
+                        if CaptureState.history-terms.length == 0 && CaptureState.batch-index >= 0: Caption {
+                            text: "此类暂无词条";
+                            horizontal-alignment: center;
+                        }
+                    }
+                    if !root.auto-history: Rectangle {
+                        vertical-stretch: 1;
+                        ListView {
+                            for row in CaptureState.pending: DetailRow { term: row; enabled: false; }
+                        }
+                        if CaptureState.pending.length == 0: Caption { text: "当前没有待处理词条"; horizontal-alignment: center; }
+                    }
+                    if root.auto-history && CaptureState.confirm-undo: Caption {
+                        text: "撤销后，此批中尚未锁定或修改的译名会从词典移除。";
+                        color: Theme.warning;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: Theme.space-xs;
+                        if root.auto-history: WorkbenchInput {
+                            text <=> CaptureState.history-target;
+                            placeholder-text: "选中条目后修改译名";
+                            enabled: CaptureState.history-index >= 0 && !CaptureState.history-saving;
+                            accessible-label: "词条译名";
+                        }
+                        if !root.auto-history: Rectangle { horizontal-stretch: 1; }
+                        if root.auto-history: Button {
+                            text: "修改并锁定";
+                            enabled: root.ready && CaptureState.history-index >= 0 && CaptureState.history-target != "" && !CaptureState.history-saving;
+                            clicked => { CaptureState.action("lock-history"); }
+                        }
+                        if root.auto-history: Button {
+                            text: CaptureState.confirm-undo ? "确认撤销" : "撤销此批";
+                            enabled: root.ready && CaptureState.batch-index >= 0 && !CaptureState.history-saving;
+                            clicked => {
+                                if (CaptureState.confirm-undo) { CaptureState.action("undo-history"); }
+                                else { CaptureState.confirm-undo = true; }
+                            }
+                        }
+                        if root.auto-history && CaptureState.confirm-undo: Button { text: "取消"; clicked => { CaptureState.confirm-undo = false; } }
+                        Button { text: "关闭"; primary: true; clicked => { auto-dialog.close(); } }
+                    }
+                }
+            }
+        }
+    }
+}

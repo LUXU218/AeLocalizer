@@ -16,9 +16,7 @@
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
-from typing import List, Optional
 
 FIXER_NAME = "00_UTF8_Fixer.aex"
 
@@ -77,8 +75,3 @@ def detect(ae_root: str, ae_version: str = "") -> FixerStatus:
             "（如 Deep Glow 的「半径」会变成「ͼ」）"
         )
     return st
-
-
-def scan_all(installs: List[tuple]) -> List[FixerStatus]:
-    """installs: [(version, root)]"""
-    return [detect(root, ver) for ver, root in installs]

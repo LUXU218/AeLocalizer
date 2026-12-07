@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from .providers import AIConfig
+from ..native_backend import selected
 
 
 _HTTP_FAILURES = {
@@ -73,6 +74,8 @@ class ChatClient:
     def __init__(self, config: AIConfig, *, timeout: float = 60.0):
         self.config = config.resolved()
         self.timeout = timeout
+        self._native = selected()
+        self._transport = None
 
     def _headers(self) -> Dict[str, str]:
         h = {
@@ -99,9 +102,18 @@ class ChatClient:
         try:
             url = self.config.endpoint()
             data = self._payload(messages, max_tokens=max_tokens)
-            req = urllib.request.Request(url, data=data, headers=self._headers(), method="POST")
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read()
+            if self._native is None:
+                req = urllib.request.Request(url, data=data, headers=self._headers(), method="POST")
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    raw = resp.read()
+            else:
+                try:
+                    if self._transport is None:
+                        self._transport = self._native.ModelTransport()
+                    raw = self._transport.post(url, self.config.api_key, data, self.timeout)
+                except self._native.ModelServiceError as exc:
+                    message, retryable, status = exc.args
+                    raise AIError(message, retryable=retryable, status=status) from None
         except urllib.error.HTTPError as exc:
             retryable = exc.code in (408, 429, 500, 502, 503, 504)
             with exc:

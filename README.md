@@ -4,42 +4,35 @@ AeLocalizer 是 Windows 上的 After Effects 插件本地化工具。选择需�
 
 项目面向 AE 2021–2026。运行条件和停用说明见 [AE 兼容性说明](docs/COMPATIBILITY.md)。AE 本体、第三方插件和翻译服务均需自行安装或配置。
 
-Windows x64 便携版可从 [GitHub Releases](https://github.com/LUXU218/AeLocalizer/releases/latest) 下载。完整解压后，运行 `AeLocalizer.exe`。
+本分支提供 Windows x64 的 Rust + Slint 桌面试用版源码。完整解压构建出的便携包后双击 `AeLocalizer.exe`，Slint 工作台会启动同目录的 Rust 业务服务。
+
+Python 桌面正式版 1.0.42 可从 GitHub 下载。 [GitHub Release](https://github.com/LUXU218/AeLocalizer/releases/tag/v1.0.42)
 
 ## 从源码运行
 
-在 64 位 Windows 上安装 64 位 Python 3.12，然后在仓库目录打开 PowerShell。
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe -m pip install --target .runtime-deps -r requirements-runtime.txt
-.\.venv\Scripts\python.exe -m app.main
-```
-
-完成安装后，也可以双击 `启动汉化工具.bat`。应用默认把设置、备份和词典写入 `%LOCALAPPDATA%\AeLocalizer`。开发和测试可用 `AELOC_DATA_ROOT` 指定独立的数据目录。
+按 [Rust 便携包构建说明](docs/DEVELOPMENT.md#rust-x64-便携包) 配置工具链，构建后运行输出目录里的 `AeLocalizer.exe`。默认配置位于 `%LOCALAPPDATA%\AeLocalizer-Rust`。首次启动可从正式版迁入词典和设置。离线测试可用 `AELOC_DATA_ROOT` 隔离数据。自动补译监听用隔离账户的正常启动验证。
 
 ## 主要功能
 
 - **效果名和参数名**可在「引擎」中分别切换。参数名和下拉值使用同一个开关。
 - 引擎页的开关表示你选择了哪些通道。核对某个译名时，还要看该通道的运行回执和 AE 原生「效果控件」里的实际文字。点击「停止引擎」可恢复原文并继续使用工作台。
-- **后台汉化**就绪时，点击右上角「转入后台」，任务栏会保留 AeLocalizer 图标。点击图标或再次运行 AeLocalizer 可回到原来的工作台页面。
-- **完全退出**时，点击右上角 × 或任务栏菜单的「关闭窗口」。AeLocalizer 会先让 AE 恢复原文，然后退出后台引擎和工作台。AE 工程可以继续使用。
-- **后台改设置**时，从后台入口的 Windows 系统菜单选「设置」。外观、常规和关于可在独立设置窗口中使用，关窗即可释放该进程。壁纸、数据、更新和诊断会打开完整工作台。登录后直接在后台恢复成功时，点击任务栏入口也可打开设置。系统菜单中可直接选择「打开完整工作台」。
-- **AI 翻译**在「翻译」页配置服务地址、模型和 API Key。Windows 使用 DPAPI 保存 API Key。调用翻译服务时，选中的待译文本会发给该服务。
+- **后台汉化**就绪时，点击右上角「转入后台」。点击 Windows 托盘中的 AeLocalizer 图标或再次运行 EXE 可恢复原工作台，也可以在托盘菜单选「打开 AeLocalizer」后修改设置。
+- **完全退出**时，点击右上角 × 或托盘菜单的「退出 AeLocalizer」。AeLocalizer 会先让 AE 恢复原文，再退出守卫和工作台。AE 工程可以继续使用。
+- **AI 翻译**在「插件翻译 → 接口设置」配置服务地址、模型和 API Key。Windows 使用 DPAPI 保存 API Key。调用翻译服务时，选中的待译文本会发给该服务。
 - **面板与脚本**支持扫描兼容的 CEP 面板与明文 JSX，读取词条后可手动编辑、翻译、预览和恢复。明文 JSX 可导出汉化副本。带签名的第三方 CEP 可借助 Adobe 官方 ZXPSignCmd 安装独立汉化副本。
-- **外观**可选择本地图片或已安装的 Wallpaper Engine 壁纸，并调整界面样式。
-- **开机自动启动**在便携版的「设置 → 常规 → 启动」中开启，默认关闭。从下次登录 Windows 起，轻量程序会等待你打开 AE。上次已选择「转入后台」时，AeLocalizer 先在后台恢复。若两分钟后仍未确认就绪，任务栏会显示「自动恢复超时，点击查看」。点击该入口可打开汉化引擎页查看状态，也可以从任务栏系统菜单单独打开设置。
+- **外观**可选择本地图片或视频，调整画面、主题和字体。从旧版迁入实时场景配置时，工作台使用主题背景。
+- **开机自动启动**在「设置 → 常规 → 启动」中开启，默认关闭。登录时启动助手等待 AE 编辑窗口。上次选择了「转入后台」时，工作台尝试在托盘恢复汉化。两分钟后仍未确认就绪，托盘提示「自动恢复超时，点击查看」。
 - **更新**默认读取本仓库的 GitHub Releases。在「设置 → 更新」检查版本、下载并校验更新包。也可填写其他公开仓库，留空恢复官方更新源。
 
 ## 源码与开发
 
 | 目录 | 内容 |
 | --- | --- |
-| `app/` | PySide6 桌面入口、QML 页面和控制器 |
-| `core/` | 词典、更新、翻译和本地化逻辑 |
-| `runtime/` | 运行时汉化引擎源码 |
+| `native/rust/workbench/` | Slint 工作台、系统托盘和快捷键 |
+| `native/rust/desktop/` | 独立 Rust 业务服务及逐行 JSON 命令 |
+| `app/`、`core/`、`runtime/` | 遗留 Python / Qt 工作台、业务和汉化引擎 |
 | `native/` | 本机辅助库及 UTF-8 修复组件源码 |
+| `native/rust/` | Rust 桌面入口、守卫、业务与 Windows 平台库。正式 1.0.42 使用其中的 Python 扩展 |
 | `jsx/` | AE 内运行的 ExtendScript 桥接脚本 |
 | `data/` | 应用自带的词条数据 |
 | `spec/` | 词典包格式规范 |

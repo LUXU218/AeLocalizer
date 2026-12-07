@@ -144,37 +144,6 @@ if os.path.isdir(_DEPS_DIR) and _DEPS_DIR not in sys.path:
 QML_DIR = os.path.join(HERE, "qml")
 
 
-def _prepare_web_engine() -> bool:
-    """Prepare shared graphics before creating the GUI. Scene selection loads WebEngine."""
-    # 兼容模式：三方叠加层导致闪退时，可用 AELOC_NO_WEBENGINE=1 跳过 WebEngine
-    if os.environ.get("AELOC_NO_WEBENGINE", "") == "1":
-        os.environ["AELOC_WEBENGINE"] = "0"
-        return False
-    try:
-        from importlib.util import find_spec
-        from PySide6.QtCore import QCoreApplication, Qt
-
-        if find_spec("PySide6.QtWebEngineQuick") is None:
-            os.environ["AELOC_WEBENGINE"] = "0"
-            return False
-        # ★ 2026-11-18 性能：把 Chromium 里与"把画面搬到 QML 里"相关的开关打开。
-        #   全是不改画质的性能项：
-        #   零拷贝合成（视频帧直接进合成器）、GPU 光栅化、忽略驱动黑名单
-        #   （这台是 RTX 4070，实际支持得比黑名单判定的多）。
-        base = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
-        want = ("--enable-zero-copy --enable-gpu-rasterization "
-                "--ignore-gpu-blocklist --enable-accelerated-video-decode")
-        if "--enable-zero-copy" not in base:
-            os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = (base + " " + want).strip()
-        # With the pinned Qt 6.12, QtWebEngineQuick.initialize() is a no-op.
-        QCoreApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
-        os.environ["AELOC_WEBENGINE"] = "1"
-        return True
-    except Exception:
-        os.environ["AELOC_WEBENGINE"] = "0"
-        return False
-
-
 def _add_import_path(engine) -> None:
     """把 qml/ 目录加进导入路径，让 `import AeLocalizer` 能找到 Theme 单例。"""
     engine.addImportPath(QML_DIR)
@@ -208,8 +177,6 @@ def _snapshot(path: str, index: int = 0, wait_ms: int = 2500, scan: bool = False
     from PySide6.QtQml import QQmlApplicationEngine
     from PySide6.QtQuick import QQuickWindow
 
-    # 无头截图：软件渲染，场景实时渲染一律关掉（Chromium 起不来也不该起）
-    os.environ["AELOC_WEBENGINE"] = "0"
     app = QGuiApplication(sys.argv)
     if sys.platform == "win32" and app.platformName() == "offscreen":
         from PySide6.QtGui import QFontDatabase
@@ -373,13 +340,6 @@ def _self_check() -> int:
         out.append("守卫脚本=%s" % (gp or ("未找到：" + reason)))
     except Exception as exc:
         out.append("守卫检查失败：%s" % exc)
-    try:
-        import importlib.util
-
-        spec = importlib.util.find_spec("PySide6.QtWebEngineQuick")
-        out.append("WebEngine=%s" % ("可用" if spec else "未安装（场景壁纸退回提取画面）"))
-    except Exception as exc:
-        out.append("WebEngine 检查失败：%s" % exc)
     # ---- 能不能汉化的关键：AE 在不在跑、这个构建认不认、守卫部署了没 ----
     procs = []
     try:
@@ -478,6 +438,10 @@ def _main_inner() -> int:
     if "--run-guard" in args:
         i = args.index("--run-guard")
         return _run_guard(args[i + 1:])
+    if "--rust-guard" in args:
+        os.environ["AELOC_ENGINE_BACKEND"] = "rust"
+        args = [arg for arg in args if arg != "--rust-guard"]
+        sys.argv[1:] = args
     if "--snapshot" in args:
         i = args.index("--snapshot")
         path = args[i + 1] if i + 1 < len(args) else "out/ui.png"
@@ -515,8 +479,6 @@ def _run_gui(lease) -> int:
 
     from app.workspace_window import WorkspaceApplication, WorkspaceWindow
 
-    ok = _prepare_web_engine()
-    _log("场景渲染组件: %s" % ("按需加载" if ok else "不可用（降级为提取画面）"))
     app = WorkspaceApplication(sys.argv)
     app.setApplicationName("AeLocalizer")
 

@@ -1,0 +1,866 @@
+import { ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { GlassPanel } from "../appearance.slint";
+import { TranslationButton, TranslationChoice, TranslationField, TranslationIcon, TranslationStyle } from "translation-controls.slint";
+
+export struct PluginRow {
+    id: string,
+    label: string,
+    vendor: string,
+    files: int,
+    effects: int,
+    selected: bool,
+    builtin: bool,
+}
+
+export struct TranslationProvider {
+    key: string,
+    label: string,
+    base-url: string,
+    model: string,
+}
+
+export struct TranslationDraft {
+    source: string,
+    target: string,
+    status: string,
+    reason: string,
+}
+
+export global TranslationState {
+    in property <[TranslationProvider]> providers;
+    in property <[string]> provider-labels;
+    in-out property <[string]> selected-names;
+    in-out property <string> plugin-filter;
+    in-out property <int> provider-index: -1;
+    in property <string> provider-caption;
+    in-out property <string> endpoint;
+    in-out property <string> model-name;
+    in-out property <string> secret;
+    in-out property <string> budget;
+    in-out property <string> batch-size;
+    in-out property <string> concurrency;
+    in-out property <string> temperature;
+    in-out property <bool> cache-enabled;
+    in property <string> key-hint;
+    in property <bool> has-key;
+    in property <bool> key-saved;
+    in property <bool> can-restore-key;
+    in property <bool> checking;
+    in property <bool> saving-key;
+    in property <bool> finishing-form;
+    in property <int> completed-forms;
+    in property <string> connection-message;
+    in property <bool> connection-error;
+    in property <string> form-error;
+    in property <bool> running;
+    in property <float> progress;
+    in property <string> progress-text;
+    in property <string> cost-text;
+    in property <[TranslationDraft]> draft;
+    in property <string> summary;
+    in property <int> acceptable-count;
+    in property <bool> can-retry;
+    in property <bool> stale;
+    private property <string> editing-source;
+    private property <string> editing-target;
+    callback choose-provider(int);
+    callback action(string);
+    callback edit-draft(string, string);
+
+    public function save-key() {
+        if (secret != "" && !saving-key) { action("save-key"); }
+    }
+
+    public function stage-draft-edit(source: string, target: string) {
+        if (editing-source != source) { commit-draft-edit(); }
+        editing-source = source;
+        editing-target = target;
+    }
+
+    public function commit-draft-edit() {
+        if (editing-source != "") {
+            edit-draft(editing-source, editing-target);
+            editing-source = "";
+        }
+    }
+
+    public function commit-draft-row(source: string) {
+        if (editing-source == source) { commit-draft-edit(); }
+    }
+}
+
+component Pane inherits GlassPanel {
+    border-width: Theme.wallpaper ? 0px : 1px;
+    border-radius: 10px;
+    border-color: Theme.border;
+    tint: Theme.wallpaper ? Theme.glass-tint : Theme.surface;
+    tint-opacity: Theme.panel-opacity;
+}
+
+component Caption inherits Text {
+    color: Theme.muted;
+    font-size: Theme.small;
+    vertical-alignment: center;
+}
+
+component SectionTitle inherits Text {
+    color: Theme.text;
+    font-size: TranslationStyle.title;
+    font-weight: 600;
+    vertical-alignment: center;
+}
+
+export component TranslationHeader inherits HorizontalLayout {
+    in property <[string]> versions;
+    in property <int> version-index;
+    in property <bool> ready;
+    in property <bool> scanning;
+    callback choose-version(string);
+    callback scan();
+    horizontal-stretch: 0;
+    height: 34px;
+    spacing: Theme.space-sm;
+
+    TranslationChoice {
+        width: 118px;
+        label: "After Effects 版本";
+        options: root.versions;
+        current-index: root.version-index;
+        caption: root.version-index >= 0 ? "AE " + root.versions[root.version-index] : "选择 AE";
+        enabled: root.ready && root.versions.length > 0;
+        selected(index) => { root.choose-version(root.versions[index]); }
+    }
+    TranslationButton {
+        text: "扫描";
+        symbol: "\u{e72c}";
+        enabled: root.ready && root.version-index >= 0 && !root.scanning && !TranslationState.running;
+        clicked => { root.scan(); }
+    }
+    TranslationButton {
+        text: "开始翻译";
+        symbol: "\u{e768}";
+        primary: true;
+        enabled: root.ready && !TranslationState.running && !TranslationState.checking && !TranslationState.saving-key;
+        clicked => { TranslationState.action("translate-plugins"); }
+    }
+}
+
+component PluginChecklist inherits Pane {
+    in property <[PluginRow]> plugins;
+    in property <length> pane-padding;
+    in property <bool> ready;
+    in property <int> selected-count;
+    in property <int> selected-files;
+    callback search(string);
+    callback toggle(string);
+    callback select(bool);
+
+    VerticalLayout {
+        padding: root.pane-padding;
+        spacing: Theme.space-md;
+
+        SectionTitle { text: "插件列表"; }
+
+        VerticalLayout {
+            spacing: Theme.space-xs;
+
+            TranslationField {
+                label: "搜索插件或厂商";
+                placeholder: "搜索插件";
+                text <=> TranslationState.plugin-filter;
+                symbol: "\u{e721}";
+                side-padding: Theme.space-md;
+                text-size: Theme.small;
+                edited => { root.search(self.text); }
+            }
+            HorizontalLayout {
+                spacing: Theme.space-xs;
+                TranslationButton {
+                    text: "全选第三方";
+                    quiet: true;
+                    side-padding: Theme.space-xs + 2px;
+                    text-size: Theme.small;
+                    preferred-height: 28px;
+                    enabled: root.ready;
+                    clicked => { root.select(true); }
+                }
+                TranslationButton {
+                    text: "清空";
+                    quiet: true;
+                    side-padding: Theme.space-xs + 2px;
+                    text-size: Theme.small;
+                    preferred-height: 28px;
+                    enabled: root.ready;
+                    clicked => { root.select(false); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            ListView {
+                min-height: 0px;
+                vertical-stretch: 1;
+                for plugin in root.plugins: Rectangle {
+                    property <bool> pointer-focus;
+                    property <bool> show-focus: row-key.has-focus && !self.pointer-focus;
+                    height: max(35px, Theme.body + 2 * Theme.space-md);
+                    border-radius: 7px;
+                    background: row-touch.has-hover || self.show-focus ? Theme.hover : transparent;
+                    border-width: self.show-focus ? 2px : 0px;
+                    border-color: Theme.focus-ring;
+                    forward-focus: row-key;
+                    accessible-role: checkbox;
+                    accessible-label: plugin.label;
+                    accessible-description: plugin.vendor + " · " + plugin.files + " 个文件";
+                    accessible-enabled: root.ready;
+                    accessible-checkable: true;
+                    accessible-checked: plugin.selected;
+                    accessible-action-default => { if (root.ready) { root.toggle(plugin.id); } }
+
+                    Tooltip { text: @markdown("\{plugin.label}\n\{plugin.vendor} · \{plugin.files} 个文件"); }
+
+                    HorizontalLayout {
+                        padding-left: Theme.space-sm;
+                        padding-right: Theme.space-sm;
+                        spacing: Theme.space-sm;
+
+                        Rectangle {
+                            width: 16px;
+                            height: 16px;
+                            border-radius: 4px;
+                            cross-axis-self-alignment: center;
+                            border-width: plugin.selected ? 0px : 1px;
+                            border-color: Theme.control-stroke;
+                            background: plugin.selected ? Theme.action-fill : transparent;
+                            TranslationIcon {
+                                text: "\u{e8fb}";
+                                font-size: 10px;
+                                horizontal-alignment: center;
+                                color: Theme.action-text;
+                                visible: plugin.selected;
+                            }
+                        }
+                        Text {
+                            text: plugin.label;
+                            color: Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            min-width: 0px;
+                            horizontal-stretch: 1;
+                            accessible-role: none;
+                        }
+                    }
+                    Rectangle {
+                        y: parent.height - 1px;
+                        height: 1px;
+                        background: Theme.border-soft;
+                    }
+                    row-key := FocusScope {
+                        enabled: root.ready;
+                        focus-changed-event => { if (!self.has-focus) { parent.pointer-focus = false; } }
+                        key-pressed(event) => {
+                            if (event.text == Key.Return || event.text == " ") {
+                                root.toggle(plugin.id);
+                                return accept;
+                            }
+                            return reject;
+                        }
+                    }
+                    row-touch := TouchArea {
+                        enabled: root.ready;
+                        clicked => { parent.pointer-focus = true; row-key.focus(); root.toggle(plugin.id); }
+                    }
+                }
+            }
+
+            Caption {
+                text: "已选 " + root.selected-count + " 组 · " + root.selected-files + " 个文件";
+                overflow: elide;
+            }
+        }
+    }
+}
+
+component DraftBadge inherits Rectangle {
+    in property <string> status;
+    in property <string> reason;
+    private property <bool> success: status == "ok" || status == "glossary_fixed" || status == "local";
+    private property <color> tone: success ? Theme.success : Theme.danger;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    preferred-height: 22px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: tone.with-alpha(0.22);
+    background: tone.with-alpha(0.08);
+
+    if reason != "": Tooltip { text: @markdown("\{root.reason}"); }
+
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 6px;
+        Rectangle {
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: root.tone;
+            cross-axis-self-alignment: center;
+        }
+        Text {
+            vertical-alignment: center;
+            color: root.tone;
+            font-size: Theme.small;
+            text: root.status == "ok" ? "通过"
+                : root.status == "glossary_fixed" ? "术语修正"
+                : root.status == "local" ? "本地译名"
+                : root.status == "pending" ? "待处理"
+                : root.status == "conflict" ? "有冲突"
+                : root.status == "rejected" ? "被拒"
+                : root.status == "untranslated" ? "未译" : root.status;
+        }
+    }
+}
+
+component DraftColumns inherits HorizontalLayout {
+    in property <length> source-width;
+    in property <length> status-width;
+    in property <string> source;
+    in property <string> target;
+    in property <string> status;
+    in property <string> reason;
+    in property <bool> header;
+    in property <bool> enabled: true;
+    private property <length> cell-spacing: Theme.space-md;
+    out property <bool> editing: editor.has-focus;
+
+    padding-left: cell-spacing;
+    padding-right: cell-spacing;
+    spacing: cell-spacing;
+
+    Text {
+        width: root.source-width;
+        text: root.source;
+        color: root.header ? Theme.muted : Theme.text;
+        font-weight: root.header ? 600 : 400;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Rectangle {
+        min-width: 0px;
+        horizontal-stretch: 1;
+        clip: true;
+
+        Text {
+            x: 0;
+            width: parent.width;
+            visible: root.header || (!editor.has-focus && editor.text == "" && editor.preedit-text == "");
+            text: root.header ? "译文" : root.reason == "" ? "填写译文" : root.reason;
+            font-size: root.header ? Theme.body : Theme.small;
+            font-weight: root.header ? 600 : 400;
+            color: root.header || root.reason == "" ? Theme.muted : Theme.danger;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        editor := TextInput {
+            width: root.header ? 0px : parent.width;
+            height: 100%;
+            visible: !root.header;
+            enabled: !root.header && root.enabled;
+            accessible-label: "译文 " + root.source;
+            single-line: true;
+            text: root.target;
+            color: Theme.text;
+            selection-background-color: Theme.accent;
+            selection-foreground-color: white;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+            edited => { TranslationState.stage-draft-edit(root.source, self.text); }
+            accepted => { TranslationState.commit-draft-row(root.source); }
+            changed has-focus => {
+                if (!self.has-focus && !root.header) { TranslationState.commit-draft-row(root.source); }
+            }
+        }
+    }
+    Rectangle {
+        width: root.status-width;
+        if root.header: Text {
+            x: 0;
+            width: parent.width;
+            text: "状态";
+            color: Theme.muted;
+            font-weight: 600;
+            horizontal-alignment: left;
+            vertical-alignment: center;
+        }
+        if !root.header: HorizontalLayout {
+            alignment: start;
+            DraftBadge {
+                status: root.status;
+                reason: root.reason;
+                cross-axis-self-alignment: center;
+            }
+        }
+    }
+}
+
+component DraftTable inherits Pane {
+    in property <length> pane-padding;
+    in property <bool> ready;
+
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        VerticalLayout {
+            padding: root.pane-padding;
+            padding-top: root.pane-padding + 1px;
+            spacing: Theme.space-xs;
+            vertical-stretch: 1;
+
+            HorizontalLayout {
+                SectionTitle { text: "翻译草稿"; horizontal-stretch: 1; }
+                if TranslationState.draft.length > 0: Caption { text: TranslationState.draft.length + " 条"; }
+            }
+            if TranslationState.stale && TranslationState.draft.length > 0: Caption {
+                text: "插件勾选已变化，可重新翻译生成当前草稿。";
+                color: Theme.warning;
+                wrap: word-wrap;
+            }
+            draft-heading := Rectangle {
+                height: 32px;
+                border-radius: 7px;
+                background: TranslationStyle.inset;
+                property <length> status-width: max(74px, Theme.small * 5 + 14px);
+                property <length> source-width: max(72px, round((self.width - status-width - 4 * Theme.space-md) / 1px * 0.44) * 1px);
+                DraftColumns {
+                    header: true;
+                    source: "原文";
+                    source-width: draft-heading.source-width;
+                    status-width: draft-heading.status-width;
+                }
+            }
+            Rectangle {
+                vertical-stretch: 1;
+                min-height: 0px;
+                if TranslationState.draft.length > 0: ListView {
+                    for row in TranslationState.draft: Rectangle {
+                        height: max(36px, Theme.body + 2 * Theme.space-md);
+                        border-radius: 7px;
+                        background: columns.editing ? Theme.selection : row-hover.has-hover ? Theme.hover : transparent;
+                        row-hover := TouchArea { }
+                        columns := DraftColumns {
+                            source: row.source;
+                            target: row.target;
+                            status: row.status;
+                            reason: row.reason;
+                            source-width: draft-heading.source-width;
+                            status-width: draft-heading.status-width;
+                            enabled: root.ready && !TranslationState.running;
+                        }
+                        Rectangle {
+                            y: parent.height - 1px;
+                            height: 1px;
+                            background: Theme.border-soft;
+                        }
+                    }
+                }
+                if TranslationState.draft.length == 0: VerticalLayout {
+                    alignment: center;
+                    spacing: Theme.space-sm;
+                    if root.height > 300px: Rectangle {
+                        width: 60px;
+                        height: 49px;
+                        cross-axis-self-alignment: center;
+                        Rectangle {
+                            x: 2px; y: 5px;
+                            width: 31px; height: 32px;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: Theme.control-stroke;
+                            background: TranslationStyle.inset;
+                            transform-rotation: -9deg;
+                            Text {
+                                text: "A";
+                                font-family: "Segoe UI";
+                                font-size: 18px;
+                                color: Theme.muted;
+                                vertical-alignment: center;
+                                horizontal-alignment: center;
+                            }
+                        }
+                        Rectangle {
+                            x: 25px; y: 14px;
+                            width: 32px; height: 32px;
+                            border-radius: 6px;
+                            background: Theme.action-fill;
+                            transform-rotation: 5deg;
+                            Text {
+                                text: "译";
+                                font-size: 16px;
+                                color: Theme.action-text;
+                                vertical-alignment: center;
+                                horizontal-alignment: center;
+                            }
+                        }
+                    }
+                    SectionTitle {
+                        text: "还没有翻译草稿";
+                        horizontal-alignment: center;
+                    }
+                    Caption {
+                        text: "勾选插件后，点击「开始翻译」。";
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                }
+            }
+        }
+        Rectangle { height: 1px; background: Theme.border-soft; }
+        VerticalLayout {
+            padding: Theme.space-sm;
+            padding-left: root.pane-padding;
+            spacing: Theme.space-sm;
+            if TranslationState.summary != "": Caption { text: TranslationState.summary; wrap: word-wrap; }
+            HorizontalLayout {
+                alignment: TranslationState.summary == "" ? start : end;
+                spacing: Theme.space-sm;
+                TranslationButton {
+                    text: "丢弃";
+                    min-width: 70px;
+                    quiet: true;
+                    enabled: root.ready && !TranslationState.running && TranslationState.draft.length > 0;
+                    clicked => { TranslationState.action("discard-draft"); }
+                }
+                if TranslationState.can-retry: TranslationButton {
+                    text: "重试待处理";
+                    enabled: root.ready && !TranslationState.running && !TranslationState.checking && !TranslationState.saving-key;
+                    clicked => { TranslationState.commit-draft-edit(); TranslationState.action("retry"); }
+                }
+                TranslationButton {
+                    text: TranslationState.acceptable-count > 0 ? "接受 " + TranslationState.acceptable-count + " 条" : "接受译文";
+                    min-width: 96px;
+                    primary: true;
+                    enabled: root.ready && !TranslationState.running && TranslationState.acceptable-count > 0;
+                    clicked => { TranslationState.commit-draft-edit(); TranslationState.action("accept-draft"); }
+                }
+            }
+        }
+    }
+}
+
+component TranslationSettings inherits Rectangle {
+    callback done();
+    in-out property <bool> advanced;
+    out property <length> contents-height: form.preferred-height + 2 * Theme.space-md;
+    private property <bool> can-edit: !TranslationState.running && !TranslationState.checking &&
+        !TranslationState.saving-key && !TranslationState.finishing-form;
+    private property <int> completed-forms: TranslationState.completed-forms;
+    background: TranslationStyle.popup;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Theme.control-stroke;
+    changed completed-forms => { root.done(); }
+
+    ScrollView {
+        x: Theme.space-md;
+        y: Theme.space-md;
+        width: parent.width - 2 * Theme.space-md;
+        height: parent.height - 2 * Theme.space-md;
+        horizontal-scrollbar-policy: always-off;
+        content-height: form.preferred-height;
+
+        form := VerticalLayout {
+            width: parent.visible-width - Theme.space-xs;
+            height: self.preferred-height;
+            alignment: start;
+            spacing: Theme.space-sm;
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                Caption { text: "Base URL"; width: 56px; }
+                TranslationField {
+                    label: "Base URL";
+                    preferred-height: 32px;
+                    enabled: root.can-edit;
+                    inset: true;
+                    text <=> TranslationState.endpoint;
+                    editing-finished => { TranslationState.action("save-form"); }
+                }
+            }
+            HorizontalLayout {
+                spacing: Theme.space-md;
+                Caption { text: "模型"; width: 56px; }
+                TranslationField {
+                    label: "模型";
+                    preferred-height: 32px;
+                    enabled: root.can-edit;
+                    inset: true;
+                    text <=> TranslationState.model-name;
+                    editing-finished => { TranslationState.action("save-form"); }
+                }
+            }
+            HorizontalLayout {
+                spacing: Theme.space-xs;
+                Caption {
+                    text: TranslationState.key-saved ? "密钥已加密保存" : "";
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                if TranslationState.can-restore-key: TranslationButton {
+                    text: "恢复上一个密钥";
+                    quiet: true;
+                    enabled: root.can-edit;
+                    clicked => { TranslationState.action("restore-key"); }
+                }
+                if TranslationState.has-key: TranslationButton {
+                    text: "清除密钥";
+                    quiet: true;
+                    enabled: root.can-edit;
+                    clicked => { TranslationState.action("clear-key"); }
+                }
+                TranslationButton {
+                    text: TranslationState.checking ? "正在连接…" : "测试连接";
+                    preferred-height: 32px;
+                    enabled: root.can-edit;
+                    clicked => { TranslationState.action("save-and-test"); }
+                }
+            }
+            if TranslationState.form-error != "" || TranslationState.connection-message != "": Caption {
+                text: TranslationState.form-error != "" ? TranslationState.form-error : TranslationState.connection-message;
+                color: TranslationState.connection-error || TranslationState.form-error != "" ? Theme.danger : Theme.muted;
+                wrap: word-wrap;
+            }
+            Rectangle { height: 1px; background: Theme.border; }
+            HorizontalLayout {
+                spacing: Theme.space-sm;
+
+                Caption { text: "预算（美元）"; }
+                TranslationField {
+                    label: "预算（美元）";
+                    preferred-width: 60px;
+                    horizontal-stretch: 0;
+                    preferred-height: 32px;
+                    enabled: root.can-edit;
+                    inset: true;
+                    text <=> TranslationState.budget;
+                    editing-finished => { TranslationState.action("save-form"); }
+                }
+                Caption { text: "每批条数"; }
+                TranslationField {
+                    label: "每批条数";
+                    preferred-width: 60px;
+                    horizontal-stretch: 0;
+                    preferred-height: 32px;
+                    enabled: root.can-edit;
+                    inset: true;
+                    text <=> TranslationState.batch-size;
+                    editing-finished => { TranslationState.action("save-form"); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                TranslationButton {
+                    text: root.advanced ? "收起高级设置" : "高级设置";
+                    quiet: true;
+                    clicked => { root.advanced = !root.advanced; }
+                }
+                TranslationButton {
+                    text: "完成";
+                    preferred-height: 32px;
+                    primary: true;
+                    enabled: !TranslationState.finishing-form;
+                    clicked => {
+                        if (root.can-edit) { TranslationState.action("finish-form"); }
+                        else { root.done(); }
+                    }
+                }
+            }
+            if root.advanced: HorizontalLayout {
+                spacing: Theme.space-sm;
+                Caption { text: "并发"; }
+                TranslationField {
+                    label: "并发";
+                    text <=> TranslationState.concurrency;
+                    enabled: root.can-edit;
+                    inset: true;
+                    editing-finished => { TranslationState.action("save-form"); }
+                }
+                Caption { text: "温度"; }
+                TranslationField {
+                    label: "温度";
+                    text <=> TranslationState.temperature;
+                    enabled: root.can-edit;
+                    inset: true;
+                    editing-finished => { TranslationState.action("save-form"); }
+                }
+                TranslationButton {
+                    text: "使用翻译缓存";
+                    symbol: TranslationState.cache-enabled ? "\u{e73a}" : "\u{e739}";
+                    quiet: true;
+                    checkable: true;
+                    checked: TranslationState.cache-enabled;
+                    enabled: root.can-edit;
+                    clicked => {
+                        TranslationState.cache-enabled = !TranslationState.cache-enabled;
+                        TranslationState.action("save-form");
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component TranslationPage inherits Rectangle {
+    in property <bool> ready;
+    in property <[PluginRow]> plugins;
+    in property <int> selected-count;
+    in property <int> selected-files;
+    callback search(string);
+    callback toggle(string);
+    callback select(bool);
+    private property <float> width-scale: clamp((self.width - 700px) / 270px, 0, 1);
+    private property <length> pane-padding: round((Theme.space-md + (Theme.space-lg - Theme.space-md) * width-scale) / 1px) * 1px;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+
+    Timer {
+        interval: 450ms;
+        running: root.ready && (TranslationState.running || TranslationState.checking);
+        triggered => { TranslationState.action("poll"); }
+    }
+
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        spacing: Theme.space-md;
+        toolbar := Pane {
+            height: 34px + 2 * Theme.space-sm;
+            HorizontalLayout {
+                padding-left: root.pane-padding;
+                padding-right: root.pane-padding;
+                padding-top: Theme.space-sm;
+                padding-bottom: Theme.space-sm;
+                spacing: Theme.space-sm;
+
+                Caption { text: "服务商"; font-weight: 600; }
+                TranslationChoice {
+                    width: 138px + 54px * root.width-scale;
+                    label: "翻译服务商";
+                    options: TranslationState.provider-labels;
+                    current-index: TranslationState.provider-index;
+                    caption: TranslationState.provider-caption;
+                    enabled: root.ready && !TranslationState.running && !TranslationState.checking && !TranslationState.saving-key;
+                    selected(index) => { TranslationState.choose-provider(index); }
+                }
+                HorizontalLayout {
+                    padding-left: Theme.space-xs;
+                    Caption { text: "API Key"; font-weight: 600; }
+                }
+                TranslationField {
+                    label: "API Key";
+                    placeholder: TranslationState.has-key ? TranslationState.key-hint : "粘贴服务商密钥";
+                    text <=> TranslationState.secret;
+                    password: true;
+                    enabled: root.ready && !TranslationState.saving-key;
+                    accepted => { TranslationState.save-key(); }
+                }
+                TranslationButton {
+                    text: "保存";
+                    enabled: root.ready && TranslationState.secret != "" && !TranslationState.saving-key;
+                    clicked => { TranslationState.save-key(); }
+                }
+                TranslationButton {
+                    text: "接口设置";
+                    enabled: root.ready;
+                    clicked => {
+                        TranslationState.save-key();
+                        settings-popup.show();
+                    }
+                }
+            }
+        }
+        if TranslationState.selected-names.length > 0: HorizontalLayout {
+            alignment: end;
+            TranslationButton {
+                text: "翻译选中项（" + TranslationState.selected-names.length + "）";
+                enabled: root.ready && !TranslationState.running && !TranslationState.checking && !TranslationState.saving-key;
+                clicked => { TranslationState.action("translate-selected"); }
+            }
+        }
+
+        if TranslationState.running: Pane {
+            height: progress-controls.preferred-height;
+            vertical-stretch: 0;
+            progress-controls := HorizontalLayout {
+                padding: Theme.space-sm;
+                padding-left: root.pane-padding;
+                padding-right: root.pane-padding;
+                spacing: Theme.space-md;
+                VerticalLayout {
+                    alignment: center;
+                    spacing: Theme.space-xs;
+                    HorizontalLayout {
+                        Caption { text: TranslationState.progress-text; overflow: elide; horizontal-stretch: 1; }
+                        Caption { text: TranslationState.cost-text; }
+                    }
+                    Rectangle {
+                        height: 5px;
+                        border-radius: 3px;
+                        background: TranslationStyle.inset;
+                        Rectangle {
+                            width: parent.width * clamp(TranslationState.progress, 0, 1);
+                            border-radius: 3px;
+                            background: Theme.accent;
+                        }
+                    }
+                }
+                TranslationButton {
+                    text: "取消";
+                    quiet: true;
+                    clicked => { TranslationState.action("cancel-translation"); }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: Theme.space-md;
+            vertical-stretch: 1;
+
+            PluginChecklist {
+                width: clamp(root.width * 0.26, 164px, 248px);
+                pane-padding: root.pane-padding;
+                ready: root.ready;
+                plugins: root.plugins;
+                selected-count: root.selected-count;
+                selected-files: root.selected-files;
+                search(text) => { root.search(text); }
+                toggle(id) => { root.toggle(id); }
+                select(all) => { root.select(all); }
+            }
+            DraftTable {
+                horizontal-stretch: 1;
+                pane-padding: root.pane-padding;
+                ready: root.ready;
+            }
+        }
+    }
+    settings-popup := PopupWindow {
+        x: root.width - self.width;
+        y: toolbar.height + Theme.space-xs;
+        width: min(root.width, 580px);
+        height: min(root.height - self.y, settings.contents-height);
+        close-policy: close-on-click-outside;
+        forward-focus: settings-keys;
+        settings-keys := FocusScope {
+            key-pressed(event) => {
+                if (event.text == Key.Escape) { settings-popup.close(); return accept; }
+                return reject;
+            }
+            settings := TranslationSettings {
+                done => { settings-popup.close(); }
+            }
+        }
+    }
+}

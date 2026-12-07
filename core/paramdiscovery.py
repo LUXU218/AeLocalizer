@@ -328,12 +328,3 @@ def parameter_rows(p, data_root, deadline=None, cancel=None,
     if with_state:
         return profile, rows, parades, pending
     return profile, rows, parades
-
-
-def clear_cache(pid=None):
-    for cache in (_POOL_CACHE, _PARADE_CACHE, _POPUP_NAMES):
-        if pid is None:
-            cache.clear()
-        else:
-            for k in [k for k in cache if k[0] == int(pid)]:
-                cache.pop(k, None)

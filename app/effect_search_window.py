@@ -15,7 +15,7 @@ from PySide6.QtGui import QCursor, QKeySequence
 from PySide6.QtQml import QQmlApplicationEngine
 
 from core import paramnative, proc
-from core.effect_search import find_effects, index_catalog, inventory_metadata
+from core.effect_search import EffectSearchIndex, find_effects, index_catalog, inventory_metadata
 from core.auto_translation import host_key, parameter_terms
 
 
@@ -591,7 +591,9 @@ class EffectSearchWindow(QObject):
             host_install = Path(self._session.identity["image"]).parent
             if inv and Path(inv.ae_root) not in (host_install, host_install.parent):
                 inv = None
-            self._effects = index_catalog(catalog, inventory_metadata(inv), self.backend._live_mapping())
+            self._effects = EffectSearchIndex(
+                index_catalog(catalog, inventory_metadata(inv), self.backend._live_mapping())
+            )
             self._refresh()
             self._set_selection_status()
         elif kind == "remove":

@@ -82,8 +82,9 @@ class WriteCaptureTest(unittest.TestCase):
         runtime.OUT = output
         runtime.CTL = output / "control"
         runtime.TMP = output / "tmp"
-        # 模拟启动阶段无法获取互斥锁，验证清理后退出，全程无需连接 AE。
-        runtime._mutex = lambda _: None
+        # 取得互斥锁后执行启动清理，再模拟进程身份读取失败以免连接 AE。
+        runtime._mutex = lambda _: object()
+        runtime._proc_identity = lambda _: None
         captures = ("all_param_names.json", "renamed_names.json",
                     "rename_miss.json", "enum_missing.json", "label_diagnostics.json")
         for name in captures:
@@ -91,10 +92,24 @@ class WriteCaptureTest(unittest.TestCase):
         unrelated = output / "unrelated.txt"
         unrelated.write_text("keep", encoding="utf-8")
 
-        self.assertEqual(runtime.main([]), 4)
+        self.assertEqual(runtime.main([]), 3)
         for name in captures:
             self.assertFalse((output / name).exists(), name)
         self.assertEqual(unrelated.read_text(encoding="utf-8"), "keep")
+
+    def test_contended_start_preserves_active_session_capture(self):
+        runtime = _load()
+        output = Path(self.tmp)
+        runtime.OUT = output
+        runtime.CTL = output / "control"
+        runtime.TMP = output / "tmp"
+        runtime._mutex = lambda _: None
+        capture = output / "all_param_names.json"
+        capture.write_text('["Amount"]', encoding="utf-8")
+
+        self.assertEqual(runtime.main([]), 4)
+        self.assertEqual(capture.read_text(encoding="utf-8"), '["Amount"]')
+        self.assertFalse(runtime.CTL.exists())
 
 
 class LoopPublishTest(unittest.TestCase):

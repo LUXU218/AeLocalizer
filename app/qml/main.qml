@@ -88,8 +88,6 @@ Window {
         if (!backend) return
         Theme.bgImage = backend.bgImage
         Theme.bgVideo = backend.bgVideo
-        Theme.bgSceneUrl = backend.bgSceneUrl
-        Theme.bgSceneRev = backend.bgSceneRev
         Theme.bgBlur = backend.bgBlur
         Theme.bgBrightness = backend.bgBrightness
         Theme.bgSaturation = backend.bgSaturation
@@ -163,20 +161,9 @@ Window {
                                      console.warn("视频背景不可用（缺少 QtMultimedia）")
             }
 
-            Loader {
-                id: bgSceneLoader
-                anchors.fill: parent
-                active: Theme.bgSceneUrl !== ""
-                source: active ? "components/SceneBackground.qml" : ""
-                onLoaded: if (item) item.backend = root.backend
-                onStatusChanged: if (status === Loader.Error)
-                                     console.warn("场景渲染不可用（缺少 QtWebEngine）")
-            }
-
             Image {
                 anchors.fill: parent
                 visible: Theme.bgImage !== "" && Theme.bgVideo === ""
-                         && Theme.bgSceneUrl === ""
                 source: Theme.bgImage
                 cache: false
                 fillMode: Theme.bgFit === "contain" ? Image.PreserveAspectFit

@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """DisplayHook 模块晚 ready 握手回归（fake frida，不连 AE）。"""
 import sys
+import os
 import threading
 import types
 import unittest
@@ -9,7 +10,7 @@ from unittest import mock
 sys.path.insert(0, __import__("os").path.dirname(
     __import__("os").path.dirname(__import__("os").path.abspath(__file__))))
 
-from core.live_hook import BuildMismatch, DisplayHook, TitleHostNotReady, _title_owner_for_host
+from core.live_hook import BuildMismatch, DisplayHook, TitleHostNotReady, _title_owner_for_host, _wake_title_queue
 
 
 class _Exports:
@@ -65,6 +66,10 @@ class _Script:
     def unload(self):
         self.unloaded = True
 
+    @property
+    def is_destroyed(self):
+        return self.unloaded
+
 
 class _Session:
     def __init__(self, script):
@@ -77,6 +82,10 @@ class _Session:
     def detach(self):
         self.detached = True
 
+    @property
+    def is_detached(self):
+        return self.detached
+
 
 class ReadyHandshakeTest(unittest.TestCase):
     def setUp(self):
@@ -87,6 +96,43 @@ class ReadyHandshakeTest(unittest.TestCase):
         window = mock.patch("core.live_hook.main_window", return_value=0x101)
         window.start()
         self.addCleanup(window.stop)
+
+    @unittest.skipUnless(os.name == "nt", "requires a Windows message queue")
+    def test_window_wake_checks_the_owner_and_releases_a_blocking_getmessage(self):
+        import ctypes as C
+        from ctypes import wintypes as W
+
+        ui = C.WinDLL("user32", use_last_error=True)
+        ui.CreateWindowExW.argtypes = [W.DWORD, W.LPCWSTR, W.LPCWSTR, W.DWORD,
+                                      C.c_int, C.c_int, C.c_int, C.c_int,
+                                      W.HWND, W.HMENU, W.HINSTANCE, C.c_void_p]
+        ui.CreateWindowExW.restype = W.HWND
+        ui.DestroyWindow.argtypes = [W.HWND]
+        ui.GetMessageW.argtypes = [C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT]
+        ui.PeekMessageW.argtypes = [C.POINTER(W.MSG), W.HWND, W.UINT, W.UINT, W.UINT]
+        ui.SetTimer.argtypes = [W.HWND, C.c_size_t, W.UINT, C.c_void_p]
+        ui.SetTimer.restype = C.c_size_t
+        ui.KillTimer.argtypes = [W.HWND, C.c_size_t]
+        window = ui.CreateWindowExW(0, "STATIC", "", 0, 0, 0, 0, 0, -3, None, None, None)
+        self.assertTrue(window)
+        self.addCleanup(ui.DestroyWindow, window)
+        message = W.MSG()
+        session, finished = _Session(_Script()), threading.Event()
+        _wake_title_queue(os.getpid() + 1, window, session, finished)
+        self.assertFalse(ui.PeekMessageW(C.byref(message), window, 0, 0, 1))
+        timer = ui.SetTimer(window, 1, 2000, None)
+        self.assertTrue(timer)
+        self.addCleanup(ui.KillTimer, window, timer)
+        waker = threading.Thread(target=_wake_title_queue, args=(os.getpid(), window, session, finished))
+        waker.start()
+        try:
+            self.assertEqual(ui.GetMessageW(C.byref(message), window, 0, 0), 1)
+            self.assertEqual((message.hWnd, message.message, message.wParam, message.lParam),
+                             (window, 0, 0, 0))
+        finally:
+            finished.set()
+            waker.join(2)
+        self.assertFalse(waker.is_alive())
 
     def _run(self, script, **kwargs):
         sess = _Session(script)
@@ -104,6 +150,66 @@ class ReadyHandshakeTest(unittest.TestCase):
             self.assertTrue(hook.running())
         finally:
             hook.stop()
+
+    def test_close_failure_keeps_resources_for_a_retry(self):
+        hook, ok, session = self._run(_Script())
+        self.assertTrue(ok)
+        with mock.patch.object(session.script, "unload", side_effect=RuntimeError("still unloading")):
+            with self.assertRaisesRegex(RuntimeError, "still unloading"):
+                hook.stop()
+        self.assertTrue(hook.running())
+        self.assertFalse(session.is_detached)
+        with mock.patch.object(session, "detach", side_effect=RuntimeError("still attached")):
+            with self.assertRaisesRegex(RuntimeError, "still attached"):
+                hook.stop()
+        self.assertTrue(session.script.is_destroyed)
+        self.assertEqual(hook.pid(), 1234)
+        with mock.patch.object(session.script, "unload", side_effect=AssertionError("already destroyed")):
+            hook.stop()
+        self.assertTrue(session.is_detached)
+        self.assertFalse(hook.running())
+
+    def test_restored_titles_wake_only_their_own_queue_while_unloading(self):
+        hook, ok, session = self._run(_Script())
+        self.assertTrue(ok)
+        progress = {"pending": 0, "panes": 1}
+        with mock.patch.object(session.script.exports_sync, "restore_titles", return_value=progress,
+                               create=True):
+            self.assertEqual(hook.restore_titles(), progress)
+        entered = threading.Event()
+        finished_waking = threading.Event()
+        calls = []
+
+        def wake(pid, window, active_session, finished):
+            calls.append((pid, window, active_session))
+            entered.set()
+            if finished.wait(2):
+                finished_waking.set()
+
+        def unload():
+            self.assertTrue(entered.wait(1))
+            self.assertFalse(session.is_detached)
+            self.assertEqual(hook.pid(), 1234)
+            session.script.unloaded = True
+
+        with mock.patch("core.live_hook._wake_title_queue", side_effect=wake), \
+                mock.patch.object(session.script, "unload", side_effect=unload):
+            hook.stop()
+        self.assertTrue(finished_waking.is_set())
+        self.assertEqual(calls, [(1234, 0x101, session)])
+        self.assertTrue(session.is_detached)
+        self.assertFalse(hook.running())
+
+    def test_resuming_invalidates_the_previous_restore_confirmation(self):
+        hook, ok, session = self._run(_Script())
+        self.assertTrue(ok)
+        with mock.patch.object(session.script.exports_sync, "restore_titles", return_value={"pending": 0},
+                               create=True):
+            self.assertEqual(hook.restore_titles()["pending"], 0)
+        self.assertTrue(hook.resume())
+        with mock.patch("core.live_hook._wake_title_queue") as wake:
+            hook.stop()
+        wake.assert_not_called()
 
     def test_missing_ready_fails_and_detaches(self):
         hook, ok, sess = self._run(_Script(ready=False))
